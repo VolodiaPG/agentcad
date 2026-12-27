@@ -5,7 +5,6 @@
 #include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
-#include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepTools.hxx>
@@ -46,7 +45,7 @@ static Json solids(const Json& q) {
   return Json::object().set("solids", found);
 }
 
-static Json valid(const Json& q) { return Json::object().set("valid", bool(BRepCheck_Analyzer(kept(q)).IsValid())); }
+static Json valid(const Json& q) { return Json::object().set("valid", bool(Checked(kept(q)).IsValid())); }
 
 static Json copy(const Json& q) {
   TopoDS_Shape copied = BRepBuilderAPI_Copy(kept(q), true, false).Shape();

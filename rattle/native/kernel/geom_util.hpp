@@ -1,6 +1,7 @@
 // Helpers shared by the geom_ operations.
 #pragma once
 #include "kernel.hpp"
+#include <BRepCheck_Analyzer.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shell.hxx>
@@ -21,6 +22,11 @@ struct Quiet {
   int saved;
   Quiet() { std::cout.flush(); fflush(stdout); saved = dup(1); dup2(2, 1); }
   ~Quiet() { std::cout.flush(); fflush(stdout); dup2(saved, 1); close(saved); }
+};
+
+// OpenCascade's check of a whole shape, on all cores. The findings are the same as on one.
+struct Checked : BRepCheck_Analyzer {
+  explicit Checked(const TopoDS_Shape& shape) : BRepCheck_Analyzer(shape, true, true) {}
 };
 
 inline TopTools_IndexedMapOfShape indexed(const TopoDS_Shape& shape, TopAbs_ShapeEnum kind) {

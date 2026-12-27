@@ -13,9 +13,10 @@ cmd_setup    ../../src/cmd_setup/lib.rs std base data cli project agent_setup
 cmd_feedback ../../src/cmd_feedback/lib.rs std base data cli project usage agent_setup
 viewer_host   c:../../src/viewer/host.c
 viewer        ../../src/viewer/lib.rs std base project viewer_host
-render        ../../src/render/lib.rs std base kernel
+step_cache   ../../src/step_cache/lib.rs std base kernel
+render        ../../src/render/lib.rs std base kernel step_cache
 geom_base       ../../src/geom_base/lib.rs std base kernel
-geom_step       ../../src/geom_step/lib.rs std base kernel geom_base
+geom_step       ../../src/geom_step/lib.rs std base kernel geom_base step_cache
 geom_topo       ../../src/geom_topo/lib.rs std base geom_base
 geom_validation ../../src/geom_validation/lib.rs std base kernel geom_base geom_step geom_topo
 geom_export     ../../src/geom_export/lib.rs std base project geom_base geom_validation

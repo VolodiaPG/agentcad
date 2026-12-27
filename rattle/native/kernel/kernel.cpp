@@ -8,6 +8,7 @@
 #include <GProp_GProps.hxx>
 #include <Message.hxx>
 #include <Message_Messenger.hxx>
+#include <OSD_ThreadPool.hxx>
 #include <STEPControl_Reader.hxx>
 #include <Standard_Failure.hxx>
 #include <TopAbs_ShapeEnum.hxx>
@@ -16,9 +17,20 @@
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <cstring>
 #include <map>
+#include <pthread.h>
 
 static std::map<std::string, Operation>& operations() { static std::map<std::string, Operation> all; return all; }
 Register::Register(const char* name, Operation operation) { operations()[name] = operation; }
+
+// OpenCascade's threads don't survive a fork, and a forked copy that waited for them would hang. So they end before each
+// fork, and start again when they are needed, here and in the copy.
+static void end_threads() {
+  try {
+    OSD_ThreadPool::DefaultPool()->Init(1);
+    OSD_ThreadPool::DefaultPool()->Init(0); // as many as there are cores
+  } catch (const Standard_Failure&) {} // They are at work, so another thread of this program forks.
+}
+static const int forks = pthread_atfork(end_threads, nullptr, nullptr);
 
 static std::map<int64_t, TopoDS_Shape>& shapes() { static std::map<int64_t, TopoDS_Shape> all; return all; }
 int64_t keep(const TopoDS_Shape& shape) { static int64_t next = 0; shapes()[++next] = shape; return next; }

@@ -2,7 +2,6 @@
 #include "geom_util.hpp"
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepBndLib.hxx>
-#include <BRepCheck_Analyzer.hxx>
 #include <BRepCheck_ListIteratorOfListOfStatus.hxx>
 #include <BRepCheck_Result.hxx>
 #include <BRepCheck_Shell.hxx>
@@ -46,7 +45,7 @@ static Json names(const std::set<std::string>& found) { Json list = Json::list()
 // {shape, entities} -> {valid, errors, entities: [{kind, id, errors}]}
 static Json geom_brep_check(const Json& q) {
   const TopoDS_Shape& shape = kept(q);
-  BRepCheck_Analyzer analyzer(shape);
+  Checked analyzer(shape);
   bool ok = analyzer.IsValid();
   std::set<std::string> errors;
   Json entities = Json::list();
@@ -185,13 +184,9 @@ template <class T> static void block(FILE* f, const std::vector<T>& values) {
 // node of the faces before it. {count} alone above the ceiling.
 static Json geom_tessellate(const Json& q) {
   const TopoDS_Shape& shape = kept(q);
-  // OCCT's thread pool doesn't survive a fork.
-  static pid_t pool = 0;
-  bool parallel = q.truth("parallel", true) && (!pool || pool == getpid());
-  if (parallel) pool = getpid();
   Quiet quiet;
   BRepTools::Clean(shape);
-  BRepMesh_IncrementalMesh mesher(shape, q.at("deflection").number(), false, 0.5, parallel);
+  BRepMesh_IncrementalMesh mesher(shape, q.at("deflection").number(), false, 0.5, q.truth("parallel", true));
   auto faces = indexed(shape, TopAbs_FACE), edges = indexed(shape, TopAbs_EDGE), vertices = indexed(shape, TopAbs_VERTEX);
   std::vector<double> coords;
   std::vector<int64_t> triangles, polygons, missing;

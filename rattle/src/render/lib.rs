@@ -35,9 +35,12 @@ pub fn load_cad_shape(path: &std::path::Path) -> Result<i64, String> {
         ".brep" => "brep",
         _ => return Err(format!("Unsupported CAD extension '{}' for {}. load_cad_shape handles .step / .stp / .brep — use file_detect for graceful intake of other formats.", suffix, name)),
     };
-    let answer = ask("view_load", vec![("path", base::paths::text(path).into()), ("format", format.into()), ("name", name.as_str().into())])?;
-    match answer.get("shape").and_then(|s| s.int()) {
-        Some(shape) => Ok(shape),
-        None => Err(answer.get("message").and_then(|m| m.str()).unwrap_or("cannot load the file").to_string()),
-    }
+    let read = || {
+        let answer = ask("view_load", vec![("path", base::paths::text(path).into()), ("format", format.into()), ("name", name.as_str().into())])?;
+        match answer.get("shape").and_then(|s| s.int()) {
+            Some(shape) => Ok(shape),
+            None => Err(answer.get("message").and_then(|m| m.str()).unwrap_or("cannot load the file").to_string()),
+        }
+    };
+    if format == "step" { step_cache::load(path, read) } else { read() }
 }

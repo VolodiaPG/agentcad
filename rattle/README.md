@@ -62,6 +62,18 @@ The proofs have limits:
 - The callers are not proved, so a public function of a proved crate has no `requires`. It checks its input and returns `None` or an error.
 - Nothing is claimed about the C++ part. For example, `voxels` counts the cells correctly, but the geometry library decides which cells a model fills.
 
+## Cached STEP files
+
+Reading a STEP file is often the slowest step of a command. So the program keeps each shape that it read in `~/.cache/agentcad/step`, and later commands load it from there in a few milliseconds. The name of a cache file is the SHA-256 of the STEP file's content, so a changed STEP file is always read again. You can delete the folder at any time.
+
+A shape is kept only if it loads exactly as it was, to the last digit. Shapes with offset surfaces can't be kept, so the program reads their STEP files each time. The cache has at most about 512 MB or 4,096 files, and the oldest files go first. Assemblies that are read with their part names and colors don't use it, and neither do the commands that Python answers.
+
+```sh
+python parity/step_cache.py
+```
+
+This makes sure that the answers, pictures and meshes are the same with and without the cache.
+
 ## Port a command
 
 1. Read the Python source of the command and of every function that it calls. Never guess a file name, a key or a constant.

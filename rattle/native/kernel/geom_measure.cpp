@@ -6,7 +6,6 @@
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
-#include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepTools.hxx>
@@ -101,7 +100,7 @@ static Json geom_occupied(const Json& q) {
   partition.AddAllToResult();
   if (partition.HasErrors()) return failure("extraction", errors());
   TopoDS_Shape result = partition.Shape();
-  if (result.IsNull() || !BRepCheck_Analyzer(result).IsValid()) return failure("invalid", "");
+  if (result.IsNull() || !Checked(result).IsValid()) return failure("invalid", "");
   return Json::object().set("shape", keep(independent_copy(result))).set("members", int(solids.size()));
 }
 static Register r6("geom_occupied", geom_occupied);

@@ -37,7 +37,8 @@ fn format_of(path: &str, hint: Option<&str>) -> Result<Option<&'static str>, Str
     Ok(match lower.as_str() { ".step" | ".stp" => Some("step"), ".brep" => Some("brep"), _ => None })
 }
 
-/// `load_cad_shape`: STEP, STP or BREP into the kernel. The error text is Python's `ValueError`.
+/// `load_cad_shape`: STEP, STP or BREP into the kernel. The error text is Python's `ValueError`. A STEP file that was
+/// loaded before comes from the cache.
 pub fn load(path: &str, hint: Option<&str>) -> Result<Shape, String> {
     let shown = posix(path);
     if !Path::new(&shown).exists() { return Err(format!("CAD file not found: {}", shown)); }
@@ -46,7 +47,12 @@ pub fn load(path: &str, hint: Option<&str>) -> Result<Shape, String> {
         Some(f) => f,
         None => return Err(format!("Unsupported CAD extension '{}' for {}. load_cad_shape handles .step / .stp / .brep \u{2014} use file_detect for graceful intake of other formats.", suffix(path).to_lowercase(), file)),
     };
-    let answer = kernel::call("geom_load", &json::obj(vec![("path", shown.as_str().into()), ("format", format.into())]))?;
+    if format == "step" { return step_cache::load(Path::new(&shown), || read(&shown, &file, format)).map(Shape); }
+    read(&shown, &file, format).map(Shape)
+}
+
+fn read(shown: &str, file: &str, format: &str) -> Result<i64, String> {
+    let answer = kernel::call("geom_load", &json::obj(vec![("path", shown.into()), ("format", format.into())]))?;
     let detail = answer.get("detail").and_then(|d| d.str()).unwrap_or("").to_string();
     match answer.get("failure").and_then(|f| f.str()) {
         Some("parse") => return Err(if format == "step" {
@@ -60,7 +66,7 @@ pub fn load(path: &str, hint: Option<&str>) -> Result<Shape, String> {
     if answer.get("geometry").and_then(|g| g.bool()) != Some(true) {
         return Err(format!("{} parsed but contains no solids, shells, or faces. Common causes: assembly references missing their children, or surfaces-only export from a CAD tool that stripped the solid bodies. Try re-exporting with 'include solids' enabled.", file));
     }
-    Ok(Shape(geom_base::int(&answer, "shape")))
+    Ok(geom_base::int(&answer, "shape"))
 }
 
 /// `write_step_shape`. The error text is Python's `RuntimeError`.
