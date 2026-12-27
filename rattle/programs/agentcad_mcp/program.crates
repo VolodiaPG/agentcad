@@ -1,0 +1,7 @@
+host         c:../../native/host.c
+cloud_http   c:../../native/cloud_http.c
+json_text    ../../proved/json_text/src/lib.rt core alloc
+base         ../../src/base/lib.rs std host json_text
+cloud        ../../src/cloud/lib.rs std base cloud_http
+mcp          ../../src/mcp/lib.rs std base cloud
+agentcadmcp  main.rs std mcp

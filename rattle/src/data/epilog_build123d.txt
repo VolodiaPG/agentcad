@@ -1,0 +1,398 @@
+BUILD123D AUTHORING
+  New agentcad projects use build123d. Scripts call show_object() to surface
+  geometry; use show_assembly() for intentional multi-body ShapeList/list
+  output. build123d primitives and agentcad edit helpers are pre-injected:
+
+    box = Box(10, 20, 5)
+    show_object(box)
+
+  Start here:
+
+    $ agentcad init --name myproject
+    $ agentcad docs preamble     # pre-injected build123d names
+    $ agentcad docs quickstart   # first-script walkthrough
+    $ agentcad docs examples     # worked build123d examples
+    $ agentcad docs patterns     # idioms + footguns
+
+  Pick sketch profiles by number: show_regions(sketch_regions(...)) writes a
+  numbered region map, then extrude the picked regions. See `docs patterns`.
+
+  CadQuery compatibility remains available for existing projects and scripts
+  via the optional extra: pip install "agentcad[cadquery]". It is not part of
+  the default install. See `agentcad docs runtimes` for the workflow.
+
+
+REQUIRED WORKFLOW: INSPECT -> SPECIFY -> BUILD -> VALIDATE -> DELIVER
+  1. Inspect every drawing, image, requirement, unit, view, or source CAD file.
+     For edits, start with `agentcad inspect FILE --summary` and
+     `agentcad measure FILE`; request --ids only when topology IDs are needed.
+  2. Specify features, dimensions, counts, relationships, body expectations,
+     assumptions, and deliverables before modeling. For edits, also specify the
+     exact target, expected delta, and geometry that must stay unchanged.
+  3. Build script.py using the authoring API above and surface geometry with
+     show_object(). Check metrics without consuming a version:
+       $ agentcad run script.py --label test --dry-run
+     Then run for real. The live project viewer opens automatically:
+       $ agentcad run script.py --label first --render iso
+  4. Validate the returned outputs.step: read preview.png, measure dimensions
+     and features, run check-spec when specified, and require top-level
+     metrics.is_valid=true. For edits, prove the requested change and preserved
+     geometry with the automatic previous/current comparison and numeric diff.
+  5. Deliver only outputs.step and requested exports that passed validation.
+     If a check fails, return to the earliest incorrect stage and iterate.
+
+NAMED PARTS AND GROUPS
+  Named outputs become stable reviewable parts:
+    show_object(wheel, id="wheel_left", name="Left wheel",
+                options={"color": "red", "part_of": "wheels"})
+  Use `agentcad parts` after a run to list, isolate, hide, ghost, or focus
+  captured parts and groups. Run `agentcad docs parts` for the full API.
+
+EXPERIMENTAL CHANGE WORKFLOW (WIP)
+  Explicitly include --experimental-changes on every change-workflow call.
+  Ordinary run/import calls keep standard CAD behavior. --stage, --checks,
+  --defer-checks and authored-run retry/status require the flag. Existing
+  experimental requirements or unpromoted work cannot be bypassed by omitting it.
+  agentcad changes list --experimental-changes
+  agentcad changes show working --experimental-changes
+  agentcad changes compare accepted working --experimental-changes
+  These reads never select, accept, complete checks, or execute CAD. Use the
+  returned r_ IDs for exact revisions; see `agentcad docs changes`.
+
+EXAMPLE SESSION
+  $ agentcad init --name myproject
+  {"command": "init", "status": "success", "project": "myproject",
+   "runtime": "build123d"}
+  # Follow Inspect -> Specify -> Build (see `agentcad docs workflow`), then:
+  $ agentcad run script.py --label first --render iso
+  {"command": "run", "status": "success", "runtime": "build123d",
+   "output_type": "single_part", "version": 1, "label": "first",
+   "artifact_created": true,
+   "outputs": {"step": "v1_first/output.step", "script": "v1_first/script.py"},
+   "viewer": "v1_first/viewer.html", "viewer_glb": "v1_first/output.glb",
+   "project_viewer": {"url": "http://127.0.0.1:PORT/projects/TOKEN/",
+                      "latest_version": 1, "opened": true, "reused": false},
+   "metrics": {"dimensions": {"x": 10.0, "y": 20.0, "z": 5.0},
+               "volume": 1000.0, "is_valid": true, ...},
+   "preview": "v1_first/preview.png"}
+
+VERSION OUTPUTS
+  To separate generated files from source, set build_dir = "./build" in
+  agentcad.toml before init, or pass --build-dir PATH to a command. Relative
+  build paths resolve from the project root. --label names a version;
+  --output is only its deprecated alias. See `agentcad docs artifacts`.
+
+  A successful first run creates:
+    v1_first/
+      output.step       STEP geometry
+      output.glb        GLB backing viewer.html (normally; skipped by fast path)
+      script.py         copy of the executed script
+      meta.json         full run metadata, including runtime and parts
+      preview.png       4-view composite: top, bottom, upper iso, lower iso
+      diff_side.png     side-by-side vs. prior success (from v2 onward)
+      diff_overlay.png  centered 2D projection map vs. prior (from v2 onward)
+      diff_volume.png   source-frame shared/reference-only/candidate-only
+                        3D volume vs. prior (from v2 onward, valid solids)
+      diff_volume.glb   interactive colored geometry backing the 3D volume map
+      viewer.html       immutable review snapshot (live project opens automatically;
+                        from v2: A=previous, B=current)
+      renders/          requested PNG views
+
+  The viewer can inspect parts and groups, compare versions, and export an
+  on-demand turntable GIF. When used by itself, `--no-preview` skips only
+  preview.png and per-part previews; viewer.html, its GLB, and diff PNGs still
+  generate. `--no-view` prevents the automatic browser launch without removing
+  viewer artifacts.
+  Share project_viewer.url for a stable local page that follows successful
+  builds, reuses an active tab, and preserves compatible camera/review state.
+  The viewer field remains the immutable snapshot for this particular version.
+  `--no-diff` skips automatic comparison with the prior version; an explicit
+  `agentcad diff` remains available. Combine
+  `--no-preview --no-diff --no-view` for the core-only fast path: output.step,
+  the saved script, meta.json (including metrics), and only explicitly
+  requested exports.
+
+COMMAND REFERENCE: CREATE AND IMPORT
+  agentcad init [--name NAME] [--force]
+    Initialize a build123d project. Subsequent run, docs, help, and skill commands follow that project mode.
+    --force replaces an existing manifest.
+
+  agentcad run SCRIPT --label LABEL [OPTIONS]
+    Execute a script and produce a versioned STEP, metrics, viewer, and preview.
+    Passing a STEP/STP/BREP path dispatches to `agentcad import` automatically.
+    --label LABEL        Name this version; outputs.step is the artifact path.
+                         Required unless --dry-run.
+    --output LABEL       Deprecated compatibility alias for --label. It never
+                         denotes an output path.
+    --idempotency-key KEY Save before sending; retry identical source/options
+                         without executing again. Repairs need a new key.
+    --status             Read a run by key without SCRIPT or --label, including
+                         after source edits/removal. See docs run-retries.
+    --render VIEWS       Named views, `all`, angle azimuth:elevation, or a mix:
+                         front,right,45:30
+    --export FORMATS     Comma-separated stl, glb, obj. Explicit GLB appears in
+                         outputs.glb; viewer_glb normally generates separately.
+                         Normal mode: STEP is always produced; read outputs.step.
+                         With --stage, prepare diagnostics from change.geometry.
+    --preview / --no-preview
+                         Generate or skip the agent-readable composite and
+                         per-part previews. Preview is on by default (~2-4s).
+                         Staged candidates prepare views separately.
+    --view / --no-view   Open or reuse the live project after success (default on).
+                         From v2, previous/current comparison is preloaded.
+    --diff / --no-diff   Generate or skip automatic comparison with the prior
+                         successful version (default on).
+    --params K=V,...     Override top-level constants; values may be numbers,
+                         booleans, or strings.
+    --runtime ENGINE     Explicit compatibility override; see
+                         `agentcad docs runtimes`.
+    --dry-run            Return validation and metrics without consuming a
+                         version or writing artifacts. --label is optional.
+
+  agentcad import FILE [--label LABEL] [--init] [--no-diff]
+    Adopt STEP/STP/BREP as a versioned baseline with provenance. --init creates
+    a manifest when needed. Later render, view, measure, parts, and diff commands
+    work on an imported version like a scripted one. --no-diff skips the
+    automatic prior-version comparison without disabling explicit diff commands.
+
+COMMAND REFERENCE: RENDER, EXPORT, AND REVIEW
+  agentcad viewer [open|configure|status|stop]
+    Open or configure the live project (default: open), inspect the local
+    service, or stop it. Its URL survives service restarts; the next viewed
+    build starts it again.
+
+  agentcad render STEP --view SPEC [OPTIONS]
+    Render PNGs after a run. SPEC accepts named views, `all`, custom
+    azimuth:elevation, or a mix. Camera options: --zoom N, --size WxH,
+    --msaa N, --focus x,y,z, --no-fit, and --name LABEL (single view only).
+
+  agentcad export STEP --format stl,glb,obj
+    Export one or more mesh formats. GLB auto-colors individual solids.
+
+  agentcad view FILE [FILE_B] [--overlay] [--measure] [--spec spec.json]
+    Open an explicit browser review for STEP/STP or GLB; STEP auto-converts.
+    A second file opens synchronized A/B comparison, or a blue/orange overlay
+    with --overlay. Two STEP files also produce centered 2D projection and
+    source-frame 3D volume artifacts. --measure embeds geometry measurements;
+    --spec runs the checklist and opens Spec check mode. Measurement and spec
+    review require STEP/STP source geometry.
+
+  agentcad diff REF1 REF2 [--visual] [--overlay]
+    Compare version metrics, outputs, parameters, and parts. Refs may be version
+    numbers, labels, or STEP/BREP paths. Closed solids also return actual shared,
+    reference-only, and candidate-only source-frame volumes; no alignment is
+    applied. --visual opens the browser comparison and writes colored volume
+    artifacts; --overlay selects its tinted interactive mode.
+    Comparison responses expose comparison_phases; read each status and
+    duration_ms to distinguish source loading, rendering, 2D projection,
+    exact_3d_comparison, approximate_3d_comparison, artifact export, and viewer
+    generation.
+    Exact 3D work runs in a terminable worker with a 30s default budget.
+    Set AGENTCAD_DIFF_TIMEOUT_S=N to override it; 0 disables this dedicated
+    limit for diagnostics. A timeout preserves completed projection results
+    and the committed version, then automatically runs a bounded approximate
+    voxel comparison. Approximate results report method, resolution_mm, and a
+    non-strict error_estimate; its absolute_volume values are heuristic errors,
+    not measurements. Exact diagnostics remain in exact_attempt.
+    Set AGENTCAD_APPROX_DIFF_TIMEOUT_S or AGENTCAD_APPROX_RESOLUTION_MM to tune
+    the fallback. Exact results use independent inputs and one non-destructive
+    exact partition. Native diagnostics appear at comparison_3d.kernel for an
+    exact result and comparison_3d.exact_attempt.kernel after fallback;
+    exact_partition_runs distinguishes that pass from compound canonicalization,
+    and repeated native messages include counts. volume_semantics explains
+    compound overlap only when applicable.
+    Impossible or non-conserving volumes are rejected. If exact volumes are needed,
+    retry `agentcad diff OLD NEW` with a larger budget instead of rerunning CAD.
+
+  agentcad parts list REF
+  agentcad parts show REF PART_ID
+    List captured parts/groups or return one stable part record. REF may be a
+    number, vN, label, version directory, current, or latest.
+
+  agentcad parts view REF [--isolate ID] [--hide ID] [--ghost-rest] [--focus ID]
+                          [--isolate-group GROUP] [--hide-group GROUP]
+                          [--focus-group GROUP] [--label TEXT] [--note TEXT]
+                          [--no-open]
+    Open a part review handoff in the canonical live viewer with comments
+    enabled. Repeat --isolate/--hide for parts, or --isolate-group/--hide-group
+    for groups; use --ghost-rest, --focus, --focus-group, --label, --note, and
+    --no-open as needed. Part visibility is temporary; submitted comments are saved.
+
+  agentcad review list [--status open]
+  agentcad review show COMMENT_ID
+  agentcad review comment --message TEXT --part PART_ID [--version REF]
+                          [--scope current|previous|both] [--point-mm X,Y,Z]
+  agentcad review reply COMMENT_ID --message TEXT [--version REF]
+  agentcad review resolve COMMENT_ID [--message TEXT] [--version REF]
+  agentcad review reopen COMMENT_ID [--message TEXT]
+    Read and participate in spatial review threads. Agents may initiate an open
+    thread on a named part; humans and agents may both
+    reply, resolve, and reopen; actor, message, timestamp, and revision history
+    are retained. `mark-addressed` remains available for compatibility.
+    Use the canonical live viewer (`agentcad viewer open`, `agentcad view`,
+    `agentcad parts view`, or `project_viewer.url`) to add comments.
+    `agentcad review --build-dir PATH ...` selects an independent build history.
+
+COMMAND REFERENCE: VERIFY AND DEBUG
+  agentcad measure FILE [OPTIONS]
+    Return dimensions, metrics, and compact feature summaries for STEP/STP/BREP.
+    --features includes full solid/face/edge lists; --cylinders-only trims the
+    response. Filter cylinder buckets with --diameter N [--tolerance N] and
+    --axis +/-x|+/-y|+/-z|other. Lists are capped; use --limit or --no-limit.
+
+  agentcad check-spec FILE SPEC.json
+    Compare cylindrical features to an explicit checklist. Example:
+      {"features":[{"name":"bolt_holes","type":"cylinder",
+                    "diameter_mm":6,"count":4}]}
+    `status: success` means the check ran; inspect `passed` to determine whether
+    the model meets the spec. Results include matches, missing features, and
+    count errors. Specs may set diameter/count tolerances and an axis.
+
+  agentcad inspect FILE [--validate-only] [--validation-timeout SECONDS]
+                        [--ids] [--summary] [--limit N|--no-limit]
+  agentcad inspect IMPORTED_STEP [--id TYPED_ID] --image [--isolate]
+    Retrieve an overall or ID-targeted four-view PNG with dimensions and labels.
+    --isolate requires --id. Images and build123d selectors use the same IDs.
+  agentcad inspect IMPORTED_STEP --report [--no-images] [--max-images 0..9]
+                        [--text-budget N]
+    Bounded quality/inventory report and ranked part/face-edge sample bundle.
+    Context window and image-token cost remain explicitly unknown.
+    Report recognized format and, for STEP/STP/BREP, solids, shells, face
+    orientations, edges, free edges, and validity. --summary clusters topology;
+    --ids returns 1-indexed feature IDs used by editing helpers. Lists are capped
+    unless --no-limit is requested. Validation reports native_load,
+    structural_validation, topology_extraction, and feature_extraction phases.
+    --validate-only skips deep topology; AGENTCAD_INSPECT_TIMEOUT_S configures
+    the same budget as --validation-timeout (90s default, 0 disables it).
+
+COMMAND REFERENCE: PROJECT AND INTEGRATIONS
+  agentcad context
+    Return project name, current version, version history, pending review
+    feedback, tool version, and interrupted versions needing recovery.
+
+  agentcad recover VERSION_DIR [--make-current]
+    Validate an interrupted directory's output.step and safely restore its
+    metadata/history entry with atomic JSON replacements. Recovery never deletes
+    the directory, STEP, or source files and does not change current unless
+    --make-current is explicitly passed.
+
+  agentcad docs [SECTION] [--runtime ENGINE]
+    Read the full built-in documentation or one section. Useful sections include
+    quickstart, preamble, commands, workflow, recovery, render, measure,
+    check-spec, inspect, parts, editing, helpers, patterns, runtimes, feedback,
+    and mcp.
+
+  agentcad instructions install
+    Install or refresh the full agent guide in AGENTS.md/CLAUDE.md so future
+    agents receive it automatically. `agentcad init` runs this by default.
+
+  agentcad skill install
+  agentcad skill show
+    Install or refresh the Claude Code skill in the current project (also run
+    by `agentcad init` by default), or return its content as JSON for another
+    agent integration.
+
+  agentcad feedback
+  agentcad feedback --template --output feedback.md
+  agentcad feedback --file feedback.md [--local-only | --send]
+  agentcad feedback "MESSAGE" [--local-only | --send]
+  agentcad feedback "MESSAGE" --diagnostics [--max-entries N]
+  agentcad feedback --send-diagnostics reviewed.json --send
+    Record quick notes or guided reports locally. The human can enable/revoke
+    brief observation + version sharing in the viewer's Feedback sharing panel.
+    --send is for a human-requested one-off upload; no diagnostics are attached.
+    --diagnostics previews the complete LOCAL payload for review and redaction.
+    --send-diagnostics requires explicit human authorization of that payload.
+    --local-only suppresses automatic sharing. --file - reads stdin.
+    Explicit --template without --output exports Markdown rather than JSON.
+
+  agentcad subscribe EMAIL
+    Request product updates. Subscription uses email confirmation (double opt-in).
+
+JSON RESPONSE CONTRACT
+  Agent-facing command results are JSON with "command" and "status" keys.
+  Successful `run` results also include "runtime". Run-specific statuses:
+    "success"          primary command work completed; inspect artifact statuses.
+                       sketch_only=true: the script called only show_regions();
+                       region maps written in vN_LABEL_sketch/ (uses a version
+                       number), no STEP, current unchanged
+    "failed"           script execution failed; consumes a version and creates
+                       v{N}_{label}_failed/ with the script and metadata
+    "error"            CLI/input error; no accepted CAD output
+    "validation_error" static script check failed; no numbered version;
+                       source and diagnostics may be retained under change
+    "invalid_geometry" script/import produced an invalid final B-rep; records
+                       a numbered diagnostic attempt unless --dry-run, writes no
+                       STEP, and does not advance current; see
+                       version_recorded/current_advanced
+
+  Run/import metrics include bounding_box, dimensions, volume, surface_area,
+  center_of_mass, face_count, edge_count, is_valid, and reliable. is_valid is
+  the selected profile's verdict: by default the kernel check, closed shells,
+  and manifold mesh. Kernel mode skips closure/mesh; true there does not
+  establish delivery readiness. Run delivery_readiness.ready requires every
+  deliverable geometry gate, with skipped/incomplete gates named. Declared
+  failed, pending or stale specs also block delivery; recheck the same spec.
+  metrics.is_valid=false takes the invalid_geometry path with
+  validation.first_failure named; null means a layer could not finish.
+  --dry-run is explicitly metrics only. Check
+  metrics before rendering; visual appearance alone does not prove dimensional
+  correctness. See `agentcad docs validation`.
+
+  Materialized run/import responses separate `core.status` from `artifacts`.
+  Core success is committed before optional work. Each artifact reports pending,
+  success, unavailable, timeout, failed, or skipped; a non-success artifact does
+  not reverse core success or remove the registered STEP. Keep and use that STEP;
+  retry only the optional render/view work if you need it.
+
+  Normal acceptance returns a durable `promotion` receipt for the exact checked
+  revision. `not_promoted` with selection_changed means a newer edit superseded
+  this build; its diagnostic geometry remains retained and current is unchanged.
+  Inspect/reconcile before rerunning the current script or import. This conflict
+  is separate from a measured geometry failure. See `agentcad docs check-spec`
+  for retained requirements, receipts, and delayed automatic acceptance.
+
+  Use run/import --stage to save a checked experiment without replacing the
+  accepted model. Open it with view REVISION, then accept its saved bytes with
+  promote REVISION --idempotency-key KEY. Read promote --idempotency-key KEY
+  --status after interruption; repeat the same key to resume/replay safely.
+  See `agentcad docs promote`.
+
+SPEC AND MEASUREMENT CHECKS
+  When requirements include explicit holes, bores, diameters, counts, or
+  overall dimensions:
+    1. Check run.metrics: dimensions, volume, face_count, and is_valid.
+    2. Read preview.png and, when iterating, diff_side.png.
+    3. Run `agentcad measure` on output.step.
+    4. Run `agentcad check-spec` for explicit cylindrical requirements.
+       Revise before marking the model done when `passed` is false.
+    5. Run `agentcad inspect` when an existing source CAD file or successful
+       output STEP has topology that looks wrong. An `invalid_geometry` run has
+       no output STEP; repair its recorded script/source using response metrics.
+    6. Review the automatically opened viewer with the user. Use
+       `agentcad view old.step new.step` for an explicit non-adjacent comparison.
+
+DEBUGGING
+  Geometry wrong? Check metrics first — volume and dimensions catch most issues.
+  $ agentcad run script.py --label test --dry-run        # metrics, no disk artifacts
+  $ agentcad measure v1_test/output.step                  # dimensions + feature sizes
+  $ agentcad check-spec v1_test/output.step spec.json     # compare against intended features
+  $ agentcad inspect v1_test/output.step                  # successful STEP deep-dive
+
+  Geometry edits belong in script.py or an imported model's edit.py; helper
+  names such as fillet_edges are Python calls, not top-level commands. A failed
+  run returns outputs.step=null and an exact rerun command. Never repair STEP by
+  writing or truncating text; use agentcad run or import so the CAD kernel writes it.
+    Hollow shape?     -> free_edge_count > 0, shell not closed
+    Inverted normals? -> face_orientations imbalanced
+    Invalid?          -> is_valid: false
+  $ agentcad render v1_test/output.step --view all        # visual from 4 angles
+
+MCP INTEGRATION
+  Install the extra and add agentcad to .mcp.json for Claude Code, Cursor,
+  Windsurf, or another MCP-compatible agent:
+
+    $ pip install 'agentcad[mcp]'
+    {"agentcad": {"command": "python", "args": ["-m", "agentcad.mcp"]}}
+
+  This exposes agentcad operations as native agent tools.

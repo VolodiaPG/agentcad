@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.versions.crate.given use append-given, next-given, number-given
+from Rattle.versions.specs use NoFolderHas, NoRecordHas, below, digits
+from Rattle.versions.types use LIMIT
+from RattleOwnership.References use MutValue
+use Rattle.versions.specs as specs
+from std.List use List, ◌++◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub number {𝓁} : number-given {𝓁, _}
+number = record {
+  loop-byte = λ now.
+      (below LIMIT (digits now.found now.byte-iterator) ≡ below LIMIT (specs.number now.name.now))
+      × (below LIMIT now.found ≡ now.found);
+}
+
+-- A number after those so far is free if what is left doesn't use it.
+abbrev pub next {𝓁} : next-given {𝓁, _}
+next = record {
+  loop-folder = λ now.
+      (n : ℕ) → now.used < n → n < LIMIT → NoFolderHas n now.folder-iterator → NoFolderHas n now.folders.now;
+  loop-number = λ now.
+      ((n : ℕ) → now.used < n → n < LIMIT → NoFolderHas n now.folders.now)
+      × ((n : ℕ) → now.used < n → NoRecordHas n now.number-iterator → NoRecordHas n now.recorded.now);
+}
+
+abbrev pub write-size : ℕ → MutValue (List ℕ) → ℕ
+write-size number out = number
+
+abbrev pub append {𝓁} : append-given {𝓁, _}
+append = record { loop-byte = λ now. now.out.old ++ now.byte-iterator ≡ now.args.out.old ++ now.bytes.now }

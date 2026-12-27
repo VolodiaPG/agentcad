@@ -1,0 +1,35 @@
+from projects import built, commented, empty, fresh
+
+# The new records carry the time of each run.
+T = ["at"]
+CASES = [
+    {"name": "no-project", "setup": empty, "argv": ["review", "list"]},
+    {"name": "empty", "setup": fresh, "argv": ["review", "list"]},
+    {"name": "list", "setup": commented, "argv": ["review", "list"], "ignore": T},
+    {"name": "list-draft", "setup": commented, "argv": ["review", "list", "--status", "draft"], "ignore": T},
+    {"name": "list-open", "setup": commented, "argv": ["review", "list", "--status", "open"], "ignore": T},
+    {"name": "show", "setup": commented, "argv": ["review", "show", "C2"], "ignore": T},
+    {"name": "show-missing", "setup": commented, "argv": ["review", "show", "C99"]},
+    {"name": "submit", "setup": commented, "argv": ["review", "submit"], "ignore": T},
+    {"name": "submit-one", "setup": commented, "argv": ["review", "submit", "C5", "C99"], "ignore": T},
+    {"name": "submit-none", "setup": commented, "argv": ["review", "submit", "C1"]},
+    {"name": "addressed", "setup": commented, "argv": ["review", "mark-addressed", "C1", "--version", "1", "--message", " ok "], "ignore": T},
+    {"name": "addressed-state", "setup": commented, "argv": ["review", "mark-addressed", "C3", "--version", "1"]},
+    {"name": "addressed-version", "setup": commented, "argv": ["review", "mark-addressed", "C1", "--version", "9"]},
+    {"name": "addressed-comment", "setup": commented, "argv": ["review", "mark-addressed", "C9", "--version", "1"]},
+    {"name": "addressed-revision", "setup": commented, "argv": ["review", "mark-addressed", "C1", "--version", "r_" + "0" * 32]},
+    {"name": "reply", "setup": commented, "argv": ["review", "reply", "C2", "--message", "again", "--version", "v2"], "ignore": T},
+    {"name": "reply-draft", "setup": commented, "argv": ["review", "reply", "C4", "--message", "x"]},
+    {"name": "reply-resolved", "setup": commented, "argv": ["review", "reply", "C3", "--message", "x"]},
+    {"name": "reply-empty", "setup": commented, "argv": ["review", "reply", "C1", "--message", "  "]},
+    {"name": "resolve", "setup": commented, "argv": ["review", "resolve", "C1", "--message", "bye"], "ignore": T},
+    {"name": "reopen", "setup": commented, "argv": ["review", "reopen", "C3"], "ignore": T},
+    {"name": "reopen-open", "setup": commented, "argv": ["review", "reopen", "C1"]},
+    {"name": "comment", "setup": commented, "argv": ["review", "comment", "--part", "{part}", "--message", "new"], "ignore": T},
+    {"name": "comment-point", "setup": commented, "argv": ["review", "comment", "--part", "{part}", "--message", "new", "--point-mm", "1, 2.5,-3", "--scope", "both"], "ignore": T},
+    {"name": "comment-previous", "setup": commented, "argv": ["review", "comment", "--part", "{part}", "--message", "new", "--scope", "previous", "--version", "1"]},
+    {"name": "comment-point-bad", "setup": commented, "argv": ["review", "comment", "--part", "{part}", "--message", "new", "--point-mm", "1,2"]},
+    {"name": "comment-part", "setup": commented, "argv": ["review", "comment", "--part", "nope", "--message", "new"]},
+    {"name": "comment-blank", "setup": commented, "argv": ["review", "comment", "--part", "{part}", "--message", " "]},
+    {"name": "comment-version", "setup": built, "argv": ["review", "comment", "--part", "x", "--message", "m", "--version", "9"]},
+]

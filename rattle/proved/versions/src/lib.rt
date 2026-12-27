@@ -1,0 +1,93 @@
+//! The numbers and folder names of a project's versions.
+//!
+//! A new version must never write into the folder of an old one. The contracts say why it can't: a new number belongs
+//! to no folder and to no record, and each folder that is named here shows its number when the name is read again.
+#![total]
+
+use alloc::vec::Vec;
+
+/// Numbers are stored as `i64`, so a larger one is neither read nor given out.
+const LIMIT: u64 = 9223372036854775808;
+
+/// The number of a version folder, which is called `v12` or `v12_label`. None for any other name.
+pub fn number(name: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.below types.LIMIT (specs.number name.now) }
+{
+    if name.is_empty() || name[0] != b'v' {
+        return None;
+    }
+    let mut found = None;
+    for &byte in &name[1..] {
+        if byte < b'0' || b'9' < byte {
+            return if byte == b'_' { found } else { None };
+        }
+        let before = found.unwrap_or(0);
+        if before > LIMIT / 10 {
+            return None;
+        }
+        let number = before * 10 + (byte - b'0') as u64;
+        if number >= LIMIT {
+            return None;
+        }
+        found = Some(number);
+    }
+    found
+}
+
+/// The number for a new version, after all that are in use. None if there is none left.
+pub fn next(folders: &[&[u8]], recorded: &[u64]) -> Option<u64>
+    ensures no_folder { (n : ℕ) → result ≡ Some n → specs.NoFolderHas n folders.now }
+    ensures no_record { (n : ℕ) → result ≡ Some n → specs.NoRecordHas n recorded.now }
+{
+    let mut used = 0;
+    for &folder in folders {
+        if let Some(number) = number(folder) {
+            if number > used {
+                used = number;
+            }
+        }
+    }
+    for &number in recorded {
+        if number > used {
+            used = number;
+        }
+    }
+    if used >= LIMIT - 1 {
+        return None;
+    }
+    Some(used + 1)
+}
+
+/// The folder's name for a version. It is only `v12` if that is the label too.
+pub fn folder(number: u64, label: &[u8], suffix: &[u8]) -> Vec<u8>
+    ensures reads_back { specs.number result ≡ Some number }
+    ensures stays_inside { specs.HasNoSlash label.now → specs.HasNoSlash suffix.now → specs.IsOneStep result }
+{
+    let mut name = Vec::new();
+    name.push(b'v');
+    write(number, &mut name);
+    if !suffix.is_empty() || name.as_slice() != label {
+        name.push(b'_');
+        append(&mut name, label);
+        append(&mut name, suffix);
+    }
+    name
+}
+
+/// Adds a number's decimal digits.
+fn write(number: u64, out: &mut Vec<u8>)
+    ensures { specs.Writes number out }
+{
+    if number >= 10 {
+        write(number / 10, out);
+    }
+    out.push(b'0' + (number % 10) as u8);
+}
+
+fn append(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &byte in bytes {
+        out.push(byte);
+    }
+}

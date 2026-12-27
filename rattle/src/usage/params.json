@@ -1,0 +1,255 @@
+{
+ "changes list:limit": {
+  "type": "integer range",
+  "min": 1,
+  "max": 100,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud measure:version": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud inspect:version": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud inspect:limit": {
+  "type": "integer range",
+  "min": 1,
+  "max": 1000,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud check-spec:version": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud render:version": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud diff:from_version": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud diff:to_version": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud export:version": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud job:wait_seconds": {
+  "type": "integer range",
+  "min": 0,
+  "max": 60,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud download:version": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud activity:limit": {
+  "type": "integer range",
+  "min": 1,
+  "max": 100,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud billing statement:limit": {
+  "type": "integer range",
+  "min": 1,
+  "max": 100,
+  "min_open": false,
+  "max_open": false
+ },
+ "cloud retention set:revision": {
+  "type": "integer range",
+  "min": 0,
+  "min_open": false,
+  "max_open": false
+ },
+ "feedback:feedback_file": {
+  "type": "file"
+ },
+ "feedback:max_entries": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "feedback:send_diagnostics": {
+  "type": "file"
+ },
+ "import:max_images": {
+  "type": "integer range",
+  "min": 0,
+  "max": 9,
+  "min_open": false,
+  "max_open": false
+ },
+ "import:text_budget": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "import:inspection_wait_timeout": {
+  "type": "float range",
+  "min": 0,
+  "min_open": false,
+  "max_open": false
+ },
+ "import:context_window": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "import:response_budget": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "import:response_text_budget": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "import:image_budget": {
+  "type": "integer range",
+  "min": 0,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:page_size": {
+  "type": "integer range",
+  "min": 1,
+  "max": 100,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:search_images": {
+  "type": "integer range",
+  "min": 0,
+  "max": 10,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:max_images": {
+  "type": "integer range",
+  "min": 0,
+  "max": 9,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:text_budget": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:wait_timeout": {
+  "type": "float range",
+  "min": 0,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:artifact_offset": {
+  "type": "integer range",
+  "min": 0,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:artifact_bytes": {
+  "type": "integer range",
+  "min": 1,
+  "max": 49152,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:id_limit": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:validation_timeout": {
+  "type": "float range",
+  "min": 0,
+  "min_open": false,
+  "max_open": false,
+  "envvar": "AGENTCAD_INSPECT_TIMEOUT_S",
+  "show_envvar": true
+ },
+ "inspect:context_window": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:response_budget": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:response_text_budget": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "inspect:image_budget": {
+  "type": "integer range",
+  "min": 0,
+  "min_open": false,
+  "max_open": false
+ },
+ "measure:diameter": {
+  "type": "float"
+ },
+ "measure:diameter_tolerance": {
+  "type": "float range",
+  "min": 0,
+  "min_open": false,
+  "max_open": false
+ },
+ "measure:feature_limit": {
+  "type": "integer range",
+  "min": 1,
+  "min_open": false,
+  "max_open": false
+ },
+ "render:zoom": {
+  "type": "float"
+ },
+ "render:msaa": {
+  "type": "integer range",
+  "min": 0,
+  "max": 16,
+  "min_open": false,
+  "max_open": false
+ }
+}

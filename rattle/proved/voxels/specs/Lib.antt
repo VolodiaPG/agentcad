@@ -1,0 +1,56 @@
+-- What the counts of a voxel grid mean.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.voxels.types use
+    Candidate, CandidateOnly, Reference, ReferenceOnly, Region, Shared, Union
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub from native.List use get_or
+
+-- Whether a cell belongs to a region. It is 1 where only the reference is, 2 where only the candidate is, 3 where both are.
+abbrev pub has : Region → ℕ → Bool
+has Reference cell = eqb cell 1 || eqb cell 3
+has Candidate cell = eqb cell 2 || eqb cell 3
+has Shared cell = eqb cell 3
+has ReferenceOnly cell = eqb cell 1
+has CandidateOnly cell = eqb cell 2
+has Union cell = eqb cell 1 || (eqb cell 2 || eqb cell 3)
+
+abbrev pub count : Region → List ℕ → ℕ
+count region [] = 0
+count region (cell ∷ rest) = cond (has region cell) 1 0 + count region rest
+
+-- These are the cells of a grid of that size, and there are some.
+abbrev pub Fits : List ℕ → (nx ny nz : ℕ) → Type 0
+Fits cells nx ny nz = (nx * ny * nz ≡ length cells) × 0 < length cells
+
+-- Where a cell stands among all: by rows along x, then y, then z.
+abbrev pub place : (nx ny x y z : ℕ) → ℕ
+place nx ny x y z = (z * ny + y) * nx + x
+
+-- The sum of `f` at the numbers below a limit.
+abbrev pub sum_below : ℕ → (ℕ → ℕ) → ℕ
+sum_below zero f = 0
+sum_below (suc n) f = sum_below n f + f n
+
+mod _ (region : Region) (cells : List ℕ) (nx ny nz : ℕ) where
+  abbrev pub inside : (x y z : ℕ) → Bool
+  inside x y z = has region (get_or cells (place nx ny x y z) 0)
+
+  -- Whether the region has all six cells beside this one. It has none outside the grid.
+  abbrev pub enclosed : (x y z : ℕ) → Bool
+  enclosed x y z =
+      ltb 0 x && (inside (x - 1) y z && (ltb (x + 1) nx && (inside (x + 1) y z
+      && (ltb 0 y && (inside x (y - 1) z && (ltb (y + 1) ny && (inside x (y + 1) z
+      && (ltb 0 z && (inside x y (z - 1) && (ltb (z + 1) nz && inside x y (z + 1)))))))))))
+
+  -- 1 for a cell at the region's surface, and 0 for any other.
+  abbrev pub exposed : (x y z : ℕ) → ℕ
+  exposed x y z = cond (inside x y z && not (enclosed x y z)) 1 0
+
+  abbrev pub surface : ℕ
+  surface = sum_below nz λ z. sum_below ny λ y. sum_below nx λ x. exposed x y z

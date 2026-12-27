@@ -1,0 +1,75 @@
+-- `read` takes the bytes one by one, as its specification does.
+from RattleGenerated.Prelude use ThisTarget
+mod Reading ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌
+from Rattle.json_text.crate.needs use
+    read-loop-index-preserved-goal, read-returns-else-hex-goal, read-returns-else-short-goal,
+    read-returns-then-byte-eq34-goal, read-returns-then-byte-lt32-goal
+from Rattle.json_text.specs use drop, start
+from Rattle.json_text.types use Escape, Hex, Plain, State
+use Rattle.json_text.specs as specs
+from native.List use drop-eq-get_or-cons, get_elem?, get_elem?-eq-get_or, get_or, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, sym, ◌∙◌, ◌≡◌
+
+some_is : {a b : ℕ} → some a ≡ some b → a ≡ b
+some_is same = grind_qf
+
+-- The byte at an index is the first of those that are left.
+next : (bytes : List ℕ) (index byte : ℕ)
+    → index < length bytes → get_elem? bytes index ≡ some byte → drop index bytes ≡ byte ∷ drop (index + 1) bytes
+next bytes index byte inside is =
+    let same = some_is (sym (get_elem?-eq-get_or bytes 0 inside) ∙ is) in
+    let after : suc index ≡ index + 1 = omega in
+    drop-eq-get_or-cons bytes index 0 inside ∙ λ i. same i ∷ drop (after i) bytes
+
+here : (bytes before : List ℕ) (index byte : ℕ) (state now : State)
+    → index < length bytes → get_elem? bytes index ≡ some byte → now ≡ state
+    → specs.read now before (drop index bytes) ≡ specs.read start [] bytes
+    → specs.read start [] bytes ≡ specs.read state before (byte ∷ drop (index + 1) bytes)
+here bytes before index byte state now inside is same before_it =
+    sym before_it ∙ ap₂ (λ s b. specs.read s before b) same (next bytes index byte inside is)
+
+pub read-returns-then-byte-lt32 {𝓁} : read-returns-then-byte-lt32-goal {𝓁}
+read-returns-then-byte-lt32 known =
+    let now = known.loop-index in
+    let step = here known.args.bytes.now now.out now.index known.element-bytes.value _ now.state
+      (omega only (known.loop-index-test.is, known.len.ensures.value)) known.element-bytes.is known.in-Plain.is now.invariant.0 in
+    grind_qf step
+
+pub read-returns-then-byte-eq34 {𝓁} : read-returns-then-byte-eq34-goal {𝓁}
+read-returns-then-byte-eq34 known =
+    let now = known.loop-index in
+    let step = here known.args.bytes.now now.out now.index known.element-bytes.value _ now.state
+      (omega only (known.loop-index-test.is, known.len.ensures.value)) known.element-bytes.is known.in-Plain.is now.invariant.0 in
+    grind_qf step
+
+pub read-returns-else-short {𝓁} : read-returns-else-short-goal {𝓁}
+read-returns-else-short known =
+    let now = known.loop-index in
+    let step = here known.args.bytes.now now.out now.index known.element-bytes.value _ now.state
+      (omega only (known.loop-index-test.is, known.len.ensures.value)) known.element-bytes.is known.in-Escape.is now.invariant.0 in
+    grind_qf step
+
+pub read-returns-else-hex {𝓁} : read-returns-else-hex-goal {𝓁}
+read-returns-else-hex known =
+    let now = known.loop-index in
+    let step = here known.args.bytes.now now.out now.index known.element-bytes.value _ now.state
+      (omega only (known.loop-index-test.is, known.len.ensures.value)) known.element-bytes.is known.in-Hex.is now.invariant.0 in
+    grind_qf step
+
+pub read-loop-index-preserved {𝓁} : read-loop-index-preserved-goal {𝓁}
+read-loop-index-preserved known =
+    let now = known.loop-index in
+    let inside : now.index < length known.args.bytes.now = omega only (known.loop-index-test.is, known.len.ensures.value) in
+    let from = λ (state : State) (same : now.state ≡ state).
+        here known.args.bytes.now now.out now.index known.element-bytes.value state now.state inside known.element-bytes.is same
+          now.invariant.0 in
+    elim known.match-state.branch [
+      | inl way ↦ let step = from _ way.in-Plain.is in (grind_qf step, grind_qf, omega, omega)
+      | inr (inl way) ↦ let step = from _ way.in-Escape.is in (grind_qf step, grind_qf, omega, omega)
+      | inr (inr way) ↦ let step = from _ way.in-Hex.is in (grind_qf step, grind_qf, omega, omega)
+    ]

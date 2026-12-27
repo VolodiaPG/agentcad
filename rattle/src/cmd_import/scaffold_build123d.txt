@@ -1,0 +1,37 @@
+"""Edit script for `@LABEL@` (imported from `@ORIGINAL@`).
+
+Modify the imported part below, then run:
+
+    agentcad run edit.py --label my_edit
+
+Each run produces a new version that auto-diffs against the most recent
+prior version (the imported baseline on first run; your previous edit
+on subsequent runs). Use `agentcad diff @LABEL@ my_edit` for an explicit
+comparison against the import.
+"""
+from build123d import *
+
+
+# load_step() returns the imported baseline as a build123d Part.
+# Part topology collections are methods: base.solids(), base.faces(), base.edges().
+# Use base.bounding_box() when the edit itself needs the bounds; for read-only
+# dimensions and feature discovery, prefer `agentcad measure` / `agentcad inspect`.
+base = load_step(@STEP@)
+
+
+# --- Edit here ---------------------------------------------------------------
+# Examples (delete or replace as needed):
+#
+#   target features by ID — run `agentcad inspect <step> --ids` to see them:
+#     result = fillet_edges(base, [4, 6, 8, 9], 0.5)   # IDs from inspect output
+#     result = chamfer_edges(base, 4, 1.0)             # single ID also works
+#     result = shell_faces(base, top_face_id, -1.5)    # negative = inward wall
+#
+#   or use build123d operators directly:
+#     result = base + Box(10, 10, 5).move(Location((25, 0, 0)))   # union
+#     result = base - Cylinder(radius=2.5, height=20)             # cut
+#
+result = base
+
+
+show_object(result)

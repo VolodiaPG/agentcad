@@ -1,0 +1,4 @@
+host c:../../native/host.c
+json_text    ../../proved/json_text/src/lib.rt core alloc
+base ../../src/base/lib.rs std host json_text
+basecheck main.rs std base

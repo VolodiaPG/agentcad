@@ -1,0 +1,120 @@
+//! Counts the cells of a grid that two models occupy, for the approximate comparison of their volumes.
+//!
+//! These counts become the volumes that an agent reads, so they are proved to be right: specs/Lib.antt says what
+//! each one means. The proofs also show that no index is out of bounds, so nothing is checked at run time.
+#![total]
+
+/// A part of the space that two models take up.
+#[derive(Clone, Copy)]
+pub enum Region {
+    Reference,
+    Candidate,
+    Shared,
+    ReferenceOnly,
+    CandidateOnly,
+    Union,
+}
+
+impl Region {
+    /// Whether a cell belongs to it. A cell is 1 where only the reference is, 2 where only the candidate is, and 3
+    /// where both are.
+    pub fn has(self, cell: u8) -> bool
+        ensures { result ≡ specs.has self cell }
+    {
+        match self {
+            Region::Reference => cell == 1 || cell == 3,
+            Region::Candidate => cell == 2 || cell == 3,
+            Region::Shared => cell == 3,
+            Region::ReferenceOnly => cell == 1,
+            Region::CandidateOnly => cell == 2,
+            Region::Union => cell == 1 || cell == 2 || cell == 3,
+        }
+    }
+}
+
+/// The cells of a grid, by rows along x, then y, then z.
+#[derive(Clone, Copy)]
+pub struct Grid<'a> {
+    cells: &'a [u8],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    ghost fits: { specs.Fits cells.now nx ny nz },
+}
+
+impl<'a> Grid<'a> {
+    /// None if there are no cells, or not as many as a grid of that size has.
+    pub fn new(cells: &'a [u8], nx: usize, ny: usize, nz: usize) -> Option<Grid<'a>>
+        ensures {
+            elim result [
+              | Some grid ↦ (grid.cells ≡ cells) × (grid.nx ≡ nx) × (grid.ny ≡ ny) × (grid.nz ≡ nz)
+              | None ↦ ¬ specs.Fits cells.now nx ny nz
+            ]
+        }
+    {
+        if cells.is_empty() || nx.checked_mul(ny)?.checked_mul(nz)? != cells.len() {
+            return None;
+        }
+        Some(Grid { cells, nx, ny, nz })
+    }
+
+    /// How many cells a region has.
+    pub fn count(self, region: Region) -> usize
+        ensures { result ≡ specs.count region self.cells.now }
+    {
+        let mut found = 0;
+        for &cell in self.cells {
+            if region.has(cell) {
+                found += 1;
+            }
+        }
+        found
+    }
+
+    /// How many cells of a region have a side that they don't share with another cell of it.
+    pub fn surface(self, region: Region) -> usize
+        ensures { result ≡ specs.surface region self.cells.now self.nx self.ny self.nz }
+    {
+        let mut found = 0;
+        let mut at = 0;
+        for z in 0..self.nz {
+            for y in 0..self.ny {
+                for x in 0..self.nx {
+                    if self.is_in(region, at) && !self.is_enclosed(region, at, x, y, z) {
+                        found += 1;
+                    }
+                    at += 1;
+                }
+            }
+        }
+        found
+    }
+
+    fn is_in(self, region: Region, at: usize) -> bool
+        requires { at < length self.cells.now }
+        ensures { result ≡ specs.has region (specs.get_or self.cells.now at 0) }
+    {
+        region.has(self.cells[at])
+    }
+
+    /// Whether the region has all six cells beside one.
+    fn is_enclosed(self, region: Region, at: usize, x: usize, y: usize, z: usize) -> bool
+        requires place { at ≡ specs.place self.nx self.ny x y z }
+        requires inside { x < self.nx × y < self.ny × z < self.nz }
+        ensures { result ≡ specs.enclosed region self.cells.now self.nx self.ny self.nz x y z }
+    {
+        let layer = self.nx * self.ny;
+        x > 0
+            && self.is_in(region, at - 1)
+            && x + 1 < self.nx
+            && self.is_in(region, at + 1)
+            && y > 0
+            && self.is_in(region, at - self.nx)
+            && y + 1 < self.ny
+            && self.is_in(region, at + self.nx)
+            && z > 0
+            && self.is_in(region, at - layer)
+            && z + 1 < self.nz
+            && self.is_in(region, at + layer)
+    }
+}

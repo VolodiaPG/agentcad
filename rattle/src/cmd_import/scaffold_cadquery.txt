@@ -1,0 +1,37 @@
+"""Edit script for `@LABEL@` (imported from `@ORIGINAL@`).
+
+Modify the imported part below, then run:
+
+    agentcad run edit.py --label my_edit
+
+Each run produces a new version that auto-diffs against the most recent
+prior version. Use `agentcad diff @LABEL@ my_edit` for an explicit
+comparison against the import.
+"""
+import cadquery as cq
+from cadquery import importers
+
+
+# Load the imported baseline as a cadquery Workplane.
+base = importers.importStep(@STEP@)
+
+
+# --- Edit here ---------------------------------------------------------------
+# Examples (delete or replace as needed):
+#
+#   filter edges by position, then fillet/chamfer:
+#     bottom_rim = [
+#         e for e in base.edges().vals()
+#         if abs(e.BoundingBox().zmin) < 1e-3 and abs(e.BoundingBox().zmax) < 1e-3
+#     ]
+#     solid = base.val()
+#     result = cq.Workplane("XY").add(solid.fillet(0.5, bottom_rim))
+#
+#   or use cadquery operators directly:
+#     result = base.union(cq.Workplane("XY").box(10, 10, 5).translate((25, 0, 2.5)))
+#     result = base.cut(cq.Workplane("XY").circle(2.5).extrude(20))
+#
+result = base
+
+
+show_object(result)

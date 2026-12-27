@@ -1,0 +1,46 @@
+-- Reading a name in parts.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.versions.specs use HasNoSlash, IsOneStep, below, digits, number, or_zero
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- More digits make a number no smaller, so one that is too large stays so.
+pub stays_large : (limit n : ℕ) (rest : List ℕ) → limit ≤ n → below limit (digits (some n) rest) ≡ none
+stays_large limit n [] large = grind_qf
+stays_large limit n (byte ∷ rest) large =
+    let more = stays_large limit (n * 10 + (byte - 48)) rest (omega only large) in
+    grind_qf
+
+pub no_slash-append : (a b : List ℕ) → HasNoSlash a → HasNoSlash b → HasNoSlash (a ++ b)
+no_slash-append [] b ha hb = hb
+no_slash-append (byte ∷ a) b (h, ha) hb = (h, no_slash-append a b ha hb)
+
+pub read_digit : (found : Option ℕ) (digit n : ℕ) (rest : List ℕ)
+    → digit < 10 → n ≡ or_zero found * 10 + digit → digits found ((48 + digit) ∷ rest) ≡ digits (some n) rest
+read_digit found digit n rest small is =
+    let same : or_zero found * 10 + (48 + digit - 48) ≡ n = omega only is in
+    grind_qf same
+
+-- What `folder` puts together.
+pub joined : {name empty v numbered dashed labeled : List ℕ} (added label suffix : List ℕ)
+    → empty ≡ [] → v ≡ empty ++ [ 118 ] → numbered ≡ v ++ added → dashed ≡ numbered ++ [ 95 ]
+    → labeled ≡ dashed ++ label → name ≡ labeled ++ suffix
+    → name ≡ 118 ∷ added ++ (95 ∷ label ++ suffix)
+joined added label suffix e v n d l s =
+    s ∙ ap (λ it. it ++ suffix) (l ∙ ap (λ it. it ++ label) (d ∙ ap (λ it. it ++ [ 95 ]) (n ∙ ap (λ it. it ++ added)
+      (v ∙ ap (λ it. it ++ [ 118 ]) e)))) ∙ ap (118 ∷◌) (simp append_assoc)
+
+pub alone : {empty v numbered : List ℕ} (added : List ℕ)
+    → empty ≡ [] → v ≡ empty ++ [ 118 ] → numbered ≡ v ++ added → numbered ≡ 118 ∷ added ++ []
+alone added e v n =
+    n ∙ ap (λ it. it ++ added) (v ∙ ap (λ it. it ++ [ 118 ]) e) ∙ ap (118 ∷◌) (sym (append-nil added))
+
+-- The rest of a name after its number.
+pub shown : (n : ℕ) (added rest : List ℕ)
+    → ((rest : List ℕ) → digits none (added ++ rest) ≡ digits (some n) rest)
+    → digits (some n) rest ≡ some n → number (118 ∷ added ++ rest) ≡ some n
+shown n added rest reads ends = reads rest ∙ ends
+
+pub one_step : (rest : List ℕ) → HasNoSlash rest → IsOneStep (118 ∷ rest)
+one_step rest clean = ((omega, clean), grind_qf, grind_qf, grind_qf)

@@ -6,6 +6,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -121,6 +122,7 @@ def _start_unresponsive_daemon(sock_path, pid_path, *, ignore_sigterm=False):
     source = """
 import signal
 import sys
+import tempfile
 import time
 from agentcad.daemon import DaemonServer
 
@@ -2636,44 +2638,45 @@ class TestDaemonDeathRecovery:
 
 
 class TestBuild123dEagerImport:
-    """A daemon spawned in a venv with build123d available should warm
-    build123d during its startup so the first b3d-runtime run via the
-    daemon doesn't pay an extra cold import. Ref #81."""
+    """Both daemon start paths must hold build123d before they serve, or each
+    routed run pays the cold import again. Ref #81."""
 
-    def test_daemon_imports_build123d_when_available(self):
-        """The daemon's eager-import block should include build123d (best-
-        effort, wrapped in try/except so installs without it still work).
+    @pytest.mark.parametrize("start", ["fork", "subprocess"])
+    def test_daemon_holds_build123d_before_serving(self, start, tmp_path):
+        """The runners import build123d lazily, so the command that forks the
+        daemon has not imported it yet. Start from a process like that one and
+        record what the daemon has loaded at the moment it starts to serve."""
+        pytest.importorskip("build123d")
+        # AF_UNIX paths are short on macOS, so keep them out of tmp_path.
+        with tempfile.TemporaryDirectory(prefix="acad-", dir="/tmp") as short:
+            result = tmp_path / "loaded"
+            code = f"""
+import os, sys
+from pathlib import Path
+from agentcad import daemon
 
-        Black-box check: spawn a daemon via fork, ping it, then send a
-        request that triggers a build123d code path and assert it returns
-        promptly (no second cold import inside the daemon)."""
-        # Verify build123d is installed in this venv (skip the test
-        # gracefully on installs that don't have it).
-        try:
-            import build123d  # noqa: F401
-        except ImportError:
-            pytest.skip("build123d not installed in this venv")
+def serve(self):
+    Path({str(result)!r} + ".tmp").write_text(str("build123d" in sys.modules))
+    os.replace({str(result)!r} + ".tmp", {str(result)!r})
 
-        # Inspect the daemon module's _main eager imports without running it.
-        # We're asserting the module-level intent — the actual fork-spawn
-        # path inherits whatever the parent imported, so the eager import
-        # only matters for subprocess-launched daemons (agentcad daemon
-        # start). For fork-spawn, build123d is inherited from the parent
-        # process if it imported it.
-        import inspect
-        from agentcad import daemon as daemon_mod
-
-        src = inspect.getsource(daemon_mod._main)
-        # Strict: must actually `import build123d`, not just mention it. The
-        # current code has a "build123d is intentionally NOT eager-imported"
-        # comment that would pass a substring-only check.
-        assert "import build123d" in src, (
-            "daemon._main() should `import build123d` (best-effort, in a "
-            "try/except) so subprocess-launched daemons warm it. The "
-            "fork-spawn path inherits the parent's already-imported state, "
-            "but `agentcad daemon start` spawns a fresh subprocess that "
-            "doesn't get build123d for free."
-        )
+daemon.DaemonServer.serve = serve
+assert "build123d" not in sys.modules
+paths = {{"socket_path": {short + "/d.sock"!r}, "pid_path": {short + "/d.pid"!r}}}
+if {start!r} == "fork":
+    print(daemon.spawn_daemon_via_fork(**paths))
+else:
+    sys.argv = ["daemon", "--socket", paths["socket_path"], "--pid", paths["pid_path"]]
+    daemon._main()
+"""
+            env = {k: v for k, v in os.environ.items() if k != "AGENTCAD_DAEMON"}
+            proc = subprocess.run([sys.executable, "-c", code], env=env,
+                                  capture_output=True, text=True, timeout=90)
+            assert proc.returncode == 0, proc.stderr
+            deadline = time.monotonic() + 60
+            while not result.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert result.exists(), proc.stdout + proc.stderr
+            assert result.read_text() == "True"
 
 
 class TestDaemonCliHidden:

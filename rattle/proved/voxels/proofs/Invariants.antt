@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.voxels.crate.given use impl-Grid-a-count-given, impl-Grid-a-surface-given
+from Rattle.voxels.specs use exposed, place, sum_below
+from Rattle.voxels.types use Region
+use Rattle.voxels.specs as specs
+from native.List use length
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub impl-Grid-a-count {𝓁} : impl-Grid-a-count-given {𝓁, _}
+impl-Grid-a-count = record {
+  loop-cell = λ now.
+      (now.found + specs.count now.region now.cell-iterator ≡ specs.count now.region now.self.cells.now)
+      × now.found + length now.cell-iterator ≤ length now.self.cells.now;
+}
+
+-- The cells at the surface among the first `x` of a row, the first `y` rows of a layer, and the first `z` layers.
+mod _ (region : Region) (cells : List ℕ) (nx ny nz : ℕ) where
+  abbrev pub in_row : (y z x : ℕ) → ℕ
+  in_row y z x = sum_below x λ x. exposed region cells nx ny nz x y z
+
+  abbrev pub in_layer : (z y : ℕ) → ℕ
+  in_layer z y = sum_below y λ y. in_row y z nx
+
+  abbrev pub in_all : (z : ℕ) → ℕ
+  in_all z = sum_below z λ z. in_layer z ny
+
+abbrev pub impl-Grid-a-surface {𝓁} : impl-Grid-a-surface-given {𝓁, _}
+impl-Grid-a-surface = record {
+  loop-z = λ now. let g = now.self in
+      (now.at ≡ place g.nx g.ny 0 0 now.z)
+      × (now.found ≡ in_all now.region g.cells.now g.nx g.ny g.nz now.z)
+      × now.found ≤ now.at;
+  loop-y = λ now. let g = now.self in
+      (now.at ≡ place g.nx g.ny 0 now.y now.z)
+      × (now.found ≡ in_all now.region g.cells.now g.nx g.ny g.nz now.z + in_layer now.region g.cells.now g.nx g.ny g.nz now.z now.y)
+      × now.found ≤ now.at;
+  loop-x = λ now. let g = now.self in
+      (now.at ≡ place g.nx g.ny now.x now.y now.z)
+      × (now.found ≡ in_all now.region g.cells.now g.nx g.ny g.nz now.z + in_layer now.region g.cells.now g.nx g.ny g.nz now.z now.y
+          + in_row now.region g.cells.now g.nx g.ny g.nz now.y now.z now.x)
+      × now.found ≤ now.at;
+}

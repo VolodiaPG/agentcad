@@ -394,7 +394,7 @@ class DaemonServer:
                     _safe_close(conn)
                     continue
 
-                if request.get("type") == "run":
+                if request.get("type") in ("run", "script"):
                     self._fork_and_run(request, conn, server_sock)
                     # Parent's conn is already closed inside _fork_and_run.
                 else:
@@ -572,7 +572,12 @@ def _run_in_child(server, request, conn):
     os.close(stop_reader)
     try:
         try:
-            response = server._handle_run(request)
+            if request.get("type") == "script":
+                from agentcad import script_worker
+
+                response = script_worker.handle(request, server._version)
+            else:
+                response = server._handle_run(request)
         except BaseException as e:
             response = {
                 "type": "result",
@@ -1494,6 +1499,7 @@ def _spawn_owned(socket_path, pid_path, lease_fd):
     _leave_start_directory()
 
     try:
+        _preload_runtimes()
         server = DaemonServer(socket_path=socket_path, pid_path=pid_path, lease_fd=lease_fd)
         server.serve()
     except BaseException:
@@ -1515,6 +1521,26 @@ def _leave_start_directory():
         os.chdir("/")
     except OSError:
         pass
+
+
+def _preload_runtimes():
+    """Import the expensive modules once, in the daemon parent.
+
+    Every forked request child then inherits them via copy-on-write. Both
+    start paths need this: the runners import build123d lazily, so a daemon
+    forked from ``agentcad run`` does not inherit it from that command.
+    build123d is the default runtime. CadQuery is an optional extra, so its
+    warm-up is best-effort and a missing extra must never keep the daemon
+    from starting.
+    """
+    from agentcad import helpers, metrics, render, export, validation  # noqa: F401
+    import build123d  # noqa: F401
+    try:
+        import cadquery  # noqa: F401
+        from cadquery import cqgi, exporters  # noqa: F401
+    except ImportError:
+        pass
+    _warm_step_reader()
 
 
 def _warm_step_reader():
@@ -1567,19 +1593,7 @@ def _main():
     try:
         _leave_start_directory()
 
-        # Eager imports — warm up all expensive modules in the parent so each
-        # forked child inherits OCP in memory via copy-on-write. build123d is
-        # the default runtime; CadQuery is an optional extra, so its warm-up is
-        # best-effort and a missing extra must never keep the daemon from
-        # starting.
-        from agentcad import helpers, metrics, render, export, validation  # noqa: F401
-        import build123d  # noqa: F401
-        try:
-            import cadquery  # noqa: F401
-            from cadquery import cqgi, exporters  # noqa: F401
-        except ImportError:
-            pass
-        _warm_step_reader()
+        _preload_runtimes()
 
         server = DaemonServer(
             socket_path=socket_path,
