@@ -34,7 +34,7 @@ Without `--release`, `build.sh` compiles only what changed, which takes seconds.
 
 ## Drawing
 
-The native program draws on the GPU. Its images differ from Python's in a few edge pixels, because Python draws in software. If there is no GPU, as on most virtual machines, the program also draws in software. Set `AGENTCAD_SOFTWARE_RENDERING=1` to ask for that, for example to get exactly Python's pixels.
+The native program draws on the GPU. Its images differ from Python's in a few edge pixels, because Python draws in software. The `projection_comparison` values of `run` and `diff` are counted from such images, so their last digit can differ too. If there is no GPU, as on most virtual machines, the program also draws in software. Set `AGENTCAD_SOFTWARE_RENDERING=1` to ask for that, for example to get exactly Python's pixels.
 
 The comparisons set it. `parity/images.py` makes sure that the software images equal Python's, and that the GPU images are close to them.
 

@@ -8,11 +8,12 @@ import re
 
 import compare
 
-MASKS = [(re.compile(r"r_[0-9a-f]{32}"), "r_*"), (re.compile(r"p_[0-9a-f]{32}"), "p_*"), (re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{16}|[0-9a-f]{20})(?![0-9a-f])|(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])"), "*"),
+MASKS = [# The models and images inside a viewer page: the exporters and PNG writers differ. They go first, since their text
+         # can hold what looks like an ID.
+         (re.compile(r"base64,[A-Za-z0-9+/=]{2000,}"), "base64,*"),
+         (re.compile(r"r_[0-9a-f]{32}"), "r_*"), (re.compile(r"p_[0-9a-f]{32}"), "p_*"), (re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{16}|[0-9a-f]{20})(?![0-9a-f])|(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])"), "*"),
          (re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+(\+00:00|Z)"), "TIME"),
-         (re.compile(r"prepare-\w+"), "prepare-*"),
-         # The models and images inside a viewer page: the exporters and PNG writers differ.
-         (re.compile(r"base64,[A-Za-z0-9+/=]{2000,}"), "base64,*")]
+         (re.compile(r"prepare-\w+"), "prepare-*")]
 compare.IGNORED |= {"started_ns", "duration_ms", "elapsed_ms", "heartbeat_ns", "updated_ns", "created_ns", "pid", "committed_at",
                     "recovered_at", "expires_at", "accessed_at", "last_used", "run_token", "launch_deadline", "completed_at", "protected_bytes", "finished_at", "estimated_text_tokens", "estimated_combined_tokens"}
 
