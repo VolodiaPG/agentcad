@@ -144,9 +144,20 @@ fn project_get(shared: &Shared, connection: &mut Connection, request: &Request, 
     let record = util::read_json(&shared.home.record_path(token).map_err(|_| ())?).map_err(|_| ())?.filter(|r| !r.is_null());
     if let Some(r) = record.as_ref().filter(|r| r.truthy()) {
         let root = root_of(r)?;
-        if resolve(&root) != root || !root.is_dir() { error(connection, request, 403, "Project path changed"); return Ok(()); }
+        if resolve(&root) != root || !root.is_dir() {
+            evict_project_clients(shared, token)?;
+            error(connection, request, 403, "Project path changed");
+            return Ok(());
+        }
     }
-    let record = match record { Some(r) => r, None => { error(connection, request, 404, "Unknown project"); return Ok(()); } };
+    let record = match record {
+        Some(r) => r,
+        None => {
+            evict_project_clients(shared, token)?;
+            error(connection, request, 404, "Unknown project");
+            return Ok(());
+        }
+    };
     if route.is_empty() {
         page(connection, request, viewer::page().as_bytes());
     } else if route == "review/comments" {
@@ -217,6 +228,15 @@ fn persist_clients(shared: &Shared, clients: &mut Json) -> Result<(), ()> {
     let kept: Vec<(String, Json)> = clients.entries().iter().map(|(token, tabs)| (token.clone(), prune(tabs, now, true))).filter(|(_, tabs)| tabs.truthy()).collect();
     *clients = Json::Obj(kept);
     util::write_json(&shared.home.file("clients.json").map_err(|_| ())?, clients).map_err(|_| ())
+}
+
+/// Forgets the tabs of a project that is gone, so that they don't count as open.
+fn evict_project_clients(shared: &Shared, token: &str) -> Result<(), ()> {
+    let mut guard = shared.guard.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let removed = guard.0.remove(token);
+    guard.1.retain(|(t, _)| t.as_str() != token);
+    if removed.map(|tabs| tabs.truthy()).unwrap_or(false) { persist_clients(shared, &mut guard.0)?; }
+    Ok(())
 }
 
 fn state(shared: &Shared, connection: &mut Connection, request: &Request, token: &str, record: &Json, query: &str) -> Result<(), ()> {

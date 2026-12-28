@@ -589,6 +589,30 @@ def stale_tabs(w):
 
 
 @scenario
+def gone_project(w):
+    """A project whose folder moved or whose record is gone loses its tabs and its claim, and the others keep theirs."""
+    other = "1" * 64
+    (w.state / "clients.json").write_text(json.dumps({other: {"tab": time.time()}}))
+    w.start()
+    clients = lambda: {k: sorted(v) for k, v in json.loads((w.state / "clients.json").read_text()).items()}
+    opened = lambda: w.send("POST", "/open", body={"project": w.token}, auth=SECRET)
+    record, moved = w.state / f"project-{w.token}.json", w.base / "moved"
+    out = []
+    for lose, restore in [(lambda: w.root.rename(moved), lambda: moved.rename(w.root)), (record.unlink, w.save_record)]:
+        out += [w.project("state?client=tab"), clients(), opened()]  # reused: the tab is open
+        lose()
+        out += [w.project("state?client=tab"), clients(), w.project("state?client=tab")]
+        restore()
+        out += [opened(), opened()]  # a new tab, which is then claimed
+        lose()
+        out.append(w.project(""))
+        restore()
+        out.append(opened())  # the claim went too
+        w.send("POST", "/release", body={"project": w.token}, auth=SECRET)
+    return out
+
+
+@scenario
 def screenshot_limit(w):
     """A screenshot holds at most 1,000,000 bytes."""
     w.start()
