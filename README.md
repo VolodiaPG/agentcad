@@ -59,6 +59,14 @@ or [`clawhub install agentcad`](https://clawhub.ai/jdilla1277/skills/agentcad).
 Both install guidance, not the CAD executable; install `agentcad` with pip as
 shown above. For a project-local guide, run `agentcad skill install` instead.
 
+### Install with Nix
+
+`flake.nix` builds this checkout. `nix build` puts `bin/agentcad`, and a `bin/python` that has agentcad and build123d, in
+`./result`. On Macs with Apple silicon, `agentcad` is the [native program](rattle/README.md). On x86_64 Linux it is the
+Python package. The first build on a Mac compiles OpenCascade, which can take half an hour.
+
+The Python packages come from `uv.lock`. After you change the dependencies in `pyproject.toml`, run `uv lock`.
+
 ### Keep generated files in a build directory
 
 Create `agentcad.toml` in your source project before initialization:

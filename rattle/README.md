@@ -28,6 +28,8 @@ parity/all.sh
 
 Run `opencascade.sh` once. It downloads OpenCascade 7.8.1 and compiles it in `build/opencascade`, which takes about 10 minutes.
 
+`nix build` in the folder above does the same as the release build. It downloads the compiler too, which `package.nix` names.
+
 Without `--release`, `build.sh` compiles only what changed, which takes seconds. That program is not optimized: it uses about ten times as much CPU time, and some commands are slower than in Python. So measure and compare the release build.
 
 `parity/all.sh` runs every comparison and prints what differs.
