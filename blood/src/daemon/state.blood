@@ -1,0 +1,130 @@
+// The private files of the script daemon (daemon_state.py): its socket, its process metadata and its lock.
+namespace daemon.state
+
+const FOLDER: i32 = 0
+const PID_FILE: i32 = 1
+const SOCKET: i32 = 2
+const STATE: i32 = 3
+
+// The answers of native/daemon.c. SYSTEM and more is errno.
+const MISSING: i32 = -1
+const SYSTEM: i32 = 1000
+
+/// `DaemonStateError`: a path that is not safe to use. It was left alone.
+pub struct Unsafe { message: str }
+
+priv fn refused(path: str, reason: str) -> Unsafe {
+    Unsafe { message: "Refused unsafe daemon state at ${usage.py.repr(path)}: ${reason}. Inspect the path and its owner/permissions before retrying; no unsafe state was removed." }
+}
+
+priv fn why(path: str, kind: i32, state: i32) -> str {
+    match state {
+        1 => "expected ${["directory", "pid", "socket", "state"][kind.to_u64()]}, found a different file type or symlink"
+        2 => "path belongs to another user"
+        3 => "permissions must be ${if kind == FOLDER { "0700" } else { "0600" }}"
+        4 => "metadata has multiple hard links"
+        5 => "lock path changed while opening"
+        _ => usage.py.os_error(files.failure(state - SYSTEM, path), path)
+    }
+}
+
+/// `runtime_directory`
+priv fn folder() -> str needs { host.C, std.sys.Env } {
+    match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(root) if !root.is_empty() => paths.join(root, "agentcad")
+        _ => "/tmp/agentcad-${host.C.user()}"
+    }
+}
+
+/// `check_entry`: false if nothing is there.
+priv fn check(path: str, kind: i32) -> bool needs { host.C } fails { Unsafe } {
+    let state = host.C.state_check(host.terminated(path), kind)
+    if state > 0 { fail refused(path, why(path, kind, state)) }
+    state != MISSING
+}
+
+/// `_check_runtime_parent`. A folder that the user chose is theirs to secure.
+priv fn check_folder(path: str, create: bool) needs { host.C, std.sys.Env, std.sys.Fs } fails { Unsafe } {
+    let folder = folder()
+    if paths.absolute(paths.parent(path) ?? ".") != paths.absolute(folder) { return }
+    let root = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !root.is_empty() && (!root.starts_with("/") || !check(root, FOLDER)?) {
+        fail refused(root, "XDG_RUNTIME_DIR must be an existing private absolute directory")
+    }
+    if create {
+        let state = host.C.state_folder(host.terminated(folder))
+        if state != 0 { fail refused(folder, why(folder, FOLDER, state)) }
+    }
+    let _ = check(folder, FOLDER)?
+}
+
+/// The two files of one daemon. The lock is beside the socket.
+pub struct Place {
+    socket: str,
+    pid: str,
+}
+
+pub fn Place.lock(place: Place) -> str { "${place.socket}.lock" }
+
+/// The files of the daemon that belongs to a Python environment with this `sys.prefix`.
+pub fn Place.of(prefix: str) -> Place needs { host.C, std.sys.Env } {
+    let tag = sha256.hex(prefix)
+    let own = paths.join(folder(), "daemon-${tag[0..8]}")
+    Place {
+        socket: std.sys.Env.var_non_empty("AGENTCAD_SOCKET_PATH") ?? "${own}.sock",
+        pid: std.sys.Env.var_non_empty("AGENTCAD_PID_PATH") ?? "${own}.pid",
+    }
+}
+
+pub fn Place.check(place: Place, create: bool = false) needs { host.C, std.sys.Env, std.sys.Fs } fails { Unsafe } {
+    check_socket(place.socket, create)?
+    check_folder(place.pid, create)?
+    let _ = check(place.pid, PID_FILE)?
+}
+
+pub fn check_socket(path: str, create: bool = false) needs { host.C, std.sys.Env, std.sys.Fs } fails { Unsafe } {
+    check_folder(path, create)?
+    let _ = check(path, SOCKET)?
+}
+
+/// `read_metadata`
+pub fn read(path: str) -> Option<str> needs { host.C, std.sys.Env, std.sys.Fs } fails { Unsafe } {
+    check_folder(path, false)?
+    if !check(path, PID_FILE)? { return .None }
+    let out: Vec<u8> = Vec.filled(4096, 0)
+    let size: u64 = 0
+    let state = host.C.state_read(host.terminated(path), mut out, mut size)
+    if state == MISSING { return .None }
+    if state != 0 { fail refused(path, why(path, PID_FILE, state)) }
+    text.utf8(out[..size]).map { move found => pyfmt.strip(found).to_owned() }
+}
+
+/// `unlink_state`
+pub fn remove(path: str) needs { host.C, std.sys.Env, std.sys.Fs } fails { Unsafe } {
+    check_folder(path, false)?
+    if !check(path, STATE)? { return }
+    let state = host.C.state_remove(host.terminated(path))
+    if state != 0 { fail refused(path, why(path, STATE, state)) }
+}
+
+/// The lock that a daemon holds for its whole life, and that a program takes to start one.
+pub linear struct Lease { priv file: i32 }
+
+/// `acquire_lease`. None: another process starts, ends or is the daemon.
+pub fn Lease.take(place: Place) -> Option<Lease> needs { host.C, std.sys.Env, std.sys.Fs } fails { Unsafe } {
+    let path = place.lock()
+    check_folder(path, true)?
+    let _ = check(path, PID_FILE)?
+    let file: i32 = -1
+    let state = host.C.state_lease(host.terminated(path), mut file)
+    if state == MISSING { return .None }
+    if state != 0 { fail refused(path, why(path, PID_FILE, state)) }
+    .Some(Lease { file })
+}
+
+pub fn Lease.number(lease: Lease) -> i32 { lease.file }
+
+pub fn Lease.release(move lease: Lease) needs { host.C } {
+    let Lease { file } = move lease
+    host.C.close(file)
+}

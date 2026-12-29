@@ -104,14 +104,7 @@ priv fn image_reference(source: str) -> Option<json.Json> needs { std.sys.Fs } {
 }
 
 /// `str(Path(os.path.abspath(Path(cwd) / file)))`.
-priv fn absolute_under(cwd: str, file: str) -> str needs { std.sys.Fs } {
-    let parts: Vec<str> = []
-    for part in std.text.split(paths.join(paths.join(paths.cwd(), cwd), file), "/") {
-        if part.is_empty() || part == "." { continue }
-        if part == ".." { let _ = try parts.pop() } else { parts.push(part.clone()) }
-    }
-    "/${text.join(parts, "/")}"
-}
+priv fn absolute_under(cwd: str, file: str) -> str needs { std.sys.Fs } { paths.absolute(paths.join(cwd, file)) }
 
 /// Whether `_with_images` has work beyond putting the response in a text block.
 priv fn needs_python(result: json.Json, media: json.Json) -> bool {

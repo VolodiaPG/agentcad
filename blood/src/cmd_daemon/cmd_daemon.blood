@@ -1,0 +1,25 @@
+// `agentcad daemon` (commands/daemon_cmd.py).
+namespace cmd_daemon
+
+pub fn run(mut ctx: project.Ctx, action: str) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let .Some(program) = python.interpreter() else {
+        fail ctx.fail_(json.obj([
+            ("command", .Str("daemon")),
+            ("status", .Str("error")),
+            ("message", .Str("Cannot find the Python that has agentcad installed. Set AGENTCAD_PYTHON to it.")),
+        ]))
+    }
+    let place = daemon.state.Place.of(python.prefix(program) ?? "")
+    let found = match action {
+        "start" => daemon.do_start(place, program)
+        "stop" => daemon.do_stop(place)
+        "restart" => daemon.restart(place, program)
+        _ => daemon.get_status(place)
+    }
+    let good = match action { "status" => !found.at("error_kind").truthy(), "stop" => found.at("stopped").truthy(), "start" => found.at("started").truthy() || found.at("running").truthy(), _ => found.at("started").truthy() }
+    let out = json.obj([("command", .Str("daemon")), ("status", .Str(if good { "success" } else { "error" }))])
+    out.update(found)
+    // This answer says nothing about the project, so it has no project fields.
+    project.say(out.dumps())
+    ctx.last = .Some(out)
+}

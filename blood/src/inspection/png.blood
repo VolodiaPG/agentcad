@@ -7,7 +7,7 @@ priv fn refused(reason: str, move message: str) -> inspection.Failure { inspecti
 
 /// The bytes and resolved name of a saved PNG, read under its cache.
 priv fn saved_png(file: str) -> (str, Vec<u8>) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
-    let path = inspection.util.absolute(file)
+    let path = paths.absolute(file)
     if geom_step.suffix(path).lower() != ".png" { fail refused("invalid_image", "Delivery accepts saved PNG files only.") }
     // The Inspect cache's lifetime holds, and protects the read from eviction.
     let folder = inspection.util.parent(path)

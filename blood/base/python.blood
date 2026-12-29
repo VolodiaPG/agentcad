@@ -20,3 +20,19 @@ pub fn interpreter() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Pro
 /// `click.py` there would run in place of the library. The installed `agentcad` command doesn't do that, so every
 /// start of Python goes through here.
 pub fn arguments(code: str) -> Vec<str> { ["-c", "import sys\nif sys.path[:1] == ['']: del sys.path[0]\n$code"] }
+
+/// The words that run `code` with this interpreter.
+pub fn command(program: str, code: str) -> Vec<str> {
+    let words: Vec<str> = [program.clone()]
+    words.append_move(arguments(code))
+    words
+}
+
+/// `sys.prefix`, which keys the daemon: the environment's folder, or what the interpreter says.
+pub fn prefix(program: str) -> Option<str> needs { host.C, std.sys.Fs } {
+    if paths.parent(program) is .Some(bin) && paths.parent(bin) is .Some(environment) {
+        if files.exists(paths.join(environment, "pyvenv.cfg")) { return .Some(paths.resolve(environment)) }
+    }
+    let .Ok((_, shown)) = host.capture(command(program, "import os; print(os.path.realpath(sys.prefix))"), []) else { return .None }
+    .Some(text.lossy(shown).trim_view().to_owned())
+}

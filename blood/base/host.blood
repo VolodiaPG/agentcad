@@ -25,11 +25,23 @@ pub shareable extern service C {
 
     // native/worker.c
     fn user() -> i32 = "ac_user"
-    fn worker_open(@ptr folder: [u8], @ptr path: [u8]) -> i32 = "ac_worker_open"
     fn worker_close(file: i32) = "ac_worker_close"
     fn worker_send(file: i32, data: [u8], milliseconds: i32) -> i32 = "ac_worker_send"
     fn worker_receive(file: i32, milliseconds: i32, mut answer: u64, mut size: u64) -> i32 = "ac_worker_receive"
     fn socket_wait(file: i32, write: i32, milliseconds: i32) -> i32 = "ac_socket_wait"
+
+    // native/daemon.c
+    fn state_check(@ptr path: [u8], kind: i32) -> i32 = "ac_state_check"
+    fn state_folder(@ptr path: [u8]) -> i32 = "ac_state_folder"
+    fn state_remove(@ptr path: [u8]) -> i32 = "ac_state_remove"
+    fn state_read(@ptr path: [u8], mut out: [u8], mut size: u64) -> i32 = "ac_state_read"
+    fn state_lease(@ptr path: [u8], mut file: i32) -> i32 = "ac_state_lease"
+    fn daemon_connect(@ptr path: [u8]) -> i32 = "ac_daemon_connect"
+    fn daemon_peer(file: i32) -> i32 = "ac_daemon_peer"
+    fn daemon_alive(pid: i32) -> i32 = "ac_daemon_alive"
+    fn daemon_signal(pid: i32, force: i32) -> i32 = "ac_daemon_signal"
+    fn daemon_start(@ptr words: [u8], count: u64, lease: i32, mut errors: i32) -> i32 = "ac_daemon_start"
+    fn daemon_errors(errors: i32, mut out: [u8]) -> i64 = "ac_daemon_errors"
 
     // native/cloud_http.c
     fn http_open(@ptr method: [u8], @ptr url: [u8], @ptr headers: [u8], count: u64, body: [u8], has_body: i32, timeout_ms: i64) -> u64 = "ac_http_open"

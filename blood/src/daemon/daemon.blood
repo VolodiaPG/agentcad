@@ -1,0 +1,412 @@
+// Finding, starting and stopping the script daemon (daemon.py). The daemon itself is Python: it keeps build123d loaded
+// and runs the users' scripts, for worker.run.
+namespace daemon
+
+const PING_MS: i32 = 2_000
+/// The first import of build123d after an installation can take 30 s and more.
+const START_MS: i64 = 90_000
+
+/// `_read_pid_metadata`: who claims to be the daemon.
+@derive(Eq)
+priv struct Owner {
+    pid: i32,
+    /// The random name of one start. Old daemons have none.
+    instance: Option<str>,
+}
+
+priv fn owner(place: daemon.state.Place) -> Option<Owner> needs { host.C, std.sys.Env, std.sys.Fs } fails { daemon.state.Unsafe } {
+    let .Some(raw) = daemon.state.read(place.pid)? else { return .None }
+    let .Ok(found) = json.parse(raw) else { return .None }
+    let pid: Option<i64> = match found { .Int(_) => found.int(), .Obj(_) => found.int_at("pid"), _ => .None }
+    let .Some(pid) = pid else { return .None }
+    if pid <= 0 || pid > std.i32.MAX.to_i64() { return .None }
+    match found.at("instance_id") {
+        .Null => .Some(Owner { pid: pid.to_i32(), instance: .None })
+        .Str(name) if !name.is_empty() => .Some(Owner { pid: pid.to_i32(), instance: .Some(name.clone()) })
+        _ => .None
+    }
+}
+
+/// Whether the files still name this daemon.
+priv fn still(place: daemon.state.Place, expected: Owner) -> bool needs { host.C, std.sys.Env, std.sys.Fs } fails { daemon.state.Unsafe } {
+    if owner(place)? is .Some(found) { found == expected } else { false }
+}
+
+priv enum Reply {
+    /// No daemon listens there.
+    Nobody,
+    /// Another process than the expected one listens. Nothing was sent.
+    Stranger(i32),
+    /// The daemon took the request, and gave no usable answer in time.
+    Silent(i32),
+    Answer(json.Json),
+}
+
+/// `_send_request_with_peer`. A stale file must never send a request to an unrelated process.
+priv fn ask(place: daemon.state.Place, request: json.Json, expected: Option<i32>) -> Reply needs { host.C, std.sys.Env, std.sys.Fs } {
+    if (try daemon.state.check_socket(place.socket)).is_err() { return .Nobody }
+    let file = host.C.daemon_connect(host.terminated(place.socket))
+    if file < 0 { return .Nobody }
+    let peer = host.C.daemon_peer(file)
+    let reply: Reply = if (if expected is .Some(pid) { pid != peer } else { false }) { .Stranger(peer) } else {
+        match answered(file, request) { .Some(found) => .Answer(found), .None => .Silent(peer) }
+    }
+    host.C.worker_close(file)
+    reply
+}
+
+priv fn answered(file: i32, request: json.Json) -> Option<json.Json> needs { host.C } {
+    if host.C.worker_send(file, request.dumps(), PING_MS) != 0 { return .None }
+    loop {
+        let answer: u64 = 0
+        let size: u64 = 0
+        if host.C.worker_receive(file, PING_MS, mut answer, mut size) != 0 { return .None }
+        let frame = json.parse(text.utf8(host.taken(answer, size))?).ok()?
+        if !frame.is_obj() { return .None }
+        if frame.text("type") != "progress" { return .Some(frame) }
+    }
+}
+
+priv fn gone() -> json.Json { json.obj([("running", .Bool(false))]) }
+
+/// The status, while the caller holds the lease, or with `preserve` while another process does.
+priv fn status_of(place: daemon.state.Place, preserve: bool) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { daemon.state.Unsafe } {
+    let nothing: json.Json = if !preserve { gone() } else {
+        json.obj([
+            ("running", .Bool(false)),
+            ("starting", .Bool(true)),
+            ("state_preserved", .Bool(true)),
+            ("message", .Str("Daemon startup or shutdown owns the endpoint; poll status again.")),
+        ])
+    }
+    let ping = json.obj([("type", .Str("ping"))])
+    let .Some(owner) = owner(place)? else {
+        if !preserve && files.exists(place.socket) {
+            let peer: Option<i32> = match ask(place, ping, .None) { .Silent(pid) => .Some(pid), .Answer(_) => .Some(listener(place)), _ => .None }
+            if peer is .Some(pid) {
+                return json.obj([
+                    ("running", .Bool(true)),
+                    ("responsive", .Bool(false)),
+                    ("identity_verified", .Bool(false)),
+                    ("state_preserved", .Bool(true)),
+                    ("pid", number(pid)),
+                    ("message", .Str("Live endpoint has no usable PID identity; state preserved. Inspect before restarting.")),
+                ])
+            }
+        }
+        return nothing
+    }
+    let pid = owner.pid
+    if host.C.daemon_alive(pid) == 0 {
+        if !preserve {
+            daemon.state.remove(place.pid)?
+            daemon.state.remove(place.socket)?
+        }
+        return nothing
+    }
+    if !files.exists(place.socket) {
+        if !preserve { daemon.state.remove(place.pid)? }
+        return nothing
+    }
+    let pong: json.Json = match ask(place, ping, .Some(pid)) {
+        .Stranger(peer) => return json.obj([
+            ("running", .Bool(true)),
+            ("responsive", .Bool(false)),
+            ("identity_verified", .Bool(false)),
+            ("pid", number(pid)),
+            ("peer_pid", number(peer)),
+            ("message", .Str("Daemon PID metadata does not match the process listening on its socket. State was preserved and no lifecycle request was sent; inspect the processes before retrying.")),
+        ])
+        .Silent(_) => return json.obj([
+            ("running", .Bool(true)),
+            ("responsive", .Bool(false)),
+            ("pid", number(pid)),
+            ("message", .Str("Daemon process is alive and accepted the status probe, but did not return a response. Its socket and PID state were preserved; use `agentcad daemon restart` if it remains unresponsive.")),
+        ])
+        .Answer(found) if found.text("type") == "pong" => found
+        _ => {
+            if !preserve {
+                daemon.state.remove(place.pid)?
+                daemon.state.remove(place.socket)?
+            }
+            return nothing
+        }
+    }
+    if owner.instance is .Some(name) && !text.is(pong.str_at("instance_id"), name) {
+        return json.obj([
+            ("running", .Bool(true)),
+            ("responsive", .Bool(true)),
+            ("identity_verified", .Bool(false)),
+            ("pid", number(pid)),
+            ("peer_pid", number(pid)),
+            ("message", .Str("Daemon PID metadata and ping response identify different instances. State was preserved; restart only after inspecting the conflicting processes.")),
+        ])
+    }
+    let out = json.obj([("running", .Bool(true)), ("pid", number(pid)), ("identity_verified", .Bool(owner.instance.is_some()))])
+    if pong.get("cadquery_available") is .Some(found) { out.set("cadquery_available", .Bool(found.truthy())) }
+    if pong.some("version") is .Some(version) {
+        let running = version.str() ?? ""
+        let installed = texts.version()
+        out.set("version", version.to_owned())
+        if running != installed {
+            out.set("stale", .Bool(true))
+            out.set("installed_version", .Str(installed.clone()))
+            out.set("hint", .Str("Daemon is running v${running}; installed agentcad is v${installed}. Run 'agentcad daemon restart' to load the new code."))
+        }
+    }
+    out
+}
+
+priv fn number(pid: i32) -> json.Json { if pid < 0 { .Null } else { .Int(pid.to_i64()) } }
+
+/// The process that listens on the socket.
+priv fn listener(place: daemon.state.Place) -> i32 needs { host.C } {
+    let file = host.C.daemon_connect(host.terminated(place.socket))
+    if file < 0 { return -1 }
+    let peer = host.C.daemon_peer(file)
+    host.C.worker_close(file)
+    peer
+}
+
+/// Whether a daemon left anything here.
+priv fn known(place: daemon.state.Place) -> bool needs { std.sys.Fs } {
+    seq.any([place.socket.clone(), place.pid.clone(), place.lock()], { path => files.exists(path) || files.is_symlink(path) })
+}
+
+/// `daemon_status`
+priv fn status(place: daemon.state.Place) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { daemon.state.Unsafe } {
+    place.check()?
+    if !known(place) { return gone() }
+    match daemon.state.Lease.take(place)? {
+        .Some(lease) => {
+            let found = try status_of(place, false)
+            lease.release()
+            found?
+        }
+        .None => status_of(place, true)?
+    }
+}
+
+/// `_cleanup_unowned`: removes what a daemon left, unless another one took over.
+priv fn clean(place: daemon.state.Place, expected: Option<Owner>, socket_too: bool = true) -> bool needs { host.C, std.sys.Env, std.sys.Fs } fails { daemon.state.Unsafe } {
+    let .Some(lease) = daemon.state.Lease.take(place)? else { return false }
+    let done = try clean_owned(place, expected, socket_too)
+    lease.release()
+    done?
+}
+
+priv fn clean_owned(place: daemon.state.Place, expected: Option<Owner>, socket_too: bool) -> bool needs { host.C, std.sys.Env, std.sys.Fs } fails { daemon.state.Unsafe } {
+    if owner(place)? != expected { return false }
+    if socket_too { daemon.state.remove(place.socket)? }
+    daemon.state.remove(place.pid)?
+    true
+}
+
+priv fn pause(milliseconds: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(milliseconds)) }
+
+/// `_force_kill`: how the process ended.
+priv fn force(place: daemon.state.Place, owner: Owner) -> str needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { daemon.state.Unsafe } {
+    let method = "force"
+    let pid = owner.pid
+    if host.C.daemon_alive(pid) != 0 {
+        if host.C.daemon_signal(pid, 0) != 0 { method = "sigterm" }
+        for _ in 0..40 {
+            if host.C.daemon_alive(pid) == 0 { break }
+            pause(50)
+        }
+        if host.C.daemon_alive(pid) != 0 {
+            if host.C.daemon_signal(pid, 1) != 0 { method = "sigkill" }
+            for _ in 0..20 {
+                if host.C.daemon_alive(pid) == 0 { break }
+                pause(50)
+            }
+        }
+    }
+    let _ = clean(place, .Some(owner.clone()))?
+    method
+}
+
+priv fn kept(move more: Vec<(str, json.Json)>, message: str) -> json.Json {
+    let out = json.obj([("stopped", .Bool(false))])
+    for (key, value) in move more { out.set(key, value) }
+    out.set("message", .Str(text.copy(message)))
+    out
+}
+
+/// `stop_daemon`: it never sends a signal to a process that only a file names.
+priv fn stop(place: daemon.state.Place) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { daemon.state.Unsafe } {
+    place.check()?
+    let idle = kept([], "Daemon not running")
+    let preserved: (str, json.Json) = ("state_preserved", .Bool(true))
+    let unverified: (str, json.Json) = ("identity_verified", .Bool(false))
+    if !known(place) { return idle }
+    let .Some(owner) = owner(place)? else {
+        if !clean(place, .None, false)? {
+            return kept([("starting", .Bool(true)), preserved], "Daemon startup/shutdown owns the endpoint; poll status before retrying stop.")
+        }
+        if !files.exists(place.socket) { return idle }
+        return kept([unverified, preserved], "Refused to stop daemon: PID identity metadata is missing or corrupt. The socket was preserved and no process was signaled.")
+    }
+    let pid = owner.pid
+    if host.C.daemon_alive(pid) == 0 {
+        return if clean(place, .Some(owner))? { idle } else { kept([preserved], "Daemon ownership changed; poll status again.") }
+    }
+    let connected = false
+    if files.exists(place.socket) {
+        let request = json.obj([("type", .Str("shutdown"))])
+        if owner.instance is .Some(name) { request.set("instance_id", .Str(name.clone())) }
+        match ask(place, request, .Some(pid)) {
+            .Nobody => {}
+            .Stranger(peer) => return kept(
+                [unverified, preserved, ("pid", number(pid)), ("peer_pid", number(peer))],
+                "Refused to stop daemon: the PID file does not identify the process listening on the daemon socket. State was preserved and no process was signaled.",
+            )
+            .Silent(_) => connected = true
+            .Answer(found) => {
+                connected = true
+                if found.text("error_kind") == "daemon_identity_mismatch" {
+                    return kept(
+                        [unverified, preserved, ("pid", number(pid)), ("peer_pid", number(pid))],
+                        "Refused to stop daemon: its startup identity does not match the PID metadata. State was preserved and no process was signaled.",
+                    )
+                }
+                if found.text("type") == "ack" {
+                    for _ in 0..50 {
+                        if !still(place, owner)? || (!files.exists(place.socket) && !files.exists(place.pid)) {
+                            return json.obj([("stopped", .Bool(true)), ("method", .Str("graceful"))])
+                        }
+                        pause(100)
+                    }
+                }
+            }
+        }
+    }
+    if !connected {
+        // Nobody listens who could prove to be this process, so it may be an unrelated one.
+        if !clean(place, .Some(owner))? {
+            return kept([preserved, ("pid", number(pid))], "Daemon startup/shutdown owns the endpoint; state was preserved and no process signaled.")
+        }
+        return kept([unverified], "Removed stale daemon state for unverified pid ${pid}; no process was signaled.")
+    }
+    if owner.instance.is_none() {
+        return kept(
+            [unverified, preserved, ("pid", number(pid)), ("peer_pid", number(pid))],
+            "Refused to force-stop daemon because its PID file has no startup identity. State was preserved and no process was signaled.",
+        )
+    }
+    if !still(place, owner)? { return kept([preserved], "Daemon ownership changed before escalation; poll status again.") }
+    let method = force(place, owner)?
+    if host.C.daemon_alive(pid) != 0 {
+        return kept([preserved], "Daemon process (pid ${pid}) did not exit after SIGKILL. Investigate manually with `ps -p ${pid}`.")
+    }
+    json.obj([("stopped", .Bool(true)), ("method", .Str(method))])
+}
+
+priv fn not_started(status: json.Json, message: str) -> json.Json {
+    let out = status.clone()
+    out.set("started", .Bool(false))
+    out.set("message", .Str(text.copy(message)))
+    out
+}
+
+/// `start_daemon`
+priv fn start(place: daemon.state.Place, program: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { daemon.state.Unsafe } {
+    let place = daemon.state.Place { socket: paths.absolute(place.socket), pid: paths.absolute(place.pid) }
+    place.check(true)?
+    let begun = std.sys.Clock.now()
+    loop {
+        if daemon.state.Lease.take(place)? is .Some(lease) {
+            let found = try start_owned(place, program, lease, begun)
+            lease.release()
+            return found?
+        }
+        let status = status_of(place, true)?
+        if status.at("running").truthy() { return not_started(status, "Daemon already running") }
+        if elapsed(begun) >= START_MS { return not_started(status, "Another daemon startup is still loading; poll daemon status before retrying.") }
+        pause(50)
+    }
+}
+
+priv fn elapsed(begun: u64) -> i64 needs { std.sys.Clock } { ((std.sys.Clock.now() - begun) / 1_000_000).to_i64() }
+
+/// The last line that the daemon wrote before it ended.
+priv fn last_words(pipe: i32) -> Option<str> needs { host.C } {
+    let out: Vec<u8> = Vec.filled(16384, 0)
+    let size = host.C.daemon_errors(pipe, mut out)
+    let shown = text.lossy(out[..size.to_u64()])
+    text.last_part(pyfmt.strip(shown), "\n").cloned().filter { line => !line.is_empty() }
+}
+
+priv fn start_owned(place: daemon.state.Place, program: str, lease: daemon.state.Lease, begun: u64) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { daemon.state.Unsafe } {
+    let status = status_of(place, false)?
+    if status.at("running").truthy() { return not_started(status, "Daemon already running") }
+    daemon.state.remove(place.socket)?
+    daemon.state.remove(place.pid)?
+    let words = python.command(program, "from agentcad.daemon import _main; _main()")
+    for word in ["--socket", place.socket.clone(), "--pid", place.pid.clone(), "--lease-fd", "${lease.number()}"] { words.push(word.clone()) }
+    let pipe: i32 = -1
+    let pid = host.C.daemon_start(host.packed(words), words.len(), lease.number(), mut pipe)
+    if pid < 0 { return json.obj([("started", .Bool(false)), ("message", .Str("Cannot start ${program}: ${files.message(-pid)} (os error ${-pid})"))]) }
+    let ended = false
+    while elapsed(begun) < START_MS {
+        let status = status_of(place, true)?
+        if status.int_at("pid") == .Some(pid.to_i64()) && status.at("running").truthy() && status.at("identity_verified").truthy() && status.bool_at("responsive") != .Some(false) {
+            host.C.close(pipe)
+            return json.obj([("started", .Bool(true)), ("pid", number(pid))])
+        }
+        if host.C.daemon_alive(pid) == 0 {
+            ended = true
+            break
+        }
+        pause(100)
+    }
+    if !ended {
+        let _ = host.C.daemon_signal(pid, 1)
+        for _ in 0..40 {
+            if host.C.daemon_alive(pid) == 0 { break }
+            pause(50)
+        }
+    }
+    let words = last_words(pipe)
+    host.C.close(pipe)
+    let message = if ended {
+        if words is .Some(line) { "Daemon failed to start: ${line}" } else { "Daemon failed to start" }
+    } else {
+        let slow = "Daemon did not confirm a matching startup identity within ${START_MS / 1000}s — OCP/CadQuery cold import may be unusually slow on this machine. Try `agentcad daemon start` again (the import should be cached now), or increase the timeout."
+        if words is .Some(line) { "${slow} Subprocess stderr: ${line}" } else { slow }
+    }
+    daemon.state.remove(place.socket)?
+    daemon.state.remove(place.pid)?
+    json.obj([("started", .Bool(false)), ("message", .Str(message))])
+}
+
+/// `guarded`: a refusal is an answer too.
+priv fn answer(key: str, move found: Result<json.Json, daemon.state.Unsafe>) -> json.Json {
+    match move found {
+        .Ok(value) => value
+        .Err(why) => json.obj([
+            (text.copy(key), .Bool(false)),
+            ("error_kind", .Str("unsafe_daemon_state")),
+            ("state_preserved", .Bool(true)),
+            ("message", .Str(why.message.clone())),
+        ])
+    }
+}
+
+pub fn get_status(place: daemon.state.Place) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } { answer("running", try status(place)) }
+
+pub fn do_stop(place: daemon.state.Place) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } { answer("stopped", try stop(place)) }
+
+pub fn do_start(place: daemon.state.Place, program: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } { answer("started", try start(place, program)) }
+
+/// `restart_daemon`
+pub fn restart(place: daemon.state.Place, program: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let stopped = do_stop(place)
+    if stopped.at("state_preserved").truthy() {
+        stopped.set("started", .Bool(false))
+        return stopped
+    }
+    let out = json.obj([("stopped", .Bool(stopped.at("stopped").truthy()))])
+    out.update(do_start(place, program))
+    out
+}

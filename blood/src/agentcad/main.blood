@@ -40,6 +40,10 @@ priv fn run_command(name: str, mut ctx: project.Ctx, args: cmdline.Args) -> bool
         "cloud retention status" => cmd_cloud.retention_status(mut ctx, args)?
         "cloud run" => cmd_cloud.run(mut ctx, args)?
         "context" => cmd_context.run(mut ctx, args)?
+        "daemon restart" => cmd_daemon.run(mut ctx, "restart")?
+        "daemon start" => cmd_daemon.run(mut ctx, "start")?
+        "daemon status" => cmd_daemon.run(mut ctx, "status")?
+        "daemon stop" => cmd_daemon.run(mut ctx, "stop")?
         "diff" => cmd_diff.run(mut ctx, args)?
         "docs" => cmd_docs.run(mut ctx, args)?
         "export" => cmd_export.run(mut ctx, args)?
@@ -106,11 +110,17 @@ priv fn run(argv: [str], path: [str], levels: [cmdline.Args]) -> i32 needs { com
     for level in levels { if level.str("build_dir") is .Some(folder) { build_dir = .Some(folder.to_owned()) } }
     let ctx = if detached { project.Ctx.detached(path[0], argv) } else {
         project.Ctx.new(path[0], argv, seq.as_view(build_dir)) catch { fault => {
+            // The daemon works beside a project that can't be read.
+            if path[0] == "daemon" { return run_in(argv, path, args, project.Ctx.detached(path[0], argv), true) }
             if fault.reason == project.layout.NEEDS_PYTHON { return app.hand_over(argv) }
             project.say(fault.payload(path[0]).dumps())
             return 1
         } }
     }
+    run_in(argv, path, args, ctx, detached)
+}
+
+priv fn run_in(argv: [str], path: [str], args: cmdline.Args, move ctx: project.Ctx, detached: bool) -> i32 needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let ran = try run_command(text.join(path, " "), mut ctx, args)
     match move ran {
         .Ok(known) => {

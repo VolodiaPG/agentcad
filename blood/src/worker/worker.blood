@@ -13,30 +13,6 @@ pub struct Answer {
     warm: bool,
 }
 
-/// The words that run `code` with this interpreter.
-priv fn start(program: str, code: str) -> Vec<str> { seq.joined([text.copy(program)], python.arguments(code)) }
-
-/// `sys.prefix`, which keys the daemon: the environment's folder, or what the interpreter says.
-priv fn prefix(program: str) -> Option<str> needs { host.C, std.sys.Fs } {
-    if paths.parent(program) is .Some(bin) && paths.parent(bin) is .Some(environment) {
-        if files.exists(paths.join(environment, "pyvenv.cfg")) { return .Some(paths.resolve(environment)) }
-    }
-    let .Ok((_, shown)) = host.capture(start(program, "import os; print(os.path.realpath(sys.prefix))"), []) else { return .None }
-    .Some(text.lossy(shown).trim_view().to_owned())
-}
-
-/// The daemon's socket, and the private folder that has to hold it unless the user chose the path.
-priv fn socket(program: str) -> Option<(str, str)> needs { host.C, std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("AGENTCAD_SOCKET_PATH") is .Some(path) && !path.is_empty() { return .Some(("", path.clone())) }
-    let folder = match std.sys.Env.var("XDG_RUNTIME_DIR") {
-        .Some(root) if !root.is_empty() => "$root/agentcad"
-        _ => "/tmp/agentcad-${host.C.user()}"
-    }
-    let tag = sha256.hex(prefix(program)?)
-    let path = "$folder/daemon-${tag[0..8]}.sock"
-    .Some((folder, path))
-}
-
 /// The caller's `AGENTCAD_*` settings, without those of the daemon process itself.
 priv fn settings() -> json.Json needs { std.sys.Env } {
     let out: Vec<(str, json.Json)> = []
@@ -49,8 +25,10 @@ priv fn settings() -> json.Json needs { std.sys.Env } {
 
 /// `.Ok(.None)`: no daemon took the request, so it is safe to run the script elsewhere.
 priv fn ask_daemon(program: str, request: json.Json) -> Result<Option<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let .Some((folder, path)) = socket(program) else { return .Ok(.None) }
-    let file = host.C.worker_open(host.terminated(folder), host.terminated(path))
+    let .Some(prefix) = python.prefix(program) else { return .Ok(.None) }
+    let place = daemon.state.Place.of(prefix)
+    if (try daemon.state.check_socket(place.socket)).is_err() { return .Ok(.None) }
+    let file = host.C.daemon_connect(host.terminated(place.socket))
     if file < 0 { return .Ok(.None) }
     let answer = exchange(file, request)
     host.C.worker_close(file)
@@ -74,7 +52,7 @@ priv fn exchange(file: i32, request: json.Json) -> Result<json.Json, str> needs 
 }
 
 priv fn fresh_process(program: str, request: json.Json) -> Result<json.Json, str> needs { host.C } {
-    let words = start(program, "from agentcad.script_worker import main; main()")
+    let words = python.command(program, "from agentcad.script_worker import main; main()")
     match host.capture(words, request.dumps()) {
         .Err(code) => .Err("Cannot start $program: ${files.message(code)} (os error $code)")
         .Ok((status, answer)) => match json.parse(text.lossy(answer)) {

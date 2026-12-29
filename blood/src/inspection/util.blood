@@ -114,22 +114,6 @@ pub fn join(folder: str, name: str) -> str {
     geom_step.posix("${folder}/${name}")
 }
 
-/// `os.path.abspath`.
-pub fn absolute(path: str) -> str needs { std.sys.Fs } {
-    let full = if path.starts_with("/") { text.copy(path) } else { "${paths.cwd().clone()}/${path}" }
-    let parts: Vec<str> = []
-    for part in std.text.split_views(full, "/") {
-        match part {
-            "" | "." => {}
-            ".." => {
-                let _ = parts.try_pop()
-            }
-            _ => parts.push(part.to_owned())
-        }
-    }
-    "/${text.join(parts, "/")}"
-}
-
 pub fn resolve(path: str) -> str needs { std.sys.Fs } { paths.resolve(path).clone() }
 
 pub fn path_of(text_: str) -> str { text.copy(text_) }

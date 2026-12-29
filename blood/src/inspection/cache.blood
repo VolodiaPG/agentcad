@@ -422,7 +422,7 @@ priv fn Lease.protection(mut lease: Lease) needs { std.sys.Fs } fails { inspecti
             if text.is(state.str_at("status"), "complete") {
                 let finished = state.num_at("completed_at") ?? inspection.util.modified(paths.join(directory, "state.json"))?.0
                 for path in move artifacts(state) {
-                    if releasing.get_view(inspection.util.absolute(path)) is .Some(value) {
+                    if releasing.get_view(paths.absolute(path)) is .Some(value) {
                         let latest = completed.get_view(value) ?? finished
                         completed.insert(value.to_owned(), if finished > latest { finished } else { latest })
                     }
@@ -542,7 +542,7 @@ pub fn Lease.use_paths(mut lease: Lease, list: [str]) needs { std.sys.Fs } fails
 priv fn Lease.check_source_publication(lease: Lease, list: [str]) needs { std.sys.Fs } fails { inspection.Failure } {
     let wanted = {
         let out: Set<str> = Set.new()
-        for p in list { let _ = out.insert(inspection.util.absolute(p)) }
+        for p in list { let _ = out.insert(paths.absolute(p)) }
         out
     }
     let root = (lease.root.clone() ?? "").clone()
@@ -551,7 +551,7 @@ priv fn Lease.check_source_publication(lease: Lease, list: [str]) needs { std.sy
         if inspection.util.is_link(directory) || inspection.util.is_link(paths.join(directory, "state.json")) { fail check_source_publication_fail(at, "job state must not be a symlink") }
         let .Some(state) = (match job_state(directory) { .Ok(v) => v, .Err(e) => fail check_source_publication_fail(at, e) }) else { continue }
         if text.is(state.str_at("status"), "complete") { continue }
-        if (seq.any(artifacts(state), { p => wanted.contains(inspection.util.absolute(p)) })) {
+        if (seq.any(artifacts(state), { p => wanted.contains(paths.absolute(p)) })) {
             fail unavailable(
                 "Protected inspection checkpoint belongs to another project; restore its original bytes there or use --build-dir for a separate cache.",
             )

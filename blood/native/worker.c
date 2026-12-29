@@ -1,4 +1,4 @@
-// The client's end of the daemon's Unix socket: ownership checks, one request, length-prefixed frames.
+// The client's end of the daemon's Unix socket: one request, length-prefixed frames. daemon.c connects it.
 #include <errno.h>
 #include <poll.h>
 #include <stdint.h>
@@ -12,27 +12,6 @@
 
 enum { LARGEST_FRAME = 64 * 1024 * 1024 };
 
-// daemon_state.py `check_entry`: ours, not a link, and private. 0 if fine, 1 if missing, 2 if unsafe.
-static int check(const char *path, mode_t type, mode_t mode) {
-    struct stat info;
-    if (lstat(path, &info)) return errno == ENOENT ? 1 : 2;
-    if ((info.st_mode & S_IFMT) != type || info.st_uid != getuid() || (info.st_mode & 07777) != mode) return 2;
-    return 0;
-}
-
-// True if the process at the other end of a socket runs as this user.
-static int same_user(int file) {
-#ifdef __linux__
-    struct ucred peer;
-    socklen_t size = sizeof peer;
-    return !getsockopt(file, SOL_SOCKET, SO_PEERCRED, &peer, &size) && peer.uid == getuid();
-#else
-    uid_t user;
-    gid_t group;
-    return !getpeereid(file, &user, &group) && user == getuid();
-#endif
-}
-
 // A daemon that went away must not end this program with SIGPIPE. macOS has a setting of the socket for that, and Linux
 // a flag of each call.
 #ifdef SO_NOSIGPIPE
@@ -42,26 +21,6 @@ enum { SEND_FLAGS = MSG_NOSIGNAL };
 #endif
 
 int32_t ac_user(void) { return (int32_t)getuid(); }
-
-// Connects to the socket. `folder` is its private parent, or empty for a path that the user chose.
-// Returns a descriptor, -1 if no daemon listens, or -2 if the path is unsafe.
-int32_t ac_worker_open(const char *folder, const char *path) {
-    int state = *folder ? check(folder, S_IFDIR, 0700) : 0;
-    if (!state) state = check(path, S_IFSOCK, 0600);
-    if (state) return -state;
-    struct sockaddr_un address = {.sun_family = AF_UNIX};
-    if (strlen(path) >= sizeof address.sun_path) return -1;
-    strcpy(address.sun_path, path);
-    int file = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (file < 0) return -1;
-    if (connect(file, (struct sockaddr *)&address, sizeof address)) { close(file); return -1; }
-    if (!same_user(file)) { close(file); return -2; }
-#ifdef SO_NOSIGPIPE
-    int on = 1;
-    setsockopt(file, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
-#endif
-    return file;
-}
 
 void ac_worker_close(int32_t file) { close(file); }
 

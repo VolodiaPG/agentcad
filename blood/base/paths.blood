@@ -119,6 +119,22 @@ pub fn resolve(path: str) -> str needs { std.sys.Fs } {
     done
 }
 
+/// `os.path.abspath`: the names only, without a look at links.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+    let full = if path.starts_with("/") { path.clone() } else { "${cwd()}/${path}" }
+    let parts: Vec<str> = []
+    for part in std.text.split_views(full, "/") {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.try_pop()
+            }
+            _ => parts.push(part.to_owned())
+        }
+    }
+    "/${text.join(parts, "/")}"
+}
+
 /// `path.relative_to(root).as_posix()`, or None if it lies elsewhere.
 pub fn relative_to(path: str, root: str) -> Option<str> {
     if path == root { return .Some(".") }

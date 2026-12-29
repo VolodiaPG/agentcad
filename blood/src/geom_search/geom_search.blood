@@ -489,7 +489,7 @@ priv fn too_small(move message: str) -> inspection.Failure { inspection.Failure.
 
 /// `read_search_artifact`
 pub fn read_artifact(layout: project.layout.Layout, read: inspection.artifacts.Read) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
-    let step = inspection.util.absolute(read.file)
+    let step = paths.absolute(read.file)
     let _ = inspection.artifacts.regular(step, inspection.util.parent(step))?
     let (saved, _) = inspection.artifacts.manifest(step)?
     let store = geom_search.store.SearchStore.new(layout)?

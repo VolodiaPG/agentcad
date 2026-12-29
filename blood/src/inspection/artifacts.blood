@@ -13,7 +13,7 @@ pub fn unavailable(message: str) -> inspection.Failure {
 
 /// `_regular`: checks the path as written, links included.
 pub fn regular(path: str, boundary: str) -> str needs { std.sys.Fs } fails { inspection.Failure } {
-    let (path, boundary) = (inspection.util.absolute(path), inspection.util.absolute(boundary))
+    let (path, boundary) = (paths.absolute(path), paths.absolute(boundary))
     if !paths.is_relative_to(path, boundary) { fail unavailable("Use a returned artifact from this baseline and build root.") }
     let candidate = text.copy(path)
     loop {
@@ -179,14 +179,14 @@ priv fn derived_name(name: str) -> bool { inspection.cache.is_group(name) }
 
 /// `read_artifact` for everything but search snapshots. `output_root` is `derived_dir` of the file.
 pub fn read_artifact(layout: project.layout.Layout, read: Read, output_root: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
-    let source = inspection.util.absolute(read.file)
+    let source = paths.absolute(read.file)
     // A link must not expose some other file as the baseline or a companion of it.
     let _ = regular(source, inspection.util.parent(source))?
     let step = inspection.util.resolve(source)
     let (saved, manifest_sha) = manifest(step)?
-    let root = inspection.util.join(inspection.util.absolute(output_root), "inspection")
-    let path = if read.artifact == "manifest" || read.artifact == geom_manifest.MANIFEST_NAME { geom_manifest.sibling(step, geom_manifest.MANIFEST_NAME) } else if read.artifact == "baseline" { step.clone() } else if geom_step.name(read.artifact) == read.artifact { inspection.util.join(root, read.artifact) } else { inspection.util.absolute(read.artifact) }
-    let path = inspection.util.absolute(path)
+    let root = inspection.util.join(paths.absolute(output_root), "inspection")
+    let path = if read.artifact == "manifest" || read.artifact == geom_manifest.MANIFEST_NAME { geom_manifest.sibling(step, geom_manifest.MANIFEST_NAME) } else if read.artifact == "baseline" { step.clone() } else if geom_step.name(read.artifact) == read.artifact { inspection.util.join(root, read.artifact) } else { paths.absolute(read.artifact) }
+    let path = paths.absolute(path)
     let durable = path == step || path == geom_manifest.sibling(step, geom_manifest.MANIFEST_NAME)
     // A standalone input can already have a cache beside it.
     let parent = inspection.util.parent(path)
@@ -199,7 +199,7 @@ pub fn read_artifact(layout: project.layout.Layout, read: Read, output_root: str
     let owner = ""
     if durable { let _ = regular(path, inspection.util.parent(step))? } else {
         owner = inspection.util.parent(inspection.util.parent(path))
-        let _ = regular(path, inspection.util.absolute(owner))?
+        let _ = regular(path, paths.absolute(owner))?
     }
     let baseline_sha = saved.at("baseline").text("sha256").to_owned()
     let target = Target { step, path, saved, baseline_sha }
