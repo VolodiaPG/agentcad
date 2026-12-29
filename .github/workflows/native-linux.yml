@@ -123,6 +123,7 @@ jobs:
           cat > box.py <<'PY'
           from build123d import *
           result = Box(10, 20, 30) - Cylinder(3, 40)
+          show_object(result)
           PY
           try() {
             echo "agentcad $*"
