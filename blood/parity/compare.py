@@ -50,7 +50,8 @@ IGNORED = {"duration_ms", "timestamp", "created", "created_at", "updated_at", "e
 
 def environment(home, extra):
     env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTCAD_")}
-    env.update(HOME=str(home), AGENTCAD_DAEMON="1", AGENTCAD_PYTHON=sys.executable, COLUMNS="80", AGENTCAD_NO_BROWSER="1",
+    # `true` stands for the browser. Without it, `import` and `diff --visual` open their page in a real one.
+    env.update(HOME=str(home), AGENTCAD_DAEMON="1", AGENTCAD_PYTHON=sys.executable, COLUMNS="80", BROWSER="true",
                # Python draws in software, so only that gives equal pixels. images.py also checks the GPU's.
                AGENTCAD_SOFTWARE_RENDERING="1", PYTHONPATH=str(HERE.parent.parent / "src"))
     env.update(extra or {})

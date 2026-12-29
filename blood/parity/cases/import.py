@@ -86,7 +86,7 @@ cli(["import", "closed_box.step", "--no-view", "--idempotency-key", "k1", "--no-
 def old_key(folder):
     """A key that was saved while inspection was not on by default."""
     ready(folder)
-    subprocess.run([sys.executable, "-c", OLD], cwd=folder, check=True, capture_output=True, env={**os.environ, "AGENTCAD_DAEMON": "1", "AGENTCAD_NO_BROWSER": "1",
+    subprocess.run([sys.executable, "-c", OLD], cwd=folder, check=True, capture_output=True, env={**os.environ, "AGENTCAD_DAEMON": "1", "BROWSER": "true",
                    "HOME": str(folder.parent / "home"), "PYTHONPATH": str(REPO / "src")})
 
 

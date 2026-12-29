@@ -173,7 +173,9 @@ CASES = [
     case("artifact-offset", A, "--artifact", "manifest", "--artifact-offset", "5"), case("artifact-escape", A, "--artifact", "../x"),
     case("artifact-outside", A, "--artifact", "assy.step"), case("artifact-mixed", A, "--artifact", "manifest", "--ids"),
     case("artifact-bytes-alone", A, "--artifact-bytes", "10"),
-    case("job", A, "--report", "--wait-timeout", "60"), case("job-background", A, "--report", "--background", "--no-images"),
+    case("job", A, "--report", "--wait-timeout", "60"),
+    # The job may start before the command writes its answer. That changes `worker_running`, and so the answer's length.
+    case("job-background", A, "--report", "--background", "--no-images", ignore=["worker_running", "estimated_text_tokens", "estimated_combined_tokens"]),
     case("job-bad", A, "--report", "--job", "x"), case("job-unknown", A, "--report", "--job", "inspection_" + "0" * 64),
     case("snapshot-bad", A, "--report", "--response-snapshot", "x"), case("snapshot-missing", A, "--report", "--response-snapshot", "delivery_" + "0" * 64),
 ]

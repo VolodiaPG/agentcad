@@ -399,7 +399,7 @@ def main():
         printer.write_text(PRINTER)
         printer.chmod(0o755)
         base = {k: v for k, v in os.environ.items() if not k.startswith("AGENTCAD_") and not k.lower().endswith("_proxy")}
-        base.update(HOME=str(home), AGENTCAD_PYTHON=sys.executable, AGENTCAD_NO_BROWSER="1", BROWSER="true", PYTHONPATH=str(HERE.parent.parent / "src"),
+        base.update(HOME=str(home), AGENTCAD_PYTHON=sys.executable, BROWSER="true", PYTHONPATH=str(HERE.parent.parent / "src"),
                     AGENTCAD_FEEDBACK_URL=CLOSED, AGENTCAD_DOCS_URL=CLOSED, AGENTCAD_ACCOUNT_URL=CLOSED)
         # The native server's scripts run in a daemon, which gets a socket of its own here.
         base.update(AGENTCAD_SOCKET_PATH=str(temp / "d.sock"), AGENTCAD_PID_PATH=str(temp / "d.pid"))

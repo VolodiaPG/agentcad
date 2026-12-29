@@ -15,7 +15,7 @@ show_object(part)
 
 
 def agentcad(folder, *argv, check=True):
-    env = {**os.environ, "AGENTCAD_DAEMON": "1", "AGENTCAD_NO_BROWSER": "1", "HOME": str(folder.parent / "home"),
+    env = {**os.environ, "AGENTCAD_DAEMON": "1", "BROWSER": "true", "HOME": str(folder.parent / "home"),
            "PYTHONPATH": str(Path(__file__).resolve().parent.parent.parent / "src")}
     done = subprocess.run([sys.executable, "-m", "agentcad", *argv], cwd=folder, env=env, capture_output=True, text=True)
     if check and done.returncode: raise SystemExit(f"setup failed: agentcad {' '.join(argv)}\n{done.stdout}\n{done.stderr}")

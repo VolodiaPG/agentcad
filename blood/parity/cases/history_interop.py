@@ -49,7 +49,7 @@ PROBES = [os.environ.get("AGENTCAD_PROBES", str(HERE.parent.parent / "build" / "
 
 def environment(**extra):
     env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTCAD_")}
-    env.update(PYTHONPATH=str(SRC), AGENTCAD_DAEMON="1", AGENTCAD_NO_BROWSER="1", **extra)
+    env.update(PYTHONPATH=str(SRC), AGENTCAD_DAEMON="1", BROWSER="true", **extra)
     return env
 
 
