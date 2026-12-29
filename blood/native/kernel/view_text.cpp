@@ -57,10 +57,17 @@ static void load() {
 #ifdef __APPLE__
   const char* file = "@rpath/pillow/libfreetype.6.dylib";
 #else
-  // Linux looks for a name with a folder in it only from the current folder, so the path has to be complete.
+  // Linux looks for a name with a folder in it only from the current folder, so the path has to be complete. The wheel of
+  // Pillow adds a hash to the name.
   Dl_info here;
   if (!dladdr(reinterpret_cast<void*>(load), &here)) throw std::runtime_error("cannot find the geometry library");
-  const std::string own = here.dli_fname, path = own.substr(0, own.rfind('/') + 1) + "../pillow/libfreetype.so.6";
+  const std::string own = here.dli_fname, folder = own.substr(0, own.rfind('/') + 1) + "../pillow/";
+  std::string path = folder + "libfreetype-*";
+  if (DIR* files = opendir(folder.c_str())) {
+    while (const dirent* entry = readdir(files))
+      if (std::string(entry->d_name).rfind("libfreetype-", 0) == 0) path = folder + entry->d_name;
+    closedir(files);
+  }
   const char* file = path.c_str();
 #endif
   void* library = dlopen(file, RTLD_NOW | RTLD_LOCAL);

@@ -33,10 +33,7 @@ export flags
 if [ ! -d build/pillow ]; then
   site=$("${PYTHON:-python3}" -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("PIL").origin).parent)')
   fresh=$(mktemp -d build/pillow.XXXXXX)
-  if [ "$(uname)" = Darwin ]; then cp "$site"/.dylibs/*.dylib "$fresh/"; else
-    cp "$site"/../pillow.libs/*.so* "$fresh/"
-    (cd "$fresh" && ln -s libfreetype-*.so* libfreetype.so.6) # the wheel adds a hash to the name
-  fi
+  if [ "$(uname)" = Darwin ]; then cp "$site"/.dylibs/*.dylib "$fresh/"; else cp "$site"/../pillow.libs/*.so* "$fresh/"; fi
   mv "$fresh" build/pillow 2> /dev/null || rm -r "$fresh"
 fi
 # Files that didn't change since the last build keep their object.
