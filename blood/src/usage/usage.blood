@@ -1,6 +1,7 @@
 // Usage errors as cli.py words them: `_usage_error_payload`, `run`'s recovery, and Click 8.5.1's parser behind them.
 //
-// `check` returns None for a line that has no usage error, and for one where it can't be sure of Python's answer.
+// Two answers differ on purpose. `import` words its usage errors like every other command, where Python reports an
+// internal error. And a number has to be finite and fit in 64 bits.
 namespace usage
 
 priv const HELPERS: [str; 10] = [
@@ -20,7 +21,7 @@ priv const RUN_FORM: str = "agentcad run SCRIPT --label LABEL"
 
 priv const DEPRECATION: str = "--output is deprecated because it names a version, not a destination; use --label LABEL instead. The generated STEP path is returned in outputs.step."
 
-priv const EXIT: i32 = 2
+pub const EXIT: i32 = 2
 
 priv fn readable(path: str) -> bool needs { host.C } { host.C.readable(host.terminated(path)) != 0 }
 
@@ -142,36 +143,36 @@ priv fn scan(command: json.Json, argv: [str], group: bool) -> Level fails { Prob
     level
 }
 
-/// Why a value can't be used. None: not sure. Some(None): it can.
-priv fn refusal(param: json.Json, fact: Option<view json.Json>, key: str, word: str) -> Option<Option<str>> needs { host.C, std.sys.Fs } {
+/// Why a value can't be used, or None if it can.
+priv fn refusal(param: json.Json, fact: Option<view json.Json>, key: str, word: str) -> Option<str> needs { host.C, std.sys.Fs } {
     let fact_type: view str = if fact is .Some(f) { f.text("type") } else { "" }
     if fact_type == "file" {
-        if word == "-" { return .Some(.None) }
+        if word == "-" { return .None }
         let failed: Option<str> = if files.is_dir(word) { .Some("Is a directory") } else {
             if (try files.read(word)).err() is .Some(e) { .Some(usage.py.strerror(e)) } else { .None }
         }
-        return .Some(if failed is .Some(why) { .Some("'${word}': ${why}") } else { .None })
+        return if failed is .Some(why) { .Some("'${word}': ${why}") } else { .None }
     }
     let kind = param.text("type")
     let bounds: Option<view json.Json> = if fact is .Some(f) && !f.text("type").is_empty() { .Some(f) } else { .None }
     match kind {
         "int" | "float" => {
             let (value, shown): (f64, str) = if kind == "int" {
-                match usage.py.int(word)? {
-                    .Ok(v) => (v.to_f64(), "${v}")
-                    .Err(_) => return .Some(.Some("${usage.py.repr(word)} is not a valid ${refusal_number_name(bounds, "integer")}."))
+                match usage.py.int(word) {
+                    .Some(v) => (v.to_f64(), "${v}")
+                    .None => return .Some("${usage.py.repr(word)} is not a valid ${refusal_number_name(bounds, "integer")}.")
                 }
             } else {
-                match usage.py.float(word)? {
-                    .Ok(v) => (v, pyfmt.float_repr(v))
-                    .Err(_) => return .Some(.Some("${usage.py.repr(word)} is not a valid ${refusal_number_name(bounds, "float")}."))
+                match usage.py.float(word) {
+                    .Some(v) => (v, pyfmt.float_repr(v))
+                    .None => return .Some("${usage.py.repr(word)} is not a valid ${refusal_number_name(bounds, "float")}.")
                 }
             }
-            let .Some(bounds) = bounds else { return .Some(.None) }
+            let .Some(bounds) = bounds else { return .None }
             let (low, high) = (bounds.num_at("min"), bounds.num_at("max"))
             let below = if low is .Some(l) { value < l || ((bounds.bool_at("min_open") ?? false) && value == l) } else { false }
             let above = if high is .Some(h) { value > h || ((bounds.bool_at("max_open") ?? false) && value == h) } else { false }
-            if !below && !above { return .Some(.None) }
+            if !below && !above { return .None }
             let (lower, upper) = (
                 if (bounds.bool_at("min_open") ?? false) { "<" } else { "<=" },
                 if (bounds.bool_at("max_open") ?? false) { "<" } else { "<=" },
@@ -179,25 +180,24 @@ priv fn refusal(param: json.Json, fact: Option<view json.Json>, key: str, word: 
             let range = if low.is_none() { "x${upper}${refusal_show(bounds.get("max"))}" } else if high.is_none() {
                 "x${if (bounds.bool_at("min_open") ?? false) { ">" } else { ">=" }}${refusal_show(bounds.get("min"))}"
             } else { "${refusal_show(bounds.get("min"))}${lower}x${upper}${refusal_show(bounds.get("max"))}" }
-            .Some(.Some("${shown} is not in the range ${range}."))
+            .Some("${shown} is not in the range ${range}.")
         }
         "choice" => {
             let choices = list(param, "choices")
-            if (seq.any(choices, { c => c == word })) { return .Some(.None) }
+            if (seq.any(choices, { c => c == word })) { return .None }
             let shown: Vec<str> = [usage.py.repr(c) for c in choices]
-            .Some(.Some("${usage.py.repr(word)} is not one of ${text.join(shown, ", ")}."))
+            .Some("${usage.py.repr(word)} is not one of ${text.join(shown, ", ")}.")
         }
         "path" => {
             if (try files.stat(word)) is .Ok(found) {
                 let (file, dir) = ((param.bool_at("file_okay") ?? false), (param.bool_at("dir_okay") ?? false))
                 let name = if file && !dir { "File" } else if dir && !file { "Directory" } else { "Path" }
-                let why = if !file && (found.kind == .File) { "is a file" } else if !dir && (found.kind == .Dir) { "is a directory" } else if !readable(word) { "is not readable" } else { return .Some(.None) }
-                return .Some(.Some("${name} ${usage.py.repr(word)} ${why}."))
+                let why = if !file && (found.kind == .File) { "is a file" } else if !dir && (found.kind == .Dir) { "is a directory" } else if !readable(word) { "is not readable" } else { return .None }
+                return .Some("${name} ${usage.py.repr(word)} ${why}.")
             }
-            .Some(.None)
+            .None
         }
         "text" if key == "render:size" => size(word)
-        "text" | "bool" => .Some(.None)
         _ => .None
     }
 }
@@ -206,22 +206,17 @@ priv fn refusal_number_name(bounds: Option<view json.Json>, plain: str) -> str {
 
 priv fn refusal_show(v: Option<view json.Json>) -> str { if v is .Some(j) { j.dumps() } else { "" } }
 
-/// commands/render.py `_parse_size`.
-priv fn size(word: str) -> Option<Option<str>> {
-    if !std.text.is_ascii(word) { return .None }
-    let wrong: Option<Option<str>> = .Some(.Some("expected WIDTHxHEIGHT, for example 2400x1800"))
-    let (w, h): (str, str) = match (text.split_once(word, if word.contains("x") { "x" } else { "X" })) {
-        .Some(x) => x
-        .None => return wrong
-    }
+/// commands/render.py `_parse_size`: why a picture can't have this size.
+priv fn size(word: str) -> Option<str> {
+    let wrong: Option<str> = .Some("expected WIDTHxHEIGHT, for example 2400x1800")
+    let .Some((w, h)) = text.split_once(word, if word.contains("x") { "x" } else { "X" }) else { return wrong }
     if !size_digits(w) || !size_digits(h) { return wrong }
-    let too_long: Option<Option<str>> = .Some(.Some("width and height must not exceed 8192 pixels"))
-    if w.len() > 5 || h.len() > 5 { return too_long }
-    let (w, h) = (text.int(w)?, text.int(h)?)
-    if w < 1 || h < 1 { return .Some(.Some("width and height must be positive")) }
+    let too_long: Option<str> = .Some("width and height must not exceed 8192 pixels")
+    let (.Some(w), .Some(h)) = (text.int(w), text.int(h)) else { return too_long }
+    if w < 1 || h < 1 { return .Some("width and height must be positive") }
     if w > 8192 || h > 8192 { return too_long }
-    if w * h > 32_000_000 { return .Some(.Some("output size must not exceed 32 million pixels")) }
-    .Some(.None)
+    if w * h > 32_000_000 { return .Some("output size must not exceed 32 million pixels") }
+    .None
 }
 
 priv fn size_digits(s: str) -> bool { !s.is_empty() && seq.all(text.bytes(s), { b => std.text.is_ascii_digit(b) }) }
@@ -251,8 +246,8 @@ priv fn missing(param: json.Json) -> Problem {
     problem("missing_parameter", message, .None)
 }
 
-/// Converts the values of one level in Click's order. None: not sure.
-priv fn process(command: json.Json, path: str, level: Level, facts: json.Json) -> Option<Result<Vec<str>, Problem>> needs { host.C, std.sys.Env, std.sys.Fs } {
+/// Converts the values of one level in Click's order. It gives the words that are left for a subcommand.
+priv fn process(command: json.Json, path: str, level: Level, facts: json.Json) -> Vec<str> needs { host.C, std.sys.Env, std.sys.Fs } fails { Problem } {
     let known = params(command)
     let group = command.has("commands")
     // The arguments follow the options in the order of processing.
@@ -295,12 +290,12 @@ priv fn process(command: json.Json, path: str, level: Level, facts: json.Json) -
             }
         }
         if values.is_empty() {
-            if (p.bool_at("required") ?? false) { return .Some(.Err(missing(p))) }
+            if (p.bool_at("required") ?? false) { fail missing(p) }
             continue
         }
         if (p.bool_at("flag") ?? false) { continue }
         for value in values {
-            if refusal(p, fact, key, value)? is .Some(why) {
+            if refusal(p, fact, key, value) is .Some(why) {
                 let hinted = hint(p)
                 if fact is .Some(f) {
                     if (f.bool_at("show_envvar") ?? false) { hinted = "${hinted} (env var: '${f.text("envvar")}')" }
@@ -308,21 +303,21 @@ priv fn process(command: json.Json, path: str, level: Level, facts: json.Json) -
                 let option: Option<str> = if (p.bool_at("option") ?? false) {
                     if seq.first(list(p, "opts")) is .Some(o) { .Some(o.to_owned()) } else { .None }
                 } else { .None }
-                return .Some(.Err(problem("invalid_value", "Invalid value for ${hinted}: ${why}", option)))
+                fail problem("invalid_value", "Invalid value for ${hinted}: ${why}", option)
             }
         }
     }
     if !group && at_word < level.words.len() {
         let rest = level.words[at_word..].to_vec()
         let noun = if rest.len() == 1 { "argument" } else { "arguments" }
-        return .Some(.Err(problem("usage_error", "Got unexpected extra ${noun} (${text.join(rest, " ")})", .None)))
+        fail problem("usage_error", "Got unexpected extra ${noun} (${text.join(rest, " ")})", .None)
     }
-    .Some(.Ok(level.words.clone()))
+    level.words.clone()
 }
 
-/// The first usage error of a line. Ok(None): there is none, or this can't tell.
-priv fn find(spec: json.Json, argv: [str]) -> Option<Problem> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let facts = json.parse(usage.texts.PARAMS_JSON).ok()?
+/// The first usage error of a line. A group that can't read its project reports that instead.
+priv fn find(spec: json.Json, argv: [str]) -> Option<Problem> needs { host.C, std.sys.Env, std.sys.Fs } fails { project.layout.Fault } {
+    let facts = seq.sure(json.parse(usage.texts.PARAMS_JSON).ok())
     let command: view json.Json = spec
     let none: Vec<json.Json> = []
     let path: Vec<str> = []
@@ -331,16 +326,15 @@ priv fn find(spec: json.Json, argv: [str]) -> Option<Problem> needs { host.C, st
     let build_dir: Option<str> = .None
     loop {
         let group = command.has("commands")
-        let usage_ = command.text("usage").to_owned()
         if group && rest.is_empty() {
-            let message = if path.is_empty() { usage.help.top_help(spec)? } else { usage.help.group_help(command)? }
-            return find_found(usage_, path, build_dir, problem("usage_error", message, .None))
+            let message = if path.is_empty() { usage.help.top_help(spec) } else { command.text("help").to_owned() }
+            return .Some(find_found(command, path, build_dir, problem("usage_error", message, .None))?)
         }
-        let level = scan(command, rest, group) catch { p => return find_found(usage_, path, build_dir, p) }
+        let level = match (try scan(command, rest, group)) { .Ok(found) => found, .Err(p) => return .Some(find_found(command, path, build_dir, p.clone())?) }
         if level.help { return .None }
-        let words = match process(command, text.join(path, " "), level, facts)? {
-            .Ok(w) => w
-            .Err(p) => return find_found(usage_, path, build_dir, p)
+        let words = match (try process(command, text.join(path, " "), level, facts)) {
+            .Ok(found) => found
+            .Err(p) => return .Some(find_found(command, path, build_dir, p.clone())?)
         }
         if !group { return .None }
         if path.len() == 1 {
@@ -348,22 +342,22 @@ priv fn find(spec: json.Json, argv: [str]) -> Option<Problem> needs { host.C, st
             build_dir = .None
             for pair in level.given { if seq.is(at, pair.0) && pair.1.is_some() { build_dir = pair.1.clone() } }
         }
-        if words.is_empty() {
-            let p = problem("usage_error", "Missing command.", .None)
-            p.usage = usage_.clone()
-            return .Some(p)
-        }
+        if words.is_empty() { return .Some(find_found(command, [], .None, problem("usage_error", "Missing command.", .None))?) }
         match subcommand(command, words[0], none) {
             .Some(next) => { command = next }
             .None => {
-                if words[0].starts_with("-") { return .None }
-                let names: Vec<str> = [c.text("name").to_owned() for c in command.get("commands")?.items()]
+                if words[0].starts_with("-") {
+                    // After `--`, Click reads the words as options once more.
+                    match (try scan(command, words, true)) {
+                        .Ok(again) => if again.help { return .None }
+                        .Err(p) => return .Some(find_found(command, [], .None, p.clone())?)
+                    }
+                }
+                let names: Vec<str> = [c.text("name").to_owned() for c in command.at("commands").items()]
                 let close = usage.difflib.close_matches(words[0], names)
                 let message = "No such command ${usage.py.repr(words[0])}."
                 if !close.is_empty() { message = "${message} ${possibilities(close)}" }
-                let p = problem("unknown_command", message, .None)
-                p.usage = usage_.clone()
-                return .Some(p)
+                return .Some(find_found(command, [], .None, problem("unknown_command", message, .None))?)
             }
         }
         path.push(words[0].clone())
@@ -371,63 +365,37 @@ priv fn find(spec: json.Json, argv: [str]) -> Option<Problem> needs { host.C, st
     }
 }
 
-priv fn find_found(usage_: str, path: Vec<str>, build_dir: Option<str>, move p: Problem) -> Option<Problem> needs { std.sys.Fs } {
-    p.usage = text.copy(usage_)
-    if (path.len() > 1
-        && !callbacks_pass(path[0], seq.as_view(build_dir))) { return .None }
-    .Some(p)
+priv fn find_found(command: json.Json, path: Vec<str>, build_dir: Option<str>, move p: Problem) -> Problem needs { std.sys.Fs } fails { project.layout.Fault } {
+    p.usage = command.text("usage").to_owned()
+    if path.len() > 1 { group_callback(path[0], seq.as_view(build_dir))? }
+    p
 }
 
-/// Whether the group's own callback would get through, so that the usage error is what Python prints.
-priv fn callbacks_pass(group: str, build_dir: Option<view str>) -> bool needs { std.sys.Fs } {
-    if group == "changes" { return false }
-    if !text.among(group, ["instructions", "skill", "parts", "review"]) { return true }
-    let .Some(layout) = (try project.layout.resolve(build_dir, .None)).ok() else { return false }
-    let reads = layout.configured() && (group == "parts" || files.exists(layout.manifest_path()))
-    !reads || (try layout.read_manifest(false)).is_ok()
+/// What the group's own callback reads before its subcommand is parsed.
+priv fn group_callback(group: str, build_dir: Option<view str>) needs { std.sys.Fs } fails { project.layout.Fault } {
+    if group == "changes" && build_dir.is_none() || !text.among(group, ["changes", "instructions", "skill", "parts", "review"]) { return }
+    let layout = project.layout.resolve(build_dir, .None)?
+    if group != "changes" && layout.configured() && (group == "parts" || files.exists(layout.manifest_path())) { let _ = layout.read_manifest(false)? }
 }
 
 /// The usage error of a command line, if it has one: the payload to print and the exit status.
-pub fn check(spec: json.Json, argv: [str]) -> Option<(json.Json, i32)> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let found = find(spec, argv)?
-    let first: view str = if seq.first(argv) is .Some(a) { a } else { "" }
-    // Python turns a usage error of `import` into an internal error, and `run` may also update the live viewer.
-    if first == "import" || (first == "run" && viewer_follows()) { return .None }
-    let payload = payload(spec, argv, found)?
-    .Some((payload, EXIT))
+pub fn check(spec: json.Json, argv: [str]) -> Option<(json.Json, i32)> needs { host.C, std.sys.Env, std.sys.Fs } {
+    match (try find(spec, argv)) {
+        .Ok(found) => .Some((payload(spec, argv, found?), EXIT))
+        .Err(fault) => .Some((fault.payload(argv[0]), 1))
+    }
 }
-
-/// Whether Python would record a failed build for this folder in the live viewer.
-priv fn viewer_follows() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("AGENTCAD_VIEWER_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.cache/agentcad/viewer"
-    let home = home
-    let .Ok(config) = project.read_json(paths.join(home, "config.json")) else { return files.exists(paths.join(home, "config.json")) }
-    let token = hmac(text.bytes(config.text("secret")), text.bytes(paths.resolve(paths.cwd()).clone()))
-    files.exists(paths.join(home, "project-${token}.json"))
-}
-
-priv fn hmac(key: [u8], message: [u8]) -> str {
-    let key = if key.len() > 64 { hmac_unhex(sha256.hex(key)) } else { key.to_vec() }
-    while key.len() < 64 { key.push(0) }
-    let inner: Vec<u8> = [b ^ 0x36 for b in key]
-    seq.append(mut inner, message)
-    let outer: Vec<u8> = [b ^ 0x5c for b in key]
-    for item in hmac_unhex(sha256.hex(inner)) { outer.push(item) }
-    sha256.hex(outer)
-}
-
-priv fn hmac_unhex(move h: str) -> Vec<u8> { [text.u8_radix(h[2 * i..2 * i + 2], 16) ?? 0 for i in (0..h.len() / 2)] }
 
 /// The payload of a `click.UsageError` that a command raises itself. It exits with status 2.
-pub fn raised(spec: json.Json, argv: [str], kind: str, move message: str) -> json.Json needs { std.sys.Fs } {
-    let found = problem(kind, message, .None)
+pub fn raised(spec: json.Json, argv: [str], kind: str, move message: str, move invalid_option: Option<str> = .None) -> json.Json needs { std.sys.Fs } {
+    let found = problem(kind, message, invalid_option)
     let name: view str = if seq.first(argv) is .Some(a) { a } else { "" }
     found.usage = if subcommand(spec, name) is .Some(c) { c.text("usage").to_owned() } else { "" }
-    payload(spec, argv, found) ?? json.Json.Null
+    payload(spec, argv, found)
 }
 
 /// `_usage_error_payload`.
-priv fn payload(spec: json.Json, argv: [str], move found: Problem) -> Option<json.Json> needs { std.sys.Fs } {
+priv fn payload(spec: json.Json, argv: [str], move found: Problem) -> json.Json needs { std.sys.Fs } {
     let command: Option<str> = if seq.first(argv) is .Some(a) && !a.starts_with("-") { .Some(a.to_owned()) } else { .None }
     let name = command.clone() ?? ""
     let message = found.message
@@ -442,11 +410,9 @@ priv fn payload(spec: json.Json, argv: [str], move found: Problem) -> Option<jso
             "`${name}` is not a top-level AgentCAD command. AgentCAD geometry edits are written in a Python script such as edit.py, then executed with `agentcad run`."
         }
         next_actions = if files.is_file("edit.py") {
-            let layout = (try project.layout.resolve(.None, .None)).ok()?
             let run = "agentcad run edit.py --label recovered-edit"
-            [
-                if files.is_file(layout.manifest_path()) { run.clone() } else { "agentcad init --name recovered && ${run}" },
-            ]
+            let ready = if (try project.layout.resolve(.None, .None)) is .Ok(layout) { files.is_file(layout.manifest_path()) } else { false }
+            [if ready { run } else { "agentcad init --name recovered && ${run}" }]
         } else { ["agentcad docs editing"] }
     }
     let out = json.obj([
@@ -464,9 +430,9 @@ priv fn payload(spec: json.Json, argv: [str], move found: Problem) -> Option<jso
         out.set("artifact_created", .Bool(false))
         out.set("outputs", json.obj([("step", json.Json.Null)]))
         if deprecated { out.set("deprecation", .Str(DEPRECATION.clone())) }
-        recover_run(spec, argv, label, mut out)?
+        recover_run(spec, argv, label, mut out)
     }
-    .Some(out)
+    out
 }
 
 priv fn run_label(argv: [str]) -> (Option<str>, bool) {
@@ -573,8 +539,8 @@ priv fn candidate_scripts() -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// `_add_run_recovery`.
-priv fn recover_run(spec: json.Json, argv: [str], move label: Option<str>, mut out: json.Json) -> Option<()> needs { std.sys.Fs } {
-    let run = subcommand(spec, "run")?
+priv fn recover_run(spec: json.Json, argv: [str], move label: Option<str>, mut out: json.Json) needs { std.sys.Fs } {
+    let .Some(run) = subcommand(spec, "run") else { return }
     let values: Vec<str> = []
     let flags: Vec<str> = []
     for p in params(run) {
@@ -611,11 +577,9 @@ priv fn recover_run(spec: json.Json, argv: [str], move label: Option<str>, mut o
         for i in 0..kept.len() {
             if kept[i] == "--build-dir" && i + 1 < kept.len() { build_dir = .Some(kept[i + 1].clone()) } else if text.strip_prefix(kept[i], "--build-dir=") is .Some(v) { build_dir = .Some(v.to_owned()) }
         }
-        let layout = (try project.layout.resolve(
-            seq.as_view(build_dir),
-            .None,
-        )).ok()?
-        let configured: Option<str> = if (try layout.read_manifest(false)).ok() is .Some(m) { m.str_at("runtime").cloned() } else { .None }
+        let configured: Option<str> = if (try project.layout.resolve(seq.as_view(build_dir), .None)) is .Ok(layout) && (try layout.read_manifest(false)) is .Ok(m) {
+            m.str_at("runtime").cloned()
+        } else { .None }
         message.push(" --runtime names the CAD library, not the language; scripts are always Python. Omit it to use the project runtime.")
         match (seq.as_view(configured)) {
             .Some("build123d") => message.push(" This project uses build123d (--runtime build123d).")
@@ -642,5 +606,4 @@ priv fn recover_run(spec: json.Json, argv: [str], move label: Option<str>, mut o
     let actions: Vec<json.Json> = [json.Json.Str(shlex.join(command))]
     actions.append_move(if out.get("next_actions") is .Some(a) { a.items().to_vec() } else { [] })
     out.set("next_actions", .Arr(actions))
-    .Some(())
 }

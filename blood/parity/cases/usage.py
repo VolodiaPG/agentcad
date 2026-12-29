@@ -48,8 +48,7 @@ LINES = {
     "bare-review": ["review"], "missing-command": ["skill", "--build-dir", "x"], "root-dashes": ["--"],
 }
 for name, argv in LINES.items():
-    # The `changes` group refuses a line before Python reads its subcommand's options.
-    case(name, argv, **({"defer": True} if name == "missing-status-key" else {}))
+    case(name, argv)
 for label, setup in (("empty", empty), ("cadquery", cadquery), ("configured", configured)):
     case(f"{label}-unknown", ["nope"], setup)
     case(f"{label}-run", ["run", "--wat"], setup)
@@ -77,12 +76,23 @@ case("run-scripts", ["run", "--wat", "edit.py"], scripts)
 case("run-runtime-cadquery", ["run", "--runtime", "no"], cadquery)
 case("run-runtime-broken", ["run", "--runtime", "no"], broken_cadquery)
 case("run-ambiguous-exists", ["run", "--wat", "part.py"], one_script)
-case("broken-review", ["review", "show"], broken_cadquery, defer=True)
-case("broken-parts", ["parts", "list"], broken)
-case("changes-sub", ["changes", "show"], defer=True)
-# Python reports a usage error of `import` as an internal error, so the line stays with Python.
-case("import-usage", ["import"], defer=True)
-case("valid-dashed-value", ["run", "a.py", "--label", "--render"], defer=True)
+for label, argv in (("review", ["review", "show"]), ("parts", ["parts", "list"]), ("skill", ["skill", "show", "--nope"]), ("instructions", ["instructions", "show", "--target", "x"]),
+                    ("parts-group", ["parts", "--nope"]), ("parts-unknown", ["parts", "lst"]), ("parts-bare", ["parts"])):
+    case(f"broken-{label}", argv, broken)
+    case(f"broken-cadquery-{label}", argv, broken_cadquery)
+case("changes-sub", ["changes", "show"])
+case("changes-build-dir", ["changes", "--build-dir", "../x", "show"])
+case("valid-dashed-value", ["measure", "none.step", "--axis", "--features"])
+# Words after `--` that look like options.
+for label, argv in (("root", ["--", "--nope"]), ("root-short", ["--", "-x"]), ("group", ["skill", "--", "--x"]), ("nested", ["cloud", "billing", "--", "--x", "--y"]), ("root-command", ["--", "context", "--nope"]),
+                    ("root-known", ["--", "--help"]), ("group-known", ["skill", "--", "--help"]), ("group-value", ["skill", "--", "--build-dir", "x"]), ("group-value-missing", ["skill", "--", "--build-dir"])):
+    case(f"dashes-{label}", argv)
+# Numbers that Python reads and words for sizes.
+for label, word in (("underscore", "1_0"), ("underscores", "1__0"), ("spaces", " 7 "), ("plus", "+3"), ("minus", "-0"), ("exponent", "1e2"), ("empty", ""), ("nan", "nan "), ("dot", "."), ("hex", "0x10")):
+    case(f"int-{label}", ["measure", "a", "--limit", word])
+    if label != "nan": case(f"float-{label}", ["measure", "a", "--diameter", word])
+for label, word in (("spaces", " 10x10"), ("one", "10"), ("three", "1x2x3"), ("negative", "-1x5"), ("empty", ""), ("upper", "10X0"), ("mixed", "1X2x3"), ("long", "99999999999999999999x10"), ("plus", "+1x5")):
+    case(f"size-{label}", ["render", "a", "--view", "iso", "--size", word])
 
 # The top-level help, with the guide of the project's runtime.
 for label, setup in (("empty", empty), ("fresh", fresh), ("cadquery", cadquery), ("configured", configured), ("broken", broken_cadquery)):

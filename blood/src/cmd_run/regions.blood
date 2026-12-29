@@ -1,0 +1,127 @@
+// The maps of `show_regions` (commands/run.py, region_inventory.py). The script's process describes and draws them,
+// because that needs its live faces.
+namespace cmd_run.regions
+
+priv const INLINE: u64 = 50
+
+/// One map in the response, with at most 50 regions.
+priv fn entry(map: json.Json, items: [json.Json], png: Option<view str>, file: Option<view str>) -> json.Json {
+    let shown = seq.first_n(items, INLINE)
+    let out = json.obj([
+        ("png", json.of(png.cloned())),
+        ("json", json.of(file.cloned())),
+        ("count", .Int(items.len().to_i64())),
+        ("plane", map.at("plane").to_owned()),
+        ("items", .Arr(shown.to_vec())),
+    ])
+    for name in ["window", "hint"] { if map.at(name).truthy() { out.set(name, map.at(name).to_owned()) } }
+    if items.len() > INLINE {
+        let where_ = if file is .Some(f) { "read ${f} for all of them" } else { "rerun without --dry-run to write the full list" }
+        out.set("items_truncated", .Bool(true))
+        out.set("note", .Str("Showing the first ${INLINE} of ${items.len()} regions; ${where_}."))
+    }
+    out
+}
+
+/// The regions of a dry run.
+pub fn summaries(maps: [json.Json]) -> json.Json { .Obj([(m.text("name").to_owned(), entry(m, m.at("items").items(), .None, .None)) for m in maps]) }
+
+/// The saved inventory of one map (`build_listing`).
+priv fn listing(map: json.Json, version: i64, label: str, dir: str, png: Option<str>, digest: Option<str>) -> json.Json {
+    let name = map.text("name")
+    let regions: Vec<json.Json> = []
+    for item in map.at("items").items() {
+        let row = json.obj([("id", .Str("region_v${version}_${name}_${item.int_at("index") ?? 0}"))])
+        row.update(item.clone())
+        regions.push(row)
+    }
+    let out = json.obj([
+        ("kind", .Str(geom_manifest.regions.KIND.clone())),
+        ("schema_version", .Int(geom_manifest.regions.SCHEMA_VERSION)),
+        ("version", .Int(version)),
+        ("label", .Str(text.copy(label))),
+        ("map", .Str(name.to_owned())),
+        ("script", .Str("${dir}/script.py")),
+        ("units", .Str("mm")),
+        ("plane", map.at("plane").to_owned()),
+        ("dimensions", map.at("dimensions").to_owned()),
+        ("naming", map.at("naming").to_owned()),
+        ("count", .Int(regions.len().to_i64())),
+        ("png", json.of(png.clone())),
+        ("png_sha256", json.of(digest.clone())),
+        ("regions", .Arr(regions)),
+    ])
+    for key in ["window", "hint"] { if map.at(key).truthy() { out.set(key, map.at(key).to_owned()) } }
+    out
+}
+
+/// Saves the maps in a version's folder. A picture that failed becomes a warning, and its list is still written.
+/// It gives the response's entries by name and the failures.
+pub fn write(layout: project.layout.Layout, maps: [json.Json], drawn: str, folder: str, dir: str, version: i64, label: str, mut warnings: Vec<json.Json>) -> (json.Json, Vec<str>) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let place = paths.join(folder, "regions")
+    std.sys.Fs.make_dir_all(place) catch { e => fail versioning.Error.os(e, place) }
+    let entries = json.Json.Obj([])
+    let failures: Vec<str> = []
+    for map in maps {
+        let name = map.text("name").to_owned()
+        let file = "${dir}/regions/${name}.json"
+        let png: Option<str> = .None
+        let digest: Option<str> = .None
+        if map.str_at("error") is .Some(why) {
+            failures.push("${name}: ${why}")
+            warnings.push(.Str("Could not render region map ${versioning.quoted(name)} (${why}); its region list is still in ${file}."))
+        } else {
+            let from = paths.join(drawn, "${name}.png")
+            let picture = versioning.read_bytes(from)?
+            let to = paths.join(place, "${name}.png")
+            files.write(to, picture) catch { e => fail versioning.Error.os(e, to) }
+            png = .Some("${dir}/regions/${name}.png")
+            digest = .Some(versioning.sha256_hex(picture))
+        }
+        let list = listing(map, version, label, dir, png, digest)
+        let saved = paths.join(place, "${name}.json")
+        versioning.atomic_write_json(saved, list)?
+        let regions = list.at("regions").items()
+        let row = entry(map, regions, seq.as_view(png), .Some(file))
+        let action: Vec<str> = ["agentcad", "inspect", layout.response_path(saved)]
+        if seq.first(regions) is .Some(first) { action.append_move(["--id", first.text("id").to_owned(), "--image"]) }
+        if layout.configured() { action.append_move(["--build-dir", layout.build_root.clone()]) }
+        row.set("inspect", .Str(shlex.join(action)))
+        entries.set(name, row)
+    }
+    (entries, failures)
+}
+
+/// What to read in the response of a script that only showed regions.
+pub fn hint(entries: json.Json) -> Option<str> {
+    let pngs: Vec<str> = [p.to_owned() for (_, e) in entries.entries() if e.str_at("png") is .Some(p)]
+    if pngs.is_empty() { return .None }
+    let out = "Read ${text.join(pngs, ", ")} to see every region's number, then extrude the ones you want. Paste each item's selector: regions.where(...) describes the region by its named curves and keeps picking it after edits; sketches without named curves get regions.at((x, y)), a point inside. Index numbers shift when the sketch changes. inspect retrieves one region's record and the map again without rerunning the script."
+    for (_, e) in entries.entries() { if e.str_at("hint") is .Some(zoom) { out.push(" ${zoom}") } }
+    .Some(out)
+}
+
+/// `_sketch_next_actions`
+pub fn next_actions(entries: json.Json, retry: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, e) in entries.entries() { if out.is_empty() && e.str_at("inspect") is .Some(command) { out.push(command.to_owned()) } }
+    out.push("${retry} — after adding show_object(extrude([<selector>, <selector>], amount=H)) with the selector of each region you picked (items[].selector, e.g. regions.where(...) or regions.at((x, y))). regions[i] also works, but indexes shift when the sketch changes")
+    out
+}
+
+/// `_refuse_retained_sketch`: a sketch has no geometry that could be checked or promoted.
+pub fn refusal(args: cmdline.Args, retry: str) -> Option<project.layout.Fault> {
+    let flags: Vec<str> = []
+    if args.flag("stage") { flags.push("--stage") }
+    if args.str("checks_file").is_some() { flags.push("--checks") }
+    if args.flag("defer_checks") { flags.push("--defer-checks") }
+    if flags.is_empty() { return .None }
+    let named = text.join(flags, " / ")
+    let fault = project.layout.Fault.new(
+        "sketch_only_not_retainable",
+        "This script called show_regions() but no show_object(), so it has no geometry for ${named} to check or promote. No version or region map was written.",
+        "Rerun without ${named} to write the region map; stage the script once it calls show_object() on the extruded regions.",
+    )
+    fault.next_actions = .Some([text.copy(retry)])
+    .Some(fault)
+}

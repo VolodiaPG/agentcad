@@ -9,8 +9,6 @@ pub enum Failure {
     /// Python's text for the `OSError`.
     Io(str),
     Fault(project.layout.Fault),
-    /// Only Python can decode this file.
-    Python,
 }
 
 /// `effective_runtime`: the flag, else the project's, else build123d.
@@ -52,24 +50,12 @@ pub fn preflight(ctx: project.Ctx) needs { std.sys.Clock, std.sys.Fs, std.sys.Pr
     ctx.layout.preflight() catch { e => fail project.Stop.from_fault(e) }
 }
 
-/// Whether Python's "locale" encoding can differ from UTF-8 here.
-priv fn legacy_locale() -> bool needs { std.sys.Env } {
-    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        let value = std.sys.Env.var(name) ?? ""
-        if value.is_empty() { continue }
-        let value = value.lower()
-        return !(value == "c" || value == "posix" || value.contains("utf"))
-    }
-    false
-}
-
 /// `read_text_file` of an existing file.
-priv fn read_text(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
     let bytes = files.read(path) catch { e => fail Failure.Io(usage.py.os_error(e, text.copy(path))) }
     match text.utf8(bytes) {
         .Some(text_) => usage.py.newlines(text_)
         .None => {
-            if legacy_locale() { fail Failure.Python }
             let name = if paths.name(path) is .Some(n) { n.to_owned() } else { "" }
             fail .Fault(
                 project.layout.Fault.new(
@@ -113,14 +99,8 @@ priv fn targets(target: str, root: str) -> Vec<str> needs { std.sys.Fs } {
     }
 }
 
-/// Whether a guide file needs Python to decode it. `init` asks before it writes anything.
-pub fn needs_python(root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    legacy_locale()
-        && seq.any(targets("auto", root), { p => (try files.read(p)).map { move b => text.utf8(b).is_none() }.unwrap_or(false) })
-}
-
 /// `install_instructions`: every target is read before one is written.
-pub fn install_instructions(root: str, target: str, runtime: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+pub fn install_instructions(root: str, target: str, runtime: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
     let block = texts.instructions(runtime)
     let originals: Vec<(str, str)> = []
     for path in move targets(target, root) {
@@ -147,7 +127,7 @@ pub fn install_skill(root: str, runtime: str) -> str needs { std.sys.Fs } fails 
 }
 
 /// `install_agent_setup`: an OS error is reported in the status, any other failure ends the command.
-pub fn install_all(root: str, runtime: str) -> json.Json needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+pub fn install_all(root: str, runtime: str) -> json.Json needs { std.sys.Fs } fails { Failure } {
     let installed: Result<(str, Vec<str>), Failure> = match (try install_skill(root, runtime)) { .Ok(skill) => (try install_instructions(root, "auto", runtime)).map { move files_ => (skill, files_) }, .Err(e) => .Err(e) }
     let (skill, files_) = match move installed {
         .Ok(x) => x

@@ -566,9 +566,27 @@ RUN_SCRIPTS = {
     "cq.py": "import cadquery as cq\nshow_object(cq.Workplane('XY').box(10, 10, 5))\n",
     "both.py": "import cadquery as cq\nfrom build123d import Box\nshow_object(Box(1, 1, 1))\n",
     "sketch.py": "with BuildSketch() as s:\n    Rectangle(20, 10)\nshow_regions(s.sketch)\n",
+    "maps.py": (
+        "size = 6\nsketch = sketch_regions(Rectangle(40, 20), Circle(size), Pos(15, 0) * Circle(size), Line((-20, 0), (20, 0)))\n"
+        "show_regions(sketch)\nshow_regions(sketch, name='near', window=((-8, -8), (8, 8)))\n"
+    ),
+    "many_regions.py": (
+        "with BuildSketch() as s:\n    with GridLocations(10, 10, 9, 7):\n        Rectangle(6, 6)\n    with Locations((60, 0)):\n        Rectangle(0.05, 0.05)\n"
+        "show_regions(s.sketch, name='grid')\n"
+    ),
+    "map_and_part.py": "with BuildSketch() as s:\n    Rectangle(20, 10)\nshow_regions(s.sketch, name='base')\nshow_object(extrude(s.sketch, amount=3))\n",
     "notes.txt": "not a script\n",
     "forever.py": "while True:\n    pass\nshow_object(Box(1, 1, 1))\n",
 }
+
+
+def unmade(folder):
+    (folder / "part.py").write_text(RUN_SCRIPTS["part.py"])
+
+
+def unmade_text(folder):
+    fresh(folder)
+    (folder / "latin1.py").write_bytes("# é\nshow_object(Box(1, 1, 1))\n".encode("latin-1"))
 
 
 def scripted(folder):

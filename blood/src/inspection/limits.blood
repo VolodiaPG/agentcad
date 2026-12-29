@@ -1,158 +1,36 @@
 // The `[inspection.NAME]` tables of agentcad.toml.
 namespace inspection.limits
 
-pub enum Value {
-    Int(i64),
-    Other,
-}
-
-/// What a table holds, or that only a whole TOML parser could tell.
-pub enum Table {
-    Keys(Vec<(str, Value)>),
-    Unsupported,
-}
-
-priv fn integer(text_: str) -> Option<i64> {
-    let (sign, digits): (i64, str) = match text.strip_prefix(text_, "-") {
-        .Some(r) => (-1, r.to_owned())
-        .None => (1, (text.strip_prefix(text_, "+") ?? text_).to_owned())
-    }
-    let bytes = text.bytes(digits)
-    if bytes.is_empty() || bytes[0] == '_' || bytes[bytes.len() - 1] == '_' || digits.contains("__") { return .None }
-    let clean = {
-        let out = ""
-        for c in digits.chars() { if c != '_' { out.push_scalar(c) } }
-        out
-    }
-    let (radix, body): (u32, str) = if text.strip_prefix(clean, "0x") is .Some(r) { (16, r.to_owned()) } else if text.strip_prefix(clean, "0o") is .Some(r) { (8, r.to_owned()) } else if text.strip_prefix(clean, "0b") is .Some(r) { (2, r.to_owned()) } else if clean.len() > 1 && clean.starts_with("0") { return .None } else { (10, clean.clone()) }
-    if (!{
-        let whole = true
-        for c in body.chars() {
-            if !text.is_hex(c) {
-                whole = false
-                break
-            }
-        }
-        whole
-    }) { return .None }
-    if text.int_radix(body, radix) is .Some(v) { .Some(v * sign) } else { .None }
-}
-
-/// A key or table header without its spaces and quotes. None for quoted parts that hold a dot.
-priv fn dotted(text_: str) -> Option<Vec<str>> { seq.all_some([dotted_name(item) for item in std.text.split_views(text_, ".")]) }
-
-priv fn dotted_bare(s: str) -> bool {
-    !s.is_empty() && {
-        let whole = true
-        for c in s.chars() {
-            if !(text.is_ascii_alnum(c) || c == '_' || c == '-') {
-                whole = false
-                break
-            }
-        }
-        whole
-    }
-}
-
-priv fn dotted_name(part: str) -> Option<str> {
-    let part = part.trim_view()
-    if dotted_bare(part) { return .Some(part.to_owned()) }
-    for quote in ["\"", "'"] {
-        if text.strip_prefix(part, quote) is .Some(r) && text.strip_suffix(r, quote) is .Some(inner) {
-            if !inner.contains(quote) && !inner.contains("\\") { return .Some(inner.to_owned()) }
-        }
-    }
-    .None
-}
-
-/// The text of a value without its comment, if it is complete on this line.
-priv fn whole_value(text_: str) -> Option<view str> {
-    let quote_: Option<u32> = .None
-    let depth = 0i64
-    let end = text_.len()
-    for (i, c) in std.text.char_indices(text_) {
-        match quote_ {
-            .Some(q) => if c == q { quote_ = .None }
-            .None => match c {
-                '"' | '\'' => { quote_ = .Some(c) }
-                '[' | '{' => { depth += 1 }
-                ']' | '}' => { depth -= 1 }
-                '#' if depth == 0 => {
-                    end = i
-                    break
-                }
-                _ => {}
-            }
-        }
-    }
-    if quote_.is_some() || depth != 0 { return .None }
-    let kept: view str = text_[..end]
-    .Some(kept.trim_view())
+/// Python's name for the kind of a value.
+priv fn kind(value: json.Json) -> str {
+    match value { .Bool(_) => "bool", .Int(_) => "int", .Float(_) => "float", .Str(_) => "str", .Arr(_) => "list", .Obj(_) => "dict", .Null => "NoneType" }
 }
 
 /// `tomllib.loads(text).get("inspection", {}).get(name, {})`.
-pub fn read(config: str, name: str) -> Table needs { std.sys.Fs } {
-    if !files.exists(config) { return .Keys([]) }
-    let .Some(content) = (if (try files.read(config)).ok() is .Some(b) { text.utf8(b) } else { Option<str>.None }) else { return Table.Unsupported }
-    if content.contains("\"\"\"") || content.contains("'''") { return Table.Unsupported }
-    let table: Vec<str> = []
-    let keys: Vec<(str, Value)> = []
-    for line in std.text.lines_views(content) {
-        let line = line.trim_view()
-        if line.is_empty() || line.starts_with("#") { continue }
-        if line.starts_with("[") {
-            let .Some(head) = whole_value(line) else { return Table.Unsupported }
-            let array = head.starts_with("[[")
-            let inner = text.trim_end_matches(text.trim_start_matches(head, "["), "]")
-            table = match dotted(inner) { .Some(t) => t, .None => return Table.Unsupported }
-            if (text.is(if seq.first(table) is .Some(t) { .Some(t) } else { .None }, "inspection")) {
-                if array && table.len() <= 2 { return Table.Unsupported }
-                if (table.len() > 2 && table[1] == name && !seq.any(keys, { k => k.0 == table[2] })) { keys.push((table[2].clone(), Value.Other)) }
-            }
-            continue
-        }
-        let (key, value): (str, str) = match text.split_once(line, "=") { .Some(kv) => kv, .None => return Table.Unsupported }
-        let .Some(key) = dotted(key) else { return Table.Unsupported }
-        let value: view str = match whole_value(value.trim_view()) {
-            .Some(v) if !v.is_empty() => v
-            _ => return Table.Unsupported
-        }
-        let path = table.clone()
-        path.append_move(key)
-        if (!text.is(if seq.first(path) is .Some(t) { .Some(t) } else { .None }, "inspection")) { continue }
-        // Inline tables and plain values where a table belongs are left to Python.
-        if path.len() < 3 { return Table.Unsupported }
-        if path[1] != name { continue }
-        if (seq.any(keys, { k => k.0 == path[2] })) { return Table.Unsupported }
-        let value = match integer(value) { .Some(v) if path.len() == 3 => Value.Int(v), _ => Value.Other }
-        keys.push((path[2].clone(), value))
-    }
-    .Keys(keys)
+priv fn table(config: str, name: str) -> Result<json.Json, str> needs { std.sys.Fs } {
+    if !files.exists(config) { return .Ok(json.obj([])) }
+    let data = project.toml.parse(project.read_text(config)?)?
+    let .Some(settings) = data.get("inspection") else { return .Ok(json.obj([])) }
+    if !settings.is_obj() { return .Err("'${kind(settings)}' object has no attribute 'get'") }
+    .Ok(settings.get(name).cloned() ?? json.obj([]))
 }
 
-/// Whether the three tables of this project can be read here.
-pub fn supported(project_root: str) -> bool needs { std.sys.Fs } {
-    let config = paths.join(project_root, "agentcad.toml")
-    seq.all(["cache", "snapshots", "search"], { name => !(read(config, name) is .Unsupported) })
-}
-
-/// (max_age_seconds, max_bytes) of one table. The error is the text after "Invalid [inspection.NAME] in PATH: ".
+/// (max_age_seconds, max_bytes) of one table. The error is a whole sentence.
 pub fn retention(project_root: str, name: str, max_age: i64, max_bytes: i64) -> Result<(i64, i64), str> needs { std.sys.Fs } {
     let config = paths.join(project_root, "agentcad.toml")
-    let keys = match read(config, name) {
-        .Keys(k) => k
-        .Unsupported => return .Err(retention_wrap(name, config, "this file needs the Python agentcad"))
+    read(config, name, max_age, max_bytes).map_err { move why => "Invalid [inspection.$name] in $config: $why" }
+}
+
+priv fn read(config: str, name: str, max_age: i64, max_bytes: i64) -> Result<(i64, i64), str> needs { std.sys.Fs } {
+    let settings = table(config, name)?
+    if !settings.is_obj() || seq.any(settings.entries(), { pair => pair.0 != "max_age_seconds" && pair.0 != "max_bytes" }) {
+        return .Err("expected only max_age_seconds and max_bytes")
     }
-    if (seq.any(keys, { pair => pair.0 != "max_age_seconds" && pair.0 != "max_bytes" })) { return .Err(retention_wrap(name, config, "expected only max_age_seconds and max_bytes")) }
     let (age, bytes) = (max_age, max_bytes)
-    for (key, value) in move keys {
-        let value = match move value {
-            .Int(v) if v >= 1 => v
-            _ => return .Err(retention_wrap(name, config, "${key} must be a positive integer"))
-        }
-        if key == "max_age_seconds" { age = value } else { bytes = value }
+    for (key, value) in settings.entries() {
+        let .Int(v) = value else { return .Err("$key must be a positive integer") }
+        if v < 1 { return .Err("$key must be a positive integer") }
+        if key == "max_age_seconds" { age = v } else { bytes = v }
     }
     .Ok((age, bytes))
 }
-
-priv fn retention_wrap(name: str, config: str, move why: str) -> str { "Invalid [inspection.${name}] in ${text.copy(config)}: ${why}" }

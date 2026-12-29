@@ -168,43 +168,23 @@ priv fn context_fields_filled(v: Option<view json.Json>) -> bool {
     if v is .Some(s) && s.str() is .Some(s) { !s.trim_view().is_empty() } else { false }
 }
 
-/// `build_dir = "..."` from agentcad.toml. The outer Option is None for a file that needs a real TOML parser.
-priv fn configured_build_dir(text_: str) -> Option<Option<str>> {
-    let table = false
-    let found: Option<str> = .None
-    for line in std.text.lines_views(text_) {
-        let line = line.trim_view().to_owned()
-        if line.is_empty() || line.starts_with("#") { continue }
-        if line.starts_with("[") {
-            table = true
-            continue
-        }
-        let (key, value) = text.split_once(line, "=")?
-        let key = key.trim_view()
-        if key.contains("\"") || key.contains("'") || key.starts_with("build_dir.") { return .None }
-        if table || key != "build_dir" { continue }
-        let value = value.trim_view()
-        let quote_ = {
-            let found: Option<u32> = .None
-            for item in value.chars() {
-                found = .Some(item)
-                break
-            }
-            found
-        }?
-        if quote_ != '"' && quote_ != '\'' { return .None }
-        let body = value[1..]
-        let end = text.find(body, text.of_char(quote_))?
-        let rest = body[end + 1..].trim_view()
-        if body[..end].contains("\\") || !(rest.is_empty() || rest.starts_with("#"))
-            || body[..end].trim_view().is_empty() || found.is_some() { return .None }
-        found = .Some(body[..end].clone())
+/// The `build_dir` of agentcad.toml, or why the file can't be used.
+priv fn configured_build_dir(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let data = project.toml.parse(project.read_text(path)?)?
+    let .Some(value) = data.get("build_dir") else { return .Ok(.None) }
+    match value.str() {
+        .Some(folder) if !pyfmt.strip(folder).is_empty() => .Ok(.Some(folder.to_owned()))
+        _ => .Err("build_dir must be a non-empty string")
     }
-    .Some(found)
 }
 
-/// The reason of a Fault that means "let Python read this configuration".
-pub const NEEDS_PYTHON: str = "needs_python"
+priv fn invalid_build_root(value: str, why: str) -> Fault {
+    Fault.new(
+        "invalid_build_root",
+        "Invalid build directory ${usage.py.repr(value)}: $why",
+        "Choose a directory with --build-dir, for example --build-dir ./build; initialize it with agentcad init --build-dir ./build before running.",
+    )
+}
 
 pub fn resolve(build_dir: Option<view str>, start: Option<view str>) -> Layout needs { std.sys.Fs } fails { Fault } {
     let base_ = paths.resolve(if start is .Some(s) { s.to_owned() } else { paths.cwd() })
@@ -242,8 +222,14 @@ pub fn resolve(build_dir: Option<view str>, start: Option<view str>) -> Layout n
     let config = paths.join(root, "agentcad.toml")
     let configured: Option<str> = .None
     if files.exists(config) {
-        let parsed: Option<Option<str>> = if (try files.read_text(config)).ok() is .Some(t) { configured_build_dir(t) } else { .None }
-        match move parsed { .Some(v) => { configured = v }, .None => fail Fault.new(NEEDS_PYTHON, "", "") }
+        configured = match move configured_build_dir(config) {
+            .Ok(found) => found
+            .Err(why) => fail Fault.new(
+                "invalid_project_config",
+                "Cannot read $config: $why",
+                "Set build_dir to a directory string, for example build_dir = \"./build\".",
+            )
+        }
     }
     let (value, source): (Option<str>, str) = match (build_dir, configured, discovered) {
         (.Some(v), _, _) => (.Some(v.to_owned()), "command")
@@ -251,12 +237,12 @@ pub fn resolve(build_dir: Option<view str>, start: Option<view str>) -> Layout n
         (.None, .None, .Some(v)) => (.Some(v.clone()), "manifest")
         _ => (.None, "default")
     }
-    // Python words the refusal of an empty value or of a file in the way.
-    if (if value is .Some(v) { v.trim_view().is_empty() } else { false }) { fail Fault.new(NEEDS_PYTHON, "", "") }
-    let build_root = paths.resolve(paths.join(root, if value is .Some(v) { v } else { "." }))
+    let chosen = value ?? "."
+    if pyfmt.strip(chosen).is_empty() { fail invalid_build_root(chosen, "build directory must not be empty") }
+    let build_root = paths.resolve(paths.join(root, chosen))
     let at: Option<str> = .Some(build_root.clone())
     while at is .Some(ancestor) {
-        if files.exists(ancestor) && !files.is_dir(ancestor) { fail Fault.new(NEEDS_PYTHON, "", "") }
+        if files.exists(ancestor) && !files.is_dir(ancestor) { fail invalid_build_root(chosen, "$ancestor is an existing file, not a directory") }
         at = paths.parent(ancestor).cloned()
     }
     Layout { project_root: root, build_root, source: source.clone() }

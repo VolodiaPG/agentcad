@@ -1,4 +1,4 @@
-from projects import cadquery_project, core_only, empty, expected, one_version, scripted, two_parts
+from projects import cadquery_project, core_only, expected, one_version, scripted, two_parts, unmade, unmade_text
 
 
 def run(name, setup, *argv, **more):
@@ -47,7 +47,25 @@ CASES = [
     run("cadquery", scripted, "cq.py", "--label", "v1", "--no-view"),
     run("both", scripted, "both.py", "--label", "v1", "--no-view"),
     run("wrong-runtime", scripted, "part.py", "--label", "v1", "--runtime", "cadquery"),
-    run("sketch", scripted, "sketch.py", "--label", "v1", "--no-view", defer=True),
+    run("sketch", scripted, "sketch.py", "--label", "v1", "--no-view"),
+    run("sketch-dry", scripted, "sketch.py", "--dry-run"),
+    run("sketch-later", one_version, "maps.py", "--label", "v2", "--no-view", "--params", "size=8"),
+    run("sketch-many", scripted, "many_regions.py", "--label", "v1", "--no-view"),
+    run("sketch-many-dry", scripted, "many_regions.py", "--dry-run"),
+    run("sketch-and-part", scripted, "map_and_part.py", "--label", "v1", "--no-view"),
+    run("sketch-and-part-dry", scripted, "map_and_part.py", "--dry-run"),
+    run("sketch-configured", scripted, "maps.py", "--label", "v1", "--no-view", "--build-dir", "out"),
+    run("no-arguments", scripted),
+    run("only-label", scripted, "--label", "v1"),
+    run("no-label", scripted, "part.py"),
+    run("two-labels", scripted, "part.py", "--label", "a", "--output", "b"),
+    run("dry-key", scripted, "part.py", "--dry-run", "--idempotency-key", "k", "--experimental-changes"),
+    run("no-project", unmade, "part.py", "--label", "v1"),
+    run("no-project-dry", unmade, "part.py", "--dry-run"),
+    run("no-project-configured", unmade, "part.py", "--label", "v1", "--build-dir", "out"),
+    run("latin1", unmade_text, "latin1.py", "--label", "v1"),
+    # The Python of the cases has CadQuery, and this one has not.
+    run("cadquery-missing", scripted, "part.py", "--label", "v1", "--runtime", "cadquery", env={"AGENTCAD_PYTHON": "/usr/bin/false"}, native={"exit": 1, "status": "error", "runtime_source": "command"}),
     run("timeout", scripted, "forever.py", "--label", "v1", env={"AGENTCAD_RUN_TIMEOUT_S": "12"},
         ignore_extra=["active_phase_elapsed_ms", "validation_ms"]),
     run("configured", scripted, "part.py", "--label", "v1", "--no-view", "--build-dir", "out"),

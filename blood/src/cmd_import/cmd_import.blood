@@ -166,22 +166,24 @@ priv fn stem(file: str) -> str {
     name[..name.len() - suffix.len()].clone()
 }
 
+/// A usage error that depends on more than one option. Python reports it as an internal error.
+priv fn usage_error(mut ctx: project.Ctx, message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    ctx.quiet = true
+    project.say(usage.raised(cmdline.spec(), ctx.argv, "usage_error", text.copy(message)).dumps())
+    .Exit(usage.EXIT)
+}
+
 pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
     let started_ns = clock.now_ns()
     let file = (args.str("file") ?? "").to_owned()
     let on = args.flag("experimental_changes")
     let init = args.flag("init_flag")
     let key = args.str("idempotency_key")
-    // Python words usage errors, and answers a key of an older release that ran without inspection.
     let background = args.flag("inspection_background")
     let wait = args.num("inspection_wait_timeout")
-    if ((background && wait.is_some()) || (if wait is .Some(w) { !w.is_finite() } else { false })) { fail project.Stop.Defer }
-    if key is .Some(key) { if legacy_retry(ctx, key) { fail project.Stop.Defer } }
+    let old: Option<json.Json> = .None
+    if key is .Some(key) { old = changes_core.requests.uninspected(ctx.layout, "import", key) catch { e => fail changes_core.experimental.stop(mut ctx, e, on) } }
     let runtime = args.str("runtime")
-    if init && !files.exists(ctx.layout.manifest_path()) {
-        if text.is(runtime, "cadquery") && !has_cadquery() { fail project.Stop.Defer }
-        if agent_setup.needs_python(ctx.layout.project_root) { fail project.Stop.Defer }
-    }
     let (stage, defer_checks) = (args.flag("stage"), args.flag("defer_checks"))
     let checks = args.str("checks_file")
     if !on && (stage || defer_checks || checks.is_some()) {
@@ -209,8 +211,9 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
             on,
         )
     }
-    if full && budgets.is_some() { fail project.Stop.Defer }
-    let policy: Option<json.Json> = if full { .None } else { .Some(budgets ?? .Obj([])) }
+    if full && budgets.is_some() { fail usage_error(mut ctx, "--full-response cannot be combined with caller delivery budgets.") }
+    if background && wait.is_some() { fail usage_error(mut ctx, "Choose --inspection-background or --inspection-wait-timeout.") }
+    let policy: Option<json.Json> = if full || (old.is_some() && budgets.is_none()) { .None } else { .Some(budgets ?? .Obj([])) }
     let change = changes_core.retention.Change.new(ctx.layout.clone(), on)
     change.stage = stage
     change.defer_checks = defer_checks
@@ -249,6 +252,10 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
         ("max_images", .Int(args.int("max_images") ?? 9)),
         ("text_budget", .Int(args.int("text_budget") ?? 2000)),
     ])
+    if old is .Some(old) {
+        semantic.set("experimental_inspect", .Bool(false))
+        for name in ["show_report", "inspection_image"] { if !args.given(name) { semantic.set(name, old.at(name).to_owned()) } }
+    }
     if checks.is_some() { semantic.set("requirements", call.change.requirements.clone()) }
     if defer_checks { semantic.set("defer_checks", .Bool(true)) }
     if stage { semantic.set("stage", .Bool(true)) }
@@ -298,34 +305,6 @@ priv fn interrupted(mut call: Call, move raised: Raised) -> project.Stop needs {
     call.emit(payload, code)
 }
 
-/// Whether this key was saved by a release that ran without inspection, or its record can't be read.
-priv fn legacy_retry(ctx: project.Ctx, key: str) -> bool needs { std.sys.Fs } {
-    if !changes_core.requests.valid_key(key) { return false }
-    let id = "import_${versioning.sha256_hex(text.bytes(key))}"
-    let .Some(path) = (try ctx.layout.artifact_path(".agentcad/import_requests/${id}/request.json")).ok() else { return false }
-    if !files.exists(path) { return false }
-    match (try changes_core.requests.read(path, id)) {
-        .Ok(record) => match record.get("semantic") {
-            .Some(semantic) => semantic.is_obj() && seq.is(semantic.bool_at("experimental_inspect"), false) || !semantic.is_obj()
-            .None => true
-        }
-        .Err(_) => true
-    }
-}
-
-/// Whether CadQuery is in the site-packages of the interpreter that goes with this program.
-priv fn has_cadquery() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let python_ = match std.sys.Env.var("AGENTCAD_PYTHON") {
-        .Some(p) => p.clone()
-        .None => match (try std.sys.Process.self_path()) {
-            .Ok(here) => paths.beside(paths.resolve(here), "python")
-            .Err(_) => return false
-        }
-    }
-    let lib = paths.beside(paths.parent(python_) ?? "", "lib")
-    seq.any(["python3.10", "python3.11", "python3.12"], { v => files.is_file(paths.join(paths.join(lib, v), "site-packages/cadquery/__init__.py")) })
-}
-
 /// `_bootstrap_manifest`.
 priv fn bootstrap(mut call: Call, runtime: Option<view str>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
     let layout = call.ctx.layout
@@ -349,7 +328,7 @@ priv fn bootstrap(mut call: Call, runtime: Option<view str>) needs { host.C, std
     match (try agent_setup.install_all(root, runtime)) {
         .Ok(_) => {}
         .Err(.Fault(fault)) => fail Fail.from_fault(fault)
-        .Err(_) => fail runtime_error("Could not install the agent guide.")
+        .Err(.Io(why)) => fail Fail.Raised(Raised { name: "OSError", error: versioning.Error.value(why) })
     }
 }
 
@@ -428,6 +407,7 @@ priv fn import(mut call: Call, move source: str) needs { compare.Watch, host.C, 
                 ),
             ])
         }
+        if text.is(runtime, "cadquery") && !python.has_cadquery() { fail call.fail_([("status", .Str("error")), ("message", .Str(python.NO_CADQUERY.clone()))]) }
         bootstrap(mut call, runtime)?
     }
     let manifest = call.ctx.layout.read_manifest(false) catch { e => fail Fail.from_fault(e) }

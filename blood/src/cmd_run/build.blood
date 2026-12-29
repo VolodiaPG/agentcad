@@ -17,6 +17,15 @@ priv fn command_error(move message: str) -> json.Json {
     json.obj([("command", .Str("run")), ("status", .Str("error")), ("message", .Str(message))])
 }
 
+priv fn unreadable(run: cmd_run.Run, args: cmdline.Args, move why: str) -> cmd_run.Fail {
+    let script = run.call.script.clone()
+    let payload = command_error("Cannot read Python script '${script}': ${why}")
+    payload.set("error_kind", .Str("script_unreadable"))
+    payload.set("suggestion", .Str("Save ${script} as a readable UTF-8 Python file, then rerun."))
+    payload.set("next_actions", json.arr([cmd_run.reply.retry_command(run.call, args, .None, [], [])]))
+    respond(payload, 1)
+}
+
 /// `re.sub(r"[^a-z0-9]+", "_", value.strip().lower())`, without outer underscores.
 priv fn slug(value: str) -> Option<str> {
     let out = ""
@@ -308,20 +317,12 @@ pub fn execute(mut run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracke
     let params_text: Option<str> = if args.str("params").cloned() is .Some(s) && !s.is_empty() { .Some(s) } else { .None }
     let bytes = match run.request {
         .Some(r) => r.source.clone()
-        .None => files.read(script_path) catch { _ => fail cmd_run.Fail.Defer }
+        .None => files.read(script_path) catch { e => fail unreadable(run, args, usage.py.os_error(e, script_path)) }
     }
     let source = match usage.py.utf8(bytes) {
         .Ok(found) => found
-        .Err(why) => {
-            // Python's own words for this, when nothing has been written yet.
-            if run.request.is_none() { fail cmd_run.Fail.Defer }
-            let payload = command_error("Cannot read Python script '${run.call.script}': ${why}")
-            payload.set("error_kind", .Str("script_unreadable"))
-            fail respond(payload, 1)
-        }
+        .Err(why) => fail unreadable(run, args, why)
     }
-    // A region map needs the script's live objects, so Python takes the whole command before anything runs.
-    if source.contains("show_regions") && run.request.is_none() { fail cmd_run.Fail.Defer }
     let name = if paths.name(script_path) is .Some(n) { n.to_owned() } else { "" }
     run.call.source = .Some((bytes.clone(), name.clone()))
     select_runtime(mut run, args, source)?
@@ -354,6 +355,7 @@ pub fn execute(mut run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracke
             "stl",
             if (seq.any(formats, { f => f == "stl" })) { .Str(staged_stl.clone()) } else { json.Json.Null },
         ),
+        ("regions", if dry_run { json.Json.Null } else { .Str(staging.clone()) }),
         ("validate_only", .Bool(option_error.is_some())),
         (
             "timeout_s",
@@ -416,13 +418,11 @@ pub fn execute(mut run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracke
     // The script ran.
     let params = result.at("params").to_owned()
     let warnings = result.at("warnings").items().to_vec()
+    let maps = result.at("region_maps").items()
     if !result.at("has_shape").truthy() {
-        fail .Raise(
-            "RuntimeError: the script showed no shape; a sketch-only script must name show_regions() directly",
-        )
-    }
-    if !result.at("region_maps").items().is_empty() {
-        warnings.push(.Str("Region maps were not written: name show_regions() directly in the script."))
+        if maps.is_empty() { fail .Raise("RuntimeError: the script showed no shape") }
+        cmd_run.track.finish(shared, "script_exec", started)?
+        return sketch_only(run, shared, args, maps, staging, params, warnings)?
     }
     let loaded = match kernel.call("load_parts", json.obj([("path", .Str(staged_shapes.clone()))])) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
     let shapes: Vec<geom_base.Shape> = [geom_base.Shape { at0: found } for s in loaded.at("shapes").items() if s.int() is .Some(found)]
@@ -574,6 +574,7 @@ pub fn execute(mut run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracke
         ])
         if parts.truthy() { out.set("parts", parts) }
         if groups.truthy() { out.set("groups", groups) }
+        if !maps.is_empty() { out.set("regions", cmd_run.regions.summaries(maps)) }
         if !warnings.is_empty() { out.set("warnings", .Arr(warnings)) }
         cmd_run.track.close(shared, mut out, run.total)
         return out
@@ -624,6 +625,7 @@ pub fn execute(mut run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracke
     ])
     let inspect = !legacy_inspection(run)
     if !inspect { let _ = artifacts.remove("geometry_manifest") }
+    if !maps.is_empty() { artifacts.set("regions", build_core.artifact_state(true, "")) }
     let step_name = "${dir}/output.step"
     let (completed, phase_timings) = cmd_run.track.with_tracker(shared, { mut tracker => (tracker.completed_phases(), tracker.shown_timings()) })
     let meta = json.obj([
@@ -753,6 +755,7 @@ pub fn execute(mut run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracke
         }
         cmd_run.track.finish(shared, "render_views", started, [("renders", renders.clone())])?
     }
+    if !maps.is_empty() { save_regions(run, shared, maps, staging, folder, dir, version, label, mut warnings)? }
     // With a comparison to draw, a forked copy draws the previews at the same time. It only writes picture files,
     // and the comparison meshes the current shapes itself, so the later mesh exports see the same triangles.
     let preview_name: Option<str> = .None
@@ -987,6 +990,7 @@ pub fn execute(mut run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracke
     if mesh_validation.truthy() { out.set("mesh_validation", mesh_validation) }
     if parts.truthy() { out.set("parts", parts.clone()) }
     if groups.truthy() { out.set("groups", groups) }
+    if saved.get("regions") is .Some(regions) { out.set("regions", regions.to_owned()) }
     if params.truthy() { out.set("params", params) }
     if !warnings.is_empty() { out.set("warnings", .Arr(warnings)) }
     if recorder is .Some(record) { out.set("comparison_phases", record.entries.clone()) }
@@ -1026,6 +1030,99 @@ pub fn execute(mut run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracke
             [],
         ))
     }
+    cmd_run.track.close(shared, mut out, run.total)
+    out
+}
+
+/// Saves the region maps of a committed version, and gives its entries.
+priv fn save_regions(run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracker>, maps: [json.Json], drawn: str, folder: str, dir: str, version: i64, label: str, mut warnings: Vec<json.Json>) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cmd_run.Fail } {
+    run.heartbeat("rendering region maps…")
+    let started = cmd_run.track.start(shared, "region_maps")
+    let (entries, failures) = cmd_run.regions.write(run.call.layout, maps, drawn, folder, dir, version, label, mut warnings) catch { e => fail cmd_run.Fail.from_error(e) }
+    cmd_run.track.edit<versioning.Error>(shared, { mut life =>
+        life.meta.set("regions", entries.clone())
+        if !warnings.is_empty() { life.meta.set("warnings", json.Json.Arr(warnings.clone())) }
+        if !failures.is_empty() { life.set_artifact("regions", "failed", .Some(text.join(failures, "; ")))? }
+    }) catch { e => fail cmd_run.Fail.from_error(e) }
+    cmd_run.track.finish(shared, "region_maps", started)?
+    entries
+}
+
+/// `_run_sketch_only`: a script that only called `show_regions`. Its maps become a version without a STEP, which never
+/// becomes the current one.
+priv fn sketch_only(run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracker>, args: cmdline.Args, maps: [json.Json], drawn: str, params: json.Json, move warnings: Vec<json.Json>) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cmd_run.Fail } {
+    let script = run.call.script.clone()
+    let label = run.call.label.clone() ?? ""
+    let named: Option<str> = .Some(if label.is_empty() { "LABEL" } else { label.clone() })
+    if cmd_run.regions.refusal(args, cmd_run.reply.retry_command(run.call, args, .Some(script), ["--stage", "--checks", "--defer-checks", "--idempotency-key"], [("label", named.clone())])) is .Some(fault) {
+        fail .Refused(fault)
+    }
+    let out = json.obj([
+        ("command", .Str("run")),
+        ("status", .Str("success")),
+        ("sketch_only", .Bool(true)),
+        ("runtime", .Str(run.call.runtime.clone() ?? "")),
+        ("output_type", .Str("sketch")),
+    ])
+    if run.call.dry_run {
+        out.set("regions", cmd_run.regions.summaries(maps))
+        out.set("message", .Str("Dry run of a sketch-only script: region facts only. No map, STEP, or version was written. Run the next action to save the map."))
+        out.set("next_actions", json.arr([cmd_run.reply.retry_command(run.call, args, .Some(script), ["--dry-run", "--idempotency-key"], [("label", named)])]))
+        if !warnings.is_empty() { out.set("warnings", .Arr(warnings)) }
+        cmd_run.track.close(shared, mut out, run.total)
+        return out
+    }
+    let reservation = reserve(run, shared, label, "_sketch")?
+    let (version, dir, folder) = (reservation.number, reservation.dir_name.clone(), reservation.path.clone())
+    copy_source(run, script, paths.join(folder, "script.py"))?
+    let (completed, timings) = cmd_run.track.with_tracker(shared, { mut tracker => (tracker.completed_phases(), tracker.shown_timings()) })
+    let meta = json.obj([
+        ("command", .Str("run")),
+        ("status", .Str("sketch")),
+        ("sketch_only", .Bool(true)),
+        ("version", .Int(version)),
+        ("label", .Str(label.clone())),
+        ("runtime", json.of(run.call.runtime.clone())),
+        ("runtime_source", json.of(run.call.runtime_source.clone())),
+        ("output_type", .Str("sketch")),
+        ("created", .Str(clock.utc_iso())),
+        ("script", .Str("${dir}/script.py")),
+        // Without a `step`, so that nothing looks for one.
+        ("outputs", json.obj([("script", .Str("${dir}/script.py"))])),
+        ("artifacts", json.obj([("regions", build_core.artifact_state(true, ""))])),
+        ("completed_phases", completed),
+        ("phase_timings", timings),
+    ])
+    if params.truthy() { meta.set("params", params.clone()) }
+    if !warnings.is_empty() { meta.set("warnings", .Arr(warnings.clone())) }
+    commit(run, reservation, mut meta, manifest_entry(reservation, label, "sketch"), false) catch { e => fail cmd_run.Fail.from_error(e) }
+    cmd_run.track.with_tracker(shared, { mut tracker =>
+        tracker.lifecycle = build_core.Lifecycle.new(paths.join(folder, "meta.json"), meta.clone())
+        tracker.committed = true
+    })
+    let entries = save_regions(run, shared, maps, drawn, folder, dir, version, label, mut warnings)?
+    let artifacts = json.Json.Null
+    let (completed, timings) = cmd_run.track.with_tracker(shared, { mut tracker => (tracker.completed_phases(), tracker.shown_timings()) })
+    cmd_run.track.edit<versioning.Error>(shared, { mut life =>
+        life.meta.set("completed_phases", completed.clone())
+        life.meta.set("phase_timings", timings.clone())
+        life.persist()?
+        artifacts = life.meta.at("artifacts").to_owned()
+    }) catch { e => fail cmd_run.Fail.from_error(e) }
+    out.set("version_recorded", .Bool(true))
+    out.set("current_advanced", .Bool(false))
+    out.set("artifacts", artifacts)
+    out.set("version", .Int(version))
+    out.set("label", .Str(label))
+    out.set("path", .Str("${dir}/"))
+    out.set("outputs", json.obj([("step", json.Json.Null), ("script", .Str("${dir}/script.py"))]))
+    out.set("regions", entries.clone())
+    out.set("message", .Str("Sketch-only run: the script called show_regions() but no show_object(), so no STEP was written and current did not advance. regions[i] is the region labeled i on the map."))
+    let again = cmd_run.reply.retry_command(run.call, args, .Some(script), ["--dry-run", "--idempotency-key", "--checks", "--defer-checks", "--stage"], [("label", .Some("LABEL"))])
+    out.set("next_actions", json.arr(cmd_run.regions.next_actions(entries, again)))
+    if cmd_run.regions.hint(entries) is .Some(hint) { out.set("hint", .Str(hint)) }
+    if params.truthy() { out.set("params", params.clone()) }
+    if !warnings.is_empty() { out.set("warnings", .Arr(warnings)) }
     cmd_run.track.close(shared, mut out, run.total)
     out
 }

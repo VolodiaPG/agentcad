@@ -58,16 +58,19 @@ pub fn Ctx.fail_(mut ctx: Ctx, move payload: json.Json) -> Stop needs { std.sys.
 pub fn Ctx.manifest(mut ctx: Ctx) -> json.Json needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
     if !files.exists(ctx.layout.manifest_path()) {
         if ctx.layout.configured() { fail Stop.from_fault(ctx.layout.missing_manifest()) }
-        if ctx.command == "run" { fail Stop.Defer }
-        let command = ctx.command.clone()
-        fail ctx.fail_(json.obj([
-            ("command", .Str(command)),
-            ("status", .Str("error")),
-            ("message", .Str("agentcad.json not found. Run 'agentcad init' first.")),
-            ("next_actions", json.arr(["agentcad init"])),
-        ]))
+        let payload = no_manifest(ctx.command)
+        fail ctx.fail_(payload)
     }
     ctx.layout.read_manifest(ctx.command == "context") catch { e => fail Stop.from_fault(e) }
+}
+
+pub fn no_manifest(command: str) -> json.Json {
+    json.obj([
+        ("command", .Str(text.copy(command))),
+        ("status", .Str("error")),
+        ("message", .Str("agentcad.json not found. Run 'agentcad init' first.")),
+        ("next_actions", json.arr(["agentcad init"])),
+    ])
 }
 
 /// Appends the invocation to `.agentcad/session.jsonl`. A failure to log never fails the command.
@@ -88,6 +91,11 @@ pub fn Ctx.log(ctx: Ctx) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
 
 /// One line on standard output. A reader that has gone away is not an error.
 pub fn say(line: str) needs { std.sys.Stdio } { host.println(line) }
+
+/// A text file, or why it can't be read, in Python's words.
+pub fn read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    match (try files.read(path)) { .Ok(bytes) => .Ok(usage.py.newlines(usage.py.utf8(bytes)?)), .Err(e) => .Err(usage.py.os_error(e, path)) }
+}
 
 pub fn read_json(path: str) -> Result<json.Json, str> needs { std.sys.Fs } {
     let text_ = match (try files.read_text(path)) { .Ok(v) => v, .Err(e) => return .Err("${text.copy(path)}: ${files.reason(e)}") }

@@ -75,6 +75,26 @@ def keyed(folder):
     agentcad(folder, "import", "closed_box.step", "--no-view", "--idempotency-key", "k1")
 
 
+OLD = '''
+import agentcad.experimental_inspect as inspect_mode
+inspect_mode.enabled = lambda: False
+from agentcad.cli import cli
+cli(["import", "closed_box.step", "--no-view", "--idempotency-key", "k1", "--no-report", "--no-inspection-image"])
+'''
+
+
+def old_key(folder):
+    """A key that was saved while inspection was not on by default."""
+    ready(folder)
+    subprocess.run([sys.executable, "-c", OLD], cwd=folder, check=True, capture_output=True, env={**os.environ, "AGENTCAD_DAEMON": "1", "AGENTCAD_NO_BROWSER": "1",
+                   "HOME": str(folder.parent / "home"), "PYTHONPATH": str(REPO / "src")})
+
+
+def old_damaged(folder):
+    old_key(folder)
+    for path in folder.glob(".agentcad/import_requests/*/request.json"): path.write_text(path.read_text().replace('"show_report": false', '"show_report": 0'))
+
+
 def configured(folder):
     (folder / "agentcad.toml").write_text('build_dir = "out dir"\n')
     ready(folder)
@@ -129,8 +149,15 @@ CASES += [
     case("window", ready, "closed_box.step", Q, "--context-window", "100000", "--image-budget", "0"),
     case("vision", ready, "closed_box.step", Q, "--response-budget", "8000", "--vision-profile", '{"name":"h","tokens_per_image":1000}'),
     case("bad-vision", ready, "closed_box.step", "--vision-profile", "{}"),
-    case("full-and-budget", ready, "closed_box.step", "--full-response", "--response-budget", "9", defer=True),
-    case("two-waits", ready, "closed_box.step", "--inspection-background", "--inspection-wait-timeout", "1", defer=True),
+    # Python reports usage errors of `import` as internal errors.
+    case("full-and-budget", ready, "closed_box.step", "--full-response", "--response-budget", "9",
+         native={"exit": 2, "error_kind": "usage_error", "message": "--full-response cannot be combined with caller delivery budgets."}),
+    case("two-waits", ready, "closed_box.step", "--inspection-background", "--inspection-wait-timeout", "1",
+         native={"exit": 2, "error_kind": "usage_error", "message": "Choose --inspection-background or --inspection-wait-timeout."}),
+    case("no-file", ready, native={"exit": 2, "error_kind": "missing_parameter", "message": "Missing argument 'FILE'."}),
+    case("no-option", ready, "x.step", "--nope", native={"exit": 2, "error_kind": "unknown_option", "invalid_option": "--nope"}),
+    # The Python of the cases has CadQuery, and this one has not.
+    case("cadquery-missing", bare, "closed_box.step", "--init", "--runtime", "cadquery", env={"AGENTCAD_PYTHON": "/usr/bin/false"}, native={"exit": 1, "status": "error"}),
     case("configured", configured, "closed_box.step", Q),
     case("configured-below", configured, "../closed_box.step", Q, cwd="sub"),
     case("configured-bad", configured, "../absent.step", cwd="sub"),
@@ -143,6 +170,10 @@ CASES += [
     case("key-stl", ready, "part.stl", "--idempotency-key", "s"),
     case("key-truncated", ready, "truncated.step", "--idempotency-key", "t"),
     case("key-invalid", ready, "open_shell.step", "--idempotency-key", "o"),
+    case("key-old", old_key, "closed_box.step", Q, "--idempotency-key", "k1"),
+    case("key-old-options", old_key, "closed_box.step", Q, "--idempotency-key", "k1", "--report"),
+    case("key-old-budget", old_key, "closed_box.step", Q, "--idempotency-key", "k1", "--response-budget", "900"),
+    case("key-old-damaged", old_damaged, "closed_box.step", Q, "--idempotency-key", "k1"),
     case("checks-without-flag", declared, "bored_box.step", "--stage"),
     case("stage", declared, "bored_box.step", Q, "--stage", E),
     case("checks-pass", declared, "closed_box.step", Q, "--checks", "checks.json", E),
@@ -153,6 +184,14 @@ CASES += [
     case("automatic", declared, "bored_box.step", Q, E),
     case("automatic-key", declared, "bored_box.step", Q, E, "--idempotency-key", "e"),
 ]
+
+# `run` with a CAD file means `import`.
+for name, setup, *argv in (("step", ready, "closed_box.step", "--label", "v1", Q), ("brep", second, "box.brep", "--output", "next", Q, "--no-diff"),
+                           ("mesh", ready, "part.stl", "--label", "v1"), ("absent", ready, "absent.step", "--label", "v1"), ("folder", ready, "folder.step", "--label", "v1"),
+                           ("no-label", ready, "closed_box.step"), ("dry", ready, "closed_box.step", "--dry-run", Q), ("no-project", bare, "closed_box.step", "--label", "x", Q),
+                           ("bad-export", ready, "closed_box.step", "--label", "v1", "--export", "dxf"), ("key", ready, "closed_box.step", "--label", "v1", Q, "--idempotency-key", "r1"),
+                           ("stage", declared, "bored_box.step", "--label", "v2", Q, "--stage", E), ("configured", configured, "closed_box.step", "--label", "v1", Q)):
+    CASES.append({"name": f"run-{name}", "setup": setup, "argv": ["run", *argv]})
 
 # Retained revisions that the native program completes and restores.
 X_ = "--experimental-changes"

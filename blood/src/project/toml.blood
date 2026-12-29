@@ -1,0 +1,574 @@
+// TOML, read as Python's `tomllib` reads it, with its error messages.
+//
+// Dates and times become their text, because no setting of agentcad is one.
+namespace project.toml
+
+priv struct Reader {
+    chars: Vec<u32>,
+    at: u64,
+}
+
+/// The error of a file that is not TOML.
+priv struct Bad { message: str }
+
+/// What a table's name may not be used for any more.
+@derive(Copy, Eq)
+priv enum Rule {
+    /// An inline table or an array: nothing can be added to it.
+    Frozen,
+    /// A table with a header of its own, which can't have a second one.
+    Declared,
+}
+
+/// `whole` is for a rule that also holds for everything inside.
+priv struct Mark {
+    path: Vec<str>,
+    rule: Rule,
+    whole: bool,
+}
+
+/// The table that the file describes, or what is wrong with the file.
+pub fn parse(source: str) -> Result<json.Json, str> {
+    let reader = Reader { chars: text.scalars(source.replace("\r\n", "\n")), at: 0 }
+    try { .Ok(document(mut reader)?) } catch { Bad { message } => .Err(message) }
+}
+
+priv fn document(mut r: Reader) -> json.Json fails { Bad } {
+    let root = json.obj([])
+    let (marks, waiting): (Vec<Mark>, Vec<Mark>) = ([], [])
+    let header: Vec<str> = []
+    loop {
+        r.skip(blank)
+        let .Some(c) = r.peek() else { break }
+        if c == '\n' {
+            r.at += 1
+            continue
+        }
+        if key_start(c) {
+            pair_line(mut r, mut root, header, marks, mut waiting)?
+            let added = waiting.len()
+            if added > 0 && waiting[added - 1].whole { if waiting.try_pop() is .Some(mark) { marks.push(mark) } }
+            r.skip(blank)
+        } else if c == '[' {
+            while waiting.try_pop() is .Some(mark) { marks.push(mark) }
+            header = if r.starts("[[") { list_header(mut r, mut root, mut marks)? } else { table_header(mut r, mut root, mut marks)? }
+            r.skip(blank)
+        } else if c != '#' { fail r.wrong("Invalid statement") }
+        r.comment()?
+        match r.peek() {
+            .None => break
+            .Some('\n') => { r.at += 1 }
+            _ => fail r.wrong("Expected newline or end of document after a statement")
+        }
+    }
+    root
+}
+
+priv fn Reader.peek(r: Reader) -> Option<u32> { if r.at < r.chars.len() { .Some(r.chars[r.at]) } else { .None } }
+
+priv fn Reader.starts(r: Reader, wanted: str) -> bool {
+    let i = r.at
+    for c in wanted.chars() {
+        if i >= r.chars.len() || r.chars[i] != c { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn Reader.skip(mut r: Reader, test_: (u32) -> bool) { while r.at < r.chars.len() && test_(r.chars[r.at]) { r.at += 1 } }
+
+/// The characters from `start` to here.
+priv fn Reader.since(r: Reader, start: u64) -> str {
+    let out = ""
+    for c in r.chars[start..r.at] { out.push_scalar(c) }
+    out
+}
+
+priv fn Reader.wrong(r: Reader, what: str) -> Bad {
+    if r.at >= r.chars.len() { return Bad { message: "$what (at end of document)" } }
+    let (line, column): (u64, u64) = (1, 1)
+    for c in r.chars[..r.at] {
+        column += 1
+        if c == '\n' {
+            line += 1
+            column = 1
+        }
+    }
+    Bad { message: "$what (at line $line, column $column)" }
+}
+
+priv fn blank(c: u32) -> bool { c == ' ' || c == '\t' }
+priv fn blank_or_newline(c: u32) -> bool { blank(c) || c == '\n' }
+priv fn bare(c: u32) -> bool { text.is_ascii_alnum(c) || c == '-' || c == '_' }
+priv fn key_start(c: u32) -> bool { bare(c) || c == '"' || c == '\'' }
+
+/// Python's `repr` of a character that is not allowed.
+priv fn shown(c: u32) -> str { usage.py.repr(text.of_char(c)) }
+
+/// The control characters that TOML refuses. `lines` is for places that can hold line ends.
+priv fn refused(c: u32, lines: bool) -> bool { (c < 32 || c == 127) && c != '\t' && !(lines && c == '\n') }
+
+/// Goes to the next `wanted`.
+priv fn Reader.until(mut r: Reader, wanted: str, lines: bool, needed: bool) fails { Bad } {
+    let start = r.at
+    while r.at < r.chars.len() && !r.starts(wanted) { r.at += 1 }
+    if r.at >= r.chars.len() && needed { fail r.wrong("Expected ${usage.py.repr(wanted)}") }
+    let end = r.at
+    for i in start..end {
+        if refused(r.chars[i], lines) {
+            r.at = i
+            fail r.wrong("Found invalid character ${shown(r.chars[i])}")
+        }
+    }
+}
+
+priv fn Reader.comment(mut r: Reader) fails { Bad } {
+    if r.peek() is .Some('#') {
+        r.at += 1
+        r.until("\n", false, false)?
+    }
+}
+
+priv fn Reader.gap(mut r: Reader) fails { Bad } {
+    loop {
+        let before = r.at
+        r.skip(blank_or_newline)
+        r.comment()?
+        if r.at == before { return }
+    }
+}
+
+/// Python's text of a key: a tuple.
+priv fn tuple(path: [str]) -> str {
+    let parts: Vec<str> = [usage.py.repr(part) for part in path]
+    if parts.len() == 1 { "(${parts[0]},)" } else { "(${text.join(parts, ", ")})" }
+}
+
+priv fn held(marks: [Mark], path: [str], rule: Rule) -> bool {
+    seq.any(marks, { m => m.rule == rule && (m.path == path || (m.whole && m.path.len() < path.len() && seq.starts_with(path, m.path))) })
+}
+
+/// What to do with the table that a path leads to.
+priv enum Step {
+    Make,
+    /// Adds a value under a new name.
+    Put(str, json.Json),
+    /// Adds an empty table to the array of this name.
+    Append(str),
+}
+
+@derive(Copy, Eq)
+priv enum Outcome {
+    Done,
+    /// Something on the way is not a table, or the array is something else.
+    Blocked,
+    /// The name has a value already.
+    Double,
+}
+
+/// Goes down to the table of this path, which it makes if it is not there. In an array of tables, the last one counts,
+/// unless the path is inside an inline table.
+priv fn inside(mut at: json.Json, path: [str], lists: bool, step: Step) -> Outcome {
+    if path.is_empty() { return take(mut at, step) }
+    if !at.has(path[0]) { at.set(path[0], json.obj([])) }
+    let out = Outcome.Blocked
+    // A value is changed by taking it out and putting it back.
+    match move std.mem.replace(mut at, .Null) {
+        .Obj(items) => {
+            let i = seq.position(items, { item => item.0 == path[0] }) ?? 0
+            if items[i].1.is_obj() { out = inside(mut items[i].1, path[1..], lists, step) } else if lists {
+                out = inside_last(mut items[i].1, path[1..], step)
+            }
+            at = .Obj(items)
+        }
+        other => at = other
+    }
+    out
+}
+
+/// The same in the last table of an array.
+priv fn inside_last(mut at: json.Json, path: [str], step: Step) -> Outcome {
+    let out = Outcome.Blocked
+    match move std.mem.replace(mut at, .Null) {
+        .Arr(items) => {
+            let count = items.len()
+            if count > 0 && items[count - 1].is_obj() { out = inside(mut items[count - 1], path, true, step) }
+            at = .Arr(items)
+        }
+        other => at = other
+    }
+    out
+}
+
+priv fn take(mut table: json.Json, step: Step) -> Outcome {
+    match step {
+        .Make => {}
+        .Put(name, value) => {
+            if table.has(name) { return .Double }
+            table.set(name, value.clone())
+        }
+        .Append(name) => {
+            if !table.has(name) { table.set(name, .Arr([])) }
+            if !table.at(name).is_arr() { return .Blocked }
+            table.edit_at(name) { mut list => list.push(json.obj([])) }
+        }
+    }
+    .Done
+}
+
+priv fn table_header(mut r: Reader, mut root: json.Json, mut marks: Vec<Mark>) -> Vec<str> fails { Bad } {
+    r.at += 1
+    r.skip(blank)
+    let path = key(mut r)?
+    if held(marks, path, .Declared) || held(marks, path, .Frozen) { fail r.wrong("Cannot declare ${tuple(path)} twice") }
+    marks.push(Mark { path: path.clone(), rule: .Declared, whole: false })
+    if inside(mut root, path, true, .Make) != .Done { fail r.wrong("Cannot overwrite a value") }
+    if !r.starts("]") { fail r.wrong("Expected ']' at the end of a table declaration") }
+    r.at += 1
+    path
+}
+
+priv fn list_header(mut r: Reader, mut root: json.Json, mut marks: Vec<Mark>) -> Vec<str> fails { Bad } {
+    r.at += 2
+    r.skip(blank)
+    let path = key(mut r)?
+    if held(marks, path, .Frozen) { fail r.wrong("Cannot mutate immutable namespace ${tuple(path)}") }
+    // The names inside are free again, since they now belong to a new table.
+    let kept: Vec<Mark> = []
+    while marks.try_pop() is .Some(mark) { if !seq.starts_with(mark.path, path) { kept.push(mark) } }
+    marks = kept
+    marks.push(Mark { path: path.clone(), rule: .Declared, whole: false })
+    let last = path[path.len() - 1].clone()
+    if inside(mut root, path[..path.len() - 1], true, .Append(last)) != .Done { fail r.wrong("Cannot overwrite a value") }
+    if !r.starts("]]") { fail r.wrong("Expected ']]' at the end of an array declaration") }
+    r.at += 2
+    path
+}
+
+/// `key = value` on a line of its own. The marks for it go to `waiting`; one for an inline table comes last.
+priv fn pair_line(mut r: Reader, mut root: json.Json, header: [str], marks: [Mark], mut waiting: Vec<Mark>) fails { Bad } {
+    let (path, value) = pair(mut r)?
+    let whole = header.to_vec()
+    for i in 0..path.len() - 1 {
+        whole.push(path[i].clone())
+        if held(marks, whole, .Declared) { fail r.wrong("Cannot redefine namespace ${tuple(whole)}") }
+        waiting.push(Mark { path: whole.clone(), rule: .Declared, whole: false })
+    }
+    if held(marks, whole, .Frozen) { fail r.wrong("Cannot mutate immutable namespace ${tuple(whole)}") }
+    let last = path[path.len() - 1].clone()
+    let deep = value.is_obj() || value.is_arr()
+    if inside(mut root, whole, true, .Put(last.clone(), value)) != .Done { fail r.wrong("Cannot overwrite a value") }
+    if deep {
+        whole.push(last)
+        waiting.push(Mark { path: whole, rule: .Frozen, whole: true })
+    }
+}
+
+priv fn pair(mut r: Reader) -> (Vec<str>, json.Json) fails { Bad } {
+    let path = key(mut r)?
+    if !r.starts("=") { fail r.wrong("Expected '=' after a key in a key/value pair") }
+    r.at += 1
+    r.skip(blank)
+    (path, value(mut r, 0)?)
+}
+
+priv fn key(mut r: Reader) -> Vec<str> fails { Bad } {
+    let path: Vec<str> = [key_part(mut r)?]
+    loop {
+        r.skip(blank)
+        if !r.starts(".") { return path }
+        r.at += 1
+        r.skip(blank)
+        path.push(key_part(mut r)?)
+    }
+}
+
+priv fn key_part(mut r: Reader) -> str fails { Bad } {
+    match r.peek() {
+        .Some('\'') => literal(mut r)?
+        .Some('"') => {
+            r.at += 1
+            basic(mut r, false)?
+        }
+        .Some(c) if bare(c) => {
+            let start = r.at
+            r.skip(bare)
+            r.since(start)
+        }
+        _ => fail r.wrong("Invalid initial character for a key part")
+    }
+}
+
+/// A text between apostrophes, where a backslash means nothing.
+priv fn literal(mut r: Reader) -> str fails { Bad } {
+    r.at += 1
+    let start = r.at
+    r.until("'", false, true)?
+    let out = r.since(start)
+    r.at += 1
+    out
+}
+
+/// A text of several lines. Up to two more quotes at its end belong to it.
+priv fn long_text(mut r: Reader, literally: bool) -> str fails { Bad } {
+    r.at += 3
+    if r.starts("\n") { r.at += 1 }
+    let out = if literally {
+        let start = r.at
+        r.until("'''", true, true)?
+        let found = r.since(start)
+        r.at += 3
+        found
+    } else { basic(mut r, true)? }
+    let end = if literally { "'" } else { "\"" }
+    for _ in 0..2 {
+        if !r.starts(end) { break }
+        r.at += 1
+        out.push(end)
+    }
+    out
+}
+
+priv fn basic(mut r: Reader, lines: bool) -> str fails { Bad } {
+    let out = ""
+    loop {
+        let .Some(c) = r.peek() else { fail r.wrong("Unterminated string") }
+        if c == '"' && (!lines || r.starts("\"\"\"")) {
+            r.at += if lines { 3 } else { 1 }
+            return out
+        }
+        if c == '\\' {
+            escape(mut r, lines, mut out)?
+            continue
+        }
+        if refused(c, lines) { fail r.wrong("Illegal character ${shown(c)}") }
+        out.push_scalar(c)
+        r.at += 1
+    }
+}
+
+priv fn escape(mut r: Reader, lines: bool, mut out: str) fails { Bad } {
+    let next: u32 = if r.at + 1 < r.chars.len() { r.chars[r.at + 1] } else { 0 }
+    r.at = std.num.min(r.at + 2, r.chars.len())
+    if lines && blank_or_newline(next) {
+        // A backslash at the end of a line takes the line end and the spaces after it away.
+        if next != '\n' {
+            r.skip(blank)
+            match r.peek() {
+                .None => return
+                .Some('\n') => { r.at += 1 }
+                _ => fail r.wrong("Unescaped '\\' in a string")
+            }
+        }
+        r.skip(blank_or_newline)
+        return
+    }
+    let meant: u32 = match next {
+        'b' => 8
+        't' => 9
+        'n' => 10
+        'f' => 12
+        'r' => 13
+        '"' | '\\' => next
+        'u' => return code(mut r, 4, mut out)?
+        'U' => return code(mut r, 8, mut out)?
+        _ => fail r.wrong("Unescaped '\\' in a string")
+    }
+    out.push_scalar(meant)
+}
+
+/// The character with this hexadecimal number.
+priv fn code(mut r: Reader, digits: u64, mut out: str) fails { Bad } {
+    let end = r.at + digits
+    if end > r.chars.len() || !seq.all(r.chars[r.at..end], { c => text.is_hex(c) }) { fail r.wrong("Invalid hex value") }
+    let start = r.at
+    r.at = end
+    let found = text.u32_radix(r.since(start), 16) ?? 0
+    if found > 0x10ffff || (found >= 0xd800 && found < 0xe000) { fail r.wrong("Escaped character is not a Unicode scalar value") }
+    out.push_scalar(found)
+}
+
+priv fn value(mut r: Reader, depth: u64) -> json.Json fails { Bad } {
+    if depth > 500 { fail Bad { message: "maximum recursion depth exceeded" } }
+    let first = r.peek() ?? 0
+    if first == '"' {
+        if r.starts("\"\"\"") { return .Str(long_text(mut r, false)?) }
+        r.at += 1
+        return .Str(basic(mut r, false)?)
+    }
+    if first == '\'' { return .Str(if r.starts("'''") { long_text(mut r, true)? } else { literal(mut r)? }) }
+    if r.starts("true") {
+        r.at += 4
+        return .Bool(true)
+    }
+    if r.starts("false") {
+        r.at += 5
+        return .Bool(false)
+    }
+    if first == '[' { return list(mut r, depth)? }
+    if first == '{' { return table(mut r, depth)? }
+    if date(mut r)? is .Some(found) { return .Str(found) }
+    if number(mut r) is .Some(found) { return found }
+    for (word, meant) in [("inf", std.f64.INFINITY), ("nan", std.f64.NAN), ("-inf", -std.f64.INFINITY), ("+inf", std.f64.INFINITY), ("-nan", std.f64.NAN), ("+nan", std.f64.NAN)] {
+        if r.starts(word) {
+            r.at += word.len()
+            return .Float(meant)
+        }
+    }
+    fail r.wrong("Invalid value")
+}
+
+priv fn list(mut r: Reader, depth: u64) -> json.Json fails { Bad } {
+    r.at += 1
+    let out: Vec<json.Json> = []
+    loop {
+        r.gap()?
+        if r.starts("]") { break }
+        out.push(value(mut r, depth + 1)?)
+        r.gap()?
+        if r.starts("]") { break }
+        if !r.starts(",") { fail r.wrong("Unclosed array") }
+        r.at += 1
+    }
+    r.at += 1
+    .Arr(out)
+}
+
+priv fn table(mut r: Reader, depth: u64) -> json.Json fails { Bad } {
+    r.at += 1
+    let out = json.obj([])
+    let marks: Vec<Mark> = []
+    r.skip(blank)
+    if r.starts("}") {
+        r.at += 1
+        return out
+    }
+    loop {
+        let path = key(mut r)?
+        if !r.starts("=") { fail r.wrong("Expected '=' after a key in a key/value pair") }
+        r.at += 1
+        r.skip(blank)
+        let found = value(mut r, depth + 1)?
+        if held(marks, path, .Frozen) { fail r.wrong("Cannot mutate immutable namespace ${tuple(path)}") }
+        let last = path[path.len() - 1].clone()
+        let deep = found.is_obj() || found.is_arr()
+        match inside(mut out, path[..path.len() - 1], false, .Put(last.clone(), found)) {
+            .Done => {}
+            .Blocked => fail r.wrong("Cannot overwrite a value")
+            .Double => fail r.wrong("Duplicate inline table key ${usage.py.repr(last)}")
+        }
+        r.skip(blank)
+        if r.starts("}") { break }
+        if !r.starts(",") { fail r.wrong("Unclosed inline table") }
+        if deep { marks.push(Mark { path, rule: .Frozen, whole: true }) }
+        r.at += 1
+        r.skip(blank)
+    }
+    r.at += 1
+    out
+}
+
+/// Takes the characters that match: a digit for `0`, else the character itself. It stays where it is if they don't.
+priv fn Reader.shape(mut r: Reader, wanted: str) -> bool {
+    let i = r.at
+    for c in wanted.chars() {
+        if i >= r.chars.len() { return false }
+        let here = r.chars[i]
+        if !(if c == '0' { text.is_digit(here) } else { here == c }) { return false }
+        i += 1
+    }
+    r.at = i
+    true
+}
+
+priv fn Reader.pair_of_digits(r: Reader, at: u64) -> u32 { (r.chars[at] - '0') * 10 + (r.chars[at + 1] - '0') }
+
+/// A time from here, or false.
+priv fn time(mut r: Reader) -> bool {
+    let start = r.at
+    if !r.shape("00:00:00") { return false }
+    if r.pair_of_digits(start) > 23 || r.pair_of_digits(start + 3) > 59 || r.pair_of_digits(start + 6) > 59 {
+        r.at = start
+        return false
+    }
+    if r.shape(".0") { r.skip(text.is_digit) }
+    true
+}
+
+/// A date, a time or both, as they are written.
+priv fn date(mut r: Reader) -> Option<str> fails { Bad } {
+    let start = r.at
+    if !r.shape("0000-00-00") { return if time(mut r) { .Some(r.since(start)) } else { .None } }
+    let (year, month, day) = (r.pair_of_digits(start) * 100 + r.pair_of_digits(start + 2), r.pair_of_digits(start + 5), r.pair_of_digits(start + 8))
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        r.at = start
+        return .None
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days: u32 = match month { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    if year == 0 || day > days {
+        r.at = start
+        fail r.wrong("Invalid date or datetime")
+    }
+    let after = r.at
+    if r.peek() is .Some(c) && (c == 'T' || c == 't' || c == ' ') {
+        r.at += 1
+        if !time(mut r) { r.at = after } else if r.starts("Z") || r.starts("z") { r.at += 1 } else if r.starts("+") || r.starts("-") {
+            let zone = r.at
+            r.at += 1
+            if !r.shape("00:00") || r.pair_of_digits(zone + 1) > 23 || r.pair_of_digits(zone + 4) > 59 { r.at = zone }
+        }
+    }
+    .Some(r.since(start))
+}
+
+/// Takes digits of this kind with single `_` between them.
+priv fn Reader.digits(mut r: Reader, test_: (u32) -> bool) -> bool {
+    let start = r.at
+    while r.at < r.chars.len() {
+        if test_(r.chars[r.at]) { r.at += 1 } else if r.at > start && r.chars[r.at] == '_' && r.at + 1 < r.chars.len() && test_(r.chars[r.at + 1]) { r.at += 2 } else { break }
+    }
+    r.at > start
+}
+
+priv fn number(mut r: Reader) -> Option<json.Json> {
+    let start = r.at
+    for (mark, radix) in [("0x", 16u32), ("0o", 8u32), ("0b", 2u32)] {
+        if !r.starts(mark) { continue }
+        r.at += 2
+        let taken = match radix {
+            16 => r.digits(text.is_hex)
+            8 => r.digits({ c => c >= '0' && c <= '7' })
+            _ => r.digits({ c => c == '0' || c == '1' })
+        }
+        if taken { return .Some(whole(r.since(start + 2), radix)) }
+        r.at = start
+    }
+    if r.starts("+") || r.starts("-") { r.at += 1 }
+    if r.starts("0") { r.at += 1 } else if !r.digits(text.is_digit) {
+        r.at = start
+        return .None
+    }
+    let real = false
+    let before = r.at
+    if r.starts(".") {
+        r.at += 1
+        if r.digits(text.is_digit) { real = true } else { r.at = before }
+    }
+    let before = r.at
+    if r.starts("e") || r.starts("E") {
+        r.at += 1
+        if r.starts("+") || r.starts("-") { r.at += 1 }
+        if r.digits(text.is_digit) { real = true } else { r.at = before }
+    }
+    let written = r.since(start).replace("_", "")
+    .Some(if real { .Float(text.float(written) ?? std.f64.INFINITY) } else { whole(written, 10) })
+}
+
+/// An integer. One that is too large for the program becomes a floating-point number.
+priv fn whole(digits: str, radix: u32) -> json.Json {
+    let plain = digits.replace("_", "")
+    if radix == 10 && plain.starts_with("+") { plain = plain[1..].clone() }
+    if text.int_radix(plain, radix) is .Some(v) { return .Int(v) }
+    .Float(text.float(plain) ?? std.f64.INFINITY)
+}

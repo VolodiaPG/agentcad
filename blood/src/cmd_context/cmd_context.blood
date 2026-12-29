@@ -19,12 +19,14 @@ priv fn installed_fingerprint(text_: str) -> Option<view str> {
     .None
 }
 
-priv fn instructions_status(root: str, runtime: str) -> json.Json needs { std.sys.Fs } fails { project.Stop } {
+priv fn instructions_status(root: str, runtime: str) -> json.Json needs { std.sys.Fs } {
     let files_: Vec<(str, json.Json)> = []
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let .Some(data) = (try files.read(paths.join(root, name))).ok() else { continue }
-        // Python falls back to the locale's encoding.
-        let text_ = match text.utf8(data) { .Some(v) => v, .None => fail project.Stop.Defer }
+        let .Some(text_) = text.utf8(data) else {
+            files_.push((name.clone(), .Str("stale")))
+            continue
+        }
         if !text_.contains("<!-- agentcad:start -->") { continue }
         files_.push((
             name.clone(),
@@ -35,11 +37,11 @@ priv fn instructions_status(root: str, runtime: str) -> json.Json needs { std.sy
     json.obj([("state", .Str(state.clone())), ("files", .Obj(files_))])
 }
 
-priv fn skill_status(root: str, runtime: str) -> json.Json needs { std.sys.Fs } fails { project.Stop } {
+priv fn skill_status(root: str, runtime: str) -> json.Json needs { std.sys.Fs } {
     let path = paths.join(root, ".claude/skills/agentcad/SKILL.md")
     let state = match (try files.read(path)) {
         .Err(_) => "missing"
-        .Ok(data) => if ((match text.utf8(data) { .Some(v) => v, .None => fail project.Stop.Defer }) == texts.skill(runtime)) { "current" } else { "stale" }
+        .Ok(data) => if text.is(text.utf8(data), texts.skill(runtime)) { "current" } else { "stale" }
     }
     json.obj([("state", .Str(state.clone())), ("path", .Str(path.clone()))])
 }
@@ -204,8 +206,8 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys
     let root = ctx.layout.build_root.clone()
     let versions_ = if manifest.get("versions") is .Some(v) { v.items().to_vec() } else { [] }
     let runtime = ((if manifest.get("runtime") is .Some(r) && r.truthy() { r.str() } else { Option<view str>.None }) ?? "build123d").to_owned()
-    let instructions = instructions_status(ctx.layout.project_root, runtime)?
-    let skill = skill_status(ctx.layout.project_root, runtime)?
+    let instructions = instructions_status(ctx.layout.project_root, runtime)
+    let skill = skill_status(ctx.layout.project_root, runtime)
     let option = if ctx.layout.configured() { " --build-dir ${shlex.quote(root.clone())}" } else { "" }
     let actions: Vec<str> = []
     if run_state(instructions) != "current" {

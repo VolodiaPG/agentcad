@@ -14,6 +14,8 @@ A case file is a Python file in cases/ that defines CASES, a list of dicts:
     close   relative tolerance for floats (default 1e-9)
     python_fails  True if the Python command crashes here (say why in a comment): native only has to answer in JSON
     python_noise  True if Python prints something else before its JSON (say what in a comment): only the JSON is compared
+    native  exit status (`exit`) and answer keys of the native program, where it answers differently from Python on purpose
+            (say why in a comment): Python doesn't run
     hand_over  True to let the native program start Python here, and compare the result of that
     defer   True if this case is known to go to the Python command
 
@@ -164,6 +166,15 @@ def main():
                     work.rename(master)
                     masters[setup] = (master, values or {})
                 master, values = masters[setup]
+                if "native" in case:
+                    got, fast, done = execute([str(NATIVE)], case, master, temp / "project", values, home)
+                    wanted = dict(case["native"])
+                    want = {"exit": wanted.pop("exit"), "stdout": wanted}
+                    said = got["stdout"] if isinstance(got["stdout"], dict) else {}
+                    found = list(differences(want, {"exit": got["exit"], "stdout": {k: said[k] for k in wanted if k in said}}, 1e-9, ()))
+                    good += not found; bad += bool(found)
+                    print(f"{'FAIL ' if found else 'ok   '} {title}  (native only)", *found, sep="\n        ")
+                    continue
                 want, slow, crash = execute(PYTHON, case, master, temp / "project", values, home)
                 if NO_ANSWER in json.dumps([want["stdout"], want["files"], want["log"]]):
                     skipped += 1

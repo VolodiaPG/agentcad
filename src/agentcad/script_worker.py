@@ -7,10 +7,11 @@ reads one request from standard input:
     python -m agentcad.script_worker < request.json
 
 Request: ``source``, ``runtime``, ``params`` (values, not text) or ``params_text`` (the ``--params`` string),
-``cwd``, ``env``, and the output paths ``step``, ``shapes`` and ``stl`` (each may be null). ``shapes`` receives
-one binary BREP compound that holds the whole result first and then each part, so that parts keep sharing faces
-with the result. ``validate_only`` checks the source and runs nothing. ``timeout_s`` ends a script that takes
-longer. ``detect`` (``override``, ``project_default``) asks only which runtime the source selects.
+``cwd``, ``env``, and the output paths ``step``, ``shapes`` and ``stl`` (each may be null), and ``regions``, a
+folder for the pictures of ``show_regions`` (null: none). ``shapes`` receives one binary BREP compound that holds
+the whole result first and then each part, so that parts keep sharing faces with the result. ``validate_only``
+checks the source and runs nothing. ``timeout_s`` ends a script that takes longer. ``detect`` (``override``,
+``project_default``) asks only which runtime the source selects.
 """
 
 from __future__ import annotations
@@ -64,9 +65,35 @@ def _time_limit(seconds: float | None):
         signal.signal(signal.SIGALRM, previous)
 
 
-def _region_map(entry: dict) -> dict:
-    """A region map needs its live build123d faces, so the native program only learns that there is one."""
-    return {"name": entry["name"], "faces": len(entry["faces"])}
+def _region_map(entry: dict, folder: str | None) -> dict:
+    """What ``show_regions`` recorded, and its picture in ``folder``. Both need the live build123d faces."""
+    from agentcad.commands.run import _region_zoom_hint, _window_json
+    from agentcad.region_map import render_region_map
+    from agentcad.sketch_regions import describe_regions, map_dimensions, plane_info
+
+    name, faces, plane = entry["name"], entry["faces"], entry["plane"]
+    window, naming = entry.get("window"), entry.get("naming")
+    items = describe_regions(faces, plane, naming=naming)
+    answer = {
+        "name": name, "items": items, "plane": plane_info(plane), "dimensions": map_dimensions(faces, plane),
+        "naming": naming.map_info() if naming is not None else {"strategy": "points"},
+        "window": None if window is None else _window_json(window), "hint": None, "error": None,
+    }
+    if folder is None:
+        return answer
+    try:
+        placements = render_region_map(faces, plane, os.path.join(folder, f"{name}.png"), window=window,
+                                       interiors=[item["interior"] for item in items])
+    except Exception as exc:
+        answer["error"] = f"{type(exc).__name__}: {exc}"
+        return answer
+    for item, placement in zip(items, placements):
+        item.update(label_placement=placement["label"], color=placement["color"], tiny=placement["tiny"])
+    try:
+        answer["hint"] = _region_zoom_hint(name, items, placements, faces, plane, window)
+    except Exception:  # Advice only.
+        pass
+    return answer
 
 
 def _detect(source: str, override: str | None, project_default: str | None) -> dict[str, Any]:
@@ -143,7 +170,7 @@ def execute(request: dict[str, Any]) -> dict[str, Any]:
         "error_kind": result.error_kind,
         "output_type": result.output_type,
         "loaded_files": result.loaded_files,
-        "region_maps": [_region_map(entry) for entry in result.region_maps],
+        "region_maps": [_region_map(entry, request.get("regions")) for entry in result.region_maps],
         "parts": [{k: v for k, v in part.items() if k != "topo_shape"} for part in result.parts],
         "has_shape": result.topo_shape is not None,
         "params": params,

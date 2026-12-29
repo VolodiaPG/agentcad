@@ -17,55 +17,24 @@ priv fn preferred_input(root: str) -> Option<str> needs { std.sys.Fs } {
     if seq.first(found) is .Some(f) { .Some(f.2.clone()) } else { .None }
 }
 
-/// Whether CadQuery is in the site-packages of the interpreter that goes with this program. False: ask Python.
-priv fn has_cadquery() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let python_ = match std.sys.Env.var("AGENTCAD_PYTHON") {
-        .Some(p) => p.clone()
-        .None => match (try std.sys.Process.self_path()) {
-            .Ok(here) => paths.beside(paths.resolve(here), "python")
-            .Err(_) => return false
-        }
-    }
-    let lib = match (if paths.parent(python_) is .Some(bin) { paths.parent(bin) } else { Option<view str>.None }) {
-        .Some(p) => paths.join(p, "lib")
-        .None => return false
-    }
-    seq.any(["python3.10", "python3.11", "python3.12"], { v => files.is_file(paths.join(paths.join(lib, v), "site-packages/cadquery/__init__.py")) })
-}
-
-/// `atomic_write_json`, whose temporary file only the owner can read.
-priv fn write_manifest(path: str, value: json.Json) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let temporary = paths.beside(path, ".agentcad.json.${std.sys.Process.pid()}.${clock.now_ns()}.tmp")
-    let result = try write_beside(path, temporary, "${value.dumps_indent(2)}\n")
-    if result.is_err() { let _ = try std.sys.Fs.remove(temporary) }
-    result?
-}
-
-/// `_version_lock`. Ok(false): the manifest appeared while waiting.
-priv fn create_manifest(ctx: project.Ctx, manifest: json.Json, force: bool) -> bool needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { project.Stop } {
-    let state = paths.join(ctx.layout.build_root, ".agentcad")
-    let _held = match host.Lock.acquire(paths.join(state, "version-write.lock"), true) { .Ok(v) => v, .Err(_) => fail project.Stop.Defer }
-    defer host.Lock.release(move _held)
-    let folder = paths.join(state, "version.lock")
-    let marker = paths.join(folder, "os-owned")
-    if files.is_file(marker) {
-        let _ = try std.sys.Fs.remove(marker)
-        let _ = try files.remove_dir(folder)
-    }
-    // An older writer holds the empty folder; Python knows when that claim is stale.
-    if (try files.make_dir(folder)).is_err() { fail project.Stop.Defer }
-    let _ = try files.write(marker, "${std.sys.Process.pid()}")
+/// Writes the manifest. False: one appeared while waiting for the lock.
+priv fn create_manifest(ctx: project.Ctx, manifest: json.Json, force: bool) -> bool needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let _lock = versioning.version_lock(ctx.layout.build_root)?
+    defer versioning.VersionLock.release(move _lock)
     let path = ctx.layout.manifest_path()
-    let result: Result<bool, std.sys.IoError> = if files.exists(path) && !force { .Ok(false) } else { (try write_manifest(path, manifest)).map { move _ => true } }
-    let _ = try std.sys.Fs.remove(marker)
-    let _ = try files.remove_dir(folder)
-    match result { .Ok(v) => v, .Err(_) => fail project.Stop.Defer }
+    if files.exists(path) && !force { return false }
+    versioning.atomic_write_json(path, manifest)?
+    true
+}
+
+/// An error that no command of Python expects.
+priv fn internal(mut ctx: project.Ctx, kind: str, message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    ctx.fail_(json.obj([("command", .Str("init")), ("status", .Str("error")), ("message", .Str("Internal error: ${kind}: ${message}"))]))
 }
 
 pub fn init(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
     let manifest_path = ctx.layout.manifest_path()
     let force = args.flag("force")
-    if files.is_dir(manifest_path) { fail project.Stop.Defer }
     agent_setup.preflight(ctx)?
     if files.exists(manifest_path) && !force {
         fail ctx.fail_(json.obj([
@@ -79,10 +48,11 @@ pub fn init(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Cl
         ]))
     }
     let chosen = args.str("runtime")
-    if text.is(chosen, "cadquery") && !has_cadquery() { fail project.Stop.Defer }
+    if text.is(chosen, "cadquery") && !python.has_cadquery() {
+        fail ctx.fail_(json.obj([("command", .Str("init")), ("status", .Str("error")), ("message", .Str(python.NO_CADQUERY.clone()))]))
+    }
     let skip = args.flag("no_agent_setup")
     let root = ctx.layout.project_root.clone()
-    if !skip && agent_setup.needs_python(root) { fail project.Stop.Defer }
     let name = match args.str("name") {
         .Some(n) if !n.is_empty() => n.to_owned()
         _ => if paths.name(root) is .Some(n) { n.to_owned() } else { "" }
@@ -96,7 +66,8 @@ pub fn init(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Cl
         ("versions", .Arr([])),
     ])
     if ctx.layout.configured() { manifest.set("project_root", .Str(root.clone())) }
-    if !create_manifest(ctx, manifest, force)? {
+    let created = create_manifest(ctx, manifest, force) catch { e => fail internal(mut ctx, if files.is_dir(manifest_path) { "IsADirectoryError" } else { "OSError" }, e.message) }
+    if !created {
         fail project.Stop.from_fault(project.layout.Fault.new(
             "already_initialized",
             "${manifest_path.clone()} already exists",
@@ -107,7 +78,7 @@ pub fn init(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Cl
         match (try agent_setup.install_all(root, runtime)) {
             .Ok(report) => report
             .Err(.Fault(fault)) => fail project.Stop.from_fault(fault)
-            .Err(_) => fail project.Stop.Defer
+            .Err(.Io(why)) => fail internal(mut ctx, "OSError", why)
         }
     }
     let response = json.obj([
@@ -157,7 +128,6 @@ pub fn skill_show(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, 
 priv fn failed(mut ctx: project.Ctx, command: str, move failure: agent_setup.Failure) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
     match move failure {
         .Fault(fault) => project.Stop.from_fault(fault)
-        .Python => project.Stop.Defer
         .Io(why) => {
             ctx.quiet = true
             ctx.fail_(json.obj([
@@ -200,9 +170,4 @@ pub fn skill_install(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.F
         ("guide_fingerprint", .Str(texts.fingerprint(runtime))),
         ("message", .Str("Skill installed. Claude Code will auto-discover it in this project.")),
     ]))
-}
-
-priv fn write_beside(path: str, temporary: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    files.create_new(temporary, data, 0o600)?
-    std.sys.Fs.rename(temporary, path)?
 }

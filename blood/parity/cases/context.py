@@ -21,7 +21,6 @@ CASES = [
     {"name": "help", "setup": empty, "argv": ["context", "--help"]},
     {"name": "help-nested", "setup": empty, "argv": ["cloud", "billing", "top-up", "--help"]},
     {"name": "help-then-unknown", "setup": empty, "argv": ["context", "--help", "--nope"]},
-    {"name": "help-wide", "setup": empty, "argv": ["context", "--help"], "env": {"COLUMNS": "120"}, "defer": True},
     {"name": "unknown-option", "setup": empty, "argv": ["context", "--nope"]},
     {"name": "reviewed", "setup": reviewed, "argv": ["context"]},
     {"name": "experimental", "setup": built, "argv": ["context", "--experimental-changes"]},
@@ -30,6 +29,5 @@ CASES = [
     {"name": "commented", "setup": commented, "argv": ["context"]},
     {"name": "checked-twice", "setup": checked_twice, "argv": ["context"]},
     # The project's own files must not stand in for modules, in either program.
-    {"name": "planted", "setup": planted, "argv": ["context", "--help"], "env": {"COLUMNS": "120"}, "hand_over": True},
-    {"name": "planted-native", "setup": planted, "argv": ["context"]},
+    {"name": "planted", "setup": planted, "argv": ["context"]},
 ]

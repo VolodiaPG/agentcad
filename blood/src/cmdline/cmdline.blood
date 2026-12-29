@@ -1,7 +1,6 @@
 // Command lines, parsed from data/texts/cli.json as Click parses them.
 //
-// `parse` accepts only what it is sure about. For every other line it returns `Parsed::Defer`, and the Python CLI,
-// which words the usage errors, takes over.
+// `parse` gives None for a line with a usage error. `usage.check` words that error.
 namespace cmdline
 
 pub fn spec() -> json.Json { seq.sure(json.parse(texts.commands()).ok()) }
@@ -33,11 +32,19 @@ pub fn Args.list(args: Args, name: str) -> Vec<str> { [found for v in args.get(n
 /// Whether the option was on the command line, rather than a default.
 pub fn Args.given(args: Args, name: str) -> bool { seq.any(args.given, { g => g == name }) }
 
+/// The values of a command line with only this file, for a command that another command starts.
+pub fn defaults(command: str, file: str) -> Args needs { std.sys.Env, std.sys.Fs } {
+    if parse(spec(), [text.copy(command), "--", text.copy(file)]) is .Some(.Run { levels, .. }) { return levels[levels.len() - 1].clone() }
+    Args { values: [], given: [] }
+}
+
+/// Sets a value as if it was not on the command line.
+pub fn Args.set(mut args: Args, name: str, move value: json.Json) { change(mut args, name) { mut slot => slot = value.clone() } }
+
 pub enum Parsed {
     /// The command's path without the program's name, and the arguments of each level.
     Run { path: Vec<str>, levels: Vec<Args> },
     Help { path: Vec<str>, text: str },
-    Defer,
 }
 
 priv fn matches(param: json.Json, key: str, word: str) -> bool {
@@ -52,13 +59,12 @@ priv fn convert(param: json.Json, word: str) -> Option<json.Json> needs { std.sy
             .Some(.Str(text.copy(word)))
         }
         "int" => {
-            let v = text.int(word.trim_view())?
+            let v = usage.py.int(word)?
             in_range(param, v.to_f64())?
             .Some(.Int(v))
         }
         "float" => {
-            let v = text.float(word.trim_view())?
-            if !v.is_finite() { return .None }
+            let v = usage.py.float(word)?
             in_range(param, v)?
             .Some(.Float(v))
         }
@@ -80,21 +86,25 @@ priv fn in_range(param: json.Json, v: f64) -> Option<()> {
 
 priv fn in_range_open(param: json.Json, key: str) -> bool { param.bool_at(key) ?? false }
 
-pub fn parse(spec: json.Json, argv: [str]) -> Parsed needs { std.sys.Env, std.sys.Fs } {
+pub fn parse(spec: json.Json, argv: [str]) -> Option<Parsed> needs { std.sys.Env, std.sys.Fs } {
     let path: Vec<str> = []
     let levels: Vec<Args> = []
     let command: view json.Json = spec
     let rest = argv.to_vec()
     loop {
         let group = command.get("commands")
-        let (args, words, help): (Args, Vec<str>, bool) = match level(command, rest, group.is_some()) { .Some(x) => x, .None => return Parsed.Defer }
-        if help { return Parsed.Help { path, text: (command.str_at("help") ?? "").to_owned() } }
+        let (args, words, help) = level(command, rest, group.is_some())?
+        if help { return .Some(Parsed.Help { path, text: command.text("help").to_owned() }) }
         levels.push(args)
-        let .Some(commands) = group else { return Parsed.Run { path, levels } }
-        if words.is_empty() { return Parsed.Defer }
-        let .Some(next) = subcommand(commands, words[0]) else { return Parsed.Defer }
+        let .Some(commands) = group else { return .Some(Parsed.Run { path, levels }) }
+        let word = seq.first(words)?.to_owned()
+        let .Some(next) = subcommand(commands, word) else {
+            // After `--`, Click reads the words as options once more.
+            if !word.starts_with("-") || !level(command, words, true)?.2 { return .None }
+            return .Some(Parsed.Help { path, text: command.text("help").to_owned() })
+        }
         command = next
-        path.push(words[0].clone())
+        path.push(word)
         rest = words[1..].to_vec()
     }
 }
@@ -147,7 +157,6 @@ priv fn level(command: json.Json, argv: [str], group: bool) -> Option<(Args, Vec
                 .Some(v) => v
                 .None => {
                     let v = seq.get(argv, i)?
-                    if v.starts_with("--") { return .None }
                     i += 1
                     v.to_owned()
                 }

@@ -6,6 +6,7 @@ priv fn answer(kind: str, arg: json.Json) -> json.Json needs { std.sys.Fs } {
     match kind {
         "dumps" => json.arr([arg.dumps(), arg.dumps_indent(2), arg.dumps_sorted(), arg.dumps_indent_sorted(2), arg.dumps_canonical(), arg.dumps_compact()])
         "bad" => match json.parse(word) { .Ok(v) => .Str(v.dumps()), .Err(e) => .Str("error ${e}") }
+        "toml" => match project.toml.parse(word) { .Ok(v) => .Str(v.dumps()), .Err(e) => .Str("error ${e}") }
         "round" => {
             let value = arg.items()[0].num() ?? 0.0
             let digits = (arg.items()[1].int() ?? 0).to_u64()

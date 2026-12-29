@@ -391,6 +391,34 @@ priv fn interrupt(mut result: json.Json, message: str) -> bool {
     found
 }
 
+/// The settings that an old release saved with this key, when its inspection was off (experimental_inspect.py `guard_retry`).
+/// A retry of such a key keeps them.
+pub fn uninspected(layout: project.layout.Layout, command: str, key: str) -> Option<json.Json> needs { std.sys.Fs } fails { versioning.Error } {
+    if !valid_key(key) { return .None }
+    let id = "${command}_${versioning.sha256_hex(text.bytes(key))}"
+    let path = paths.join(layout.build_root, ".agentcad/${command}_requests/${id}/request.json")
+    if !files.exists(path) { return .None }
+    match (try uninspected_settings(path, id, command)) {
+        .Ok(found) => found
+        .Err(e) => fail versioning.Error.project(
+            "${command}_request_unavailable",
+            "Cannot verify the saved retry's Inspect mode: ${e.message}",
+            "Restore the original retry record; no source was read or executed.",
+        )
+    }
+}
+
+priv fn uninspected_settings(path: str, id: str, command: str) -> Option<json.Json> needs { std.sys.Fs } fails { versioning.Error } {
+    let record = read(path, id)?
+    let settings = versioning.need(record, "semantic")?
+    if !settings.is_obj() { fail versioning.Error.value("Saved semantic identity is not an object") }
+    if !seq.is(settings.bool_at("experimental_inspect"), false) { return .None }
+    if command == "import" && (settings.bool_at("show_report").is_none() || settings.bool_at("inspection_image").is_none()) {
+        fail versioning.Error.value("Saved import inspection settings are missing or invalid")
+    }
+    .Some(settings.to_owned())
+}
+
 pub struct ImportRequest {
     layout: project.layout.Layout,
     key: str,

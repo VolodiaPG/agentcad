@@ -1,8 +1,8 @@
 // The native agentcad. A ported command adds its line to `run_command`.
 namespace agentcad
 
-/// Runs a command. False: this program doesn't have it.
-priv fn run_command(name: str, mut ctx: project.Ctx, args: cmdline.Args) -> bool needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } {
+/// Runs a command. `path` names one of data/texts/cli.json.
+priv fn run_command(name: str, mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } {
     match name {
         "account connect" => cmd_account.connect(mut ctx, args)?
         "account disconnect" => cmd_account.disconnect(mut ctx, args)?
@@ -74,9 +74,8 @@ priv fn run_command(name: str, mut ctx: project.Ctx, args: cmdline.Args) -> bool
         "subscribe" => cmd_feedback.subscribe(mut ctx, args)?
         "view" => cmd_viewer.view.run(mut ctx, args)?
         "viewer" => cmd_viewer.viewer_cmd.run(mut ctx, args)?
-        _ => return false
+        _ => fail project.Stop.from_fault(project.layout.Fault.new("internal_error", "Internal error: no command `$name`", "agentcad --help"))
     }
-    true
 }
 
 /// The status of a command that failed. None: the Python command has to run instead.
@@ -112,7 +111,6 @@ priv fn run(argv: [str], path: [str], levels: [cmdline.Args]) -> i32 needs { com
         project.Ctx.new(path[0], argv, seq.as_view(build_dir)) catch { fault => {
             // The daemon works beside a project that can't be read.
             if path[0] == "daemon" { return run_in(argv, path, args, project.Ctx.detached(path[0], argv), true) }
-            if fault.reason == project.layout.NEEDS_PYTHON { return app.hand_over(argv) }
             project.say(fault.payload(path[0]).dumps())
             return 1
         } }
@@ -123,13 +121,19 @@ priv fn run(argv: [str], path: [str], levels: [cmdline.Args]) -> i32 needs { com
 priv fn run_in(argv: [str], path: [str], args: cmdline.Args, move ctx: project.Ctx, detached: bool) -> i32 needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let ran = try run_command(text.join(path, " "), mut ctx, args)
     match move ran {
-        .Ok(known) => {
-            if !known { return app.hand_over(argv) }
+        .Ok(_) => {
             if !detached { ctx.log() }
             0
         }
         .Err(stop) => stopped(move stop, mut ctx, detached, path[0]) ?? app.hand_over(argv)
     }
+}
+
+/// The page of a live viewer shows that the last build failed, also if its command line was wrong.
+priv fn note_failure() needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let (home, root) = (viewer.live.Home.ambient(), paths.cwd())
+    let _ = viewer.live.use_standard(home, root)
+    let _ = viewer.live.record_failure(home, root, "unlabeled", "failed", clock.now_ns())
 }
 
 priv fn status() -> i32 needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
@@ -143,28 +147,21 @@ priv fn status() -> i32 needs { compare.Watch, host.C, std.sys.Clock, std.sys.En
     }
     let spec = cmdline.spec()
     let parsed = cmdline.parse(spec, argv)
-    if parsed is .Help { path, .. } {
-        // The other help texts are stored for the standard width only.
-        if !path.is_empty() && !usage.help.standard_width() { return app.hand_over(argv) }
-        if path.is_empty() && usage.help.top_help(spec) is .Some(help) {
-            project.say(help)
-            return 0
-        }
-    } else if usage.check(spec, argv) is .Some((payload, code)) {
-        // A `Run` line can still be refused: cli.json leaves out a bound of 0, environment variables and callbacks.
+    if parsed is .Some(.Help { path, text }) {
+        project.say(if path.is_empty() { usage.help.top_help(spec) } else { text.clone() })
+        return 0
+    }
+    // A line that `parse` accepts can still be refused: cli.json leaves out a bound of 0 and what a callback refuses.
+    if usage.check(spec, argv) is .Some((payload, code)) {
+        if argv.len() > 0 && text.among(argv[0], ["run", "import"]) { note_failure() }
         project.say(payload.dumps())
         return code
     }
-    match parsed {
-        .Run { path, levels } => run(argv, path, levels)
-        .Help { path, text } => {
-            // The top-level help ends with a guide that depends on the project's runtime.
-            if path.is_empty() { return app.hand_over(argv) }
-            project.say(text)
-            0
-        }
-        .Defer => app.hand_over(argv)
+    let .Some(.Run { path, levels }) = parsed else {
+        project.say(usage.raised(spec, argv, "usage_error", "This command line can't be read.").dumps())
+        return usage.EXIT
     }
+    run(argv, path, levels)
 }
 
 pub fn main() {

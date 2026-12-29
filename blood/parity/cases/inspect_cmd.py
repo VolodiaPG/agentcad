@@ -146,7 +146,8 @@ CASES = [
     case("missing", "nope.step"), case("folder", "."), case("no-project", "x.step", setup=empty),
     case("validate-ids", V, "--validate-only", "--ids"), case("id-ids", V, "--id", "face_v1_1", "--ids"), case("isolate-alone", V, "--isolate"),
     case("report-id", V, "--report", "--id", "face_v1_1"), case("no-images-alone", V, "--no-images"), case("background-alone", V, "--background"),
-    case("wait-inf", V, "--report", "--wait-timeout", "inf", defer=True), case("action-alone", V, "--report", "--job-action", "wait"),
+    # Every number has to be finite, so this one is refused with the other numbers.
+    case("wait-inf", V, "--report", "--wait-timeout", "inf", native={"exit": 2, "error_kind": "invalid_value", "invalid_option": "--wait-timeout"}), case("action-alone", V, "--report", "--job-action", "wait"),
     case("budget-alone", V, "--response-budget", "500"), case("full-budget", V, "--report", "--full-response", "--response-budget", "500"),
     case("bad-profile", V, "--report", "--vision-profile", "{"), case("bad-profile-2", V, "--report", "--vision-profile", '{"name": ""}'),
     case("face", V, "--id", "face_v1_2"), case("edge", V, "--id", "edge_v1_3"), case("solid", V, "--id", "solid_v1_1"),

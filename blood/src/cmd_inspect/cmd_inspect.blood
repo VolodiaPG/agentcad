@@ -147,7 +147,6 @@ priv fn given_filled(args: cmdline.Args, name: str) -> Option<str> {
 }
 
 pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
-    if !inspection.limits.supported(ctx.layout.project_root) { fail project.Stop.Defer }
     let g = given(args)
     let (page_size, search_images) = (args.int("page_size") ?? 10, args.int("search_images") ?? 10)
     let query = args.str("query").cloned()

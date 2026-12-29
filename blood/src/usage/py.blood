@@ -20,34 +20,23 @@ pub fn repr(text_: str) -> str {
     out
 }
 
-/// What `int()` accepts, or None for anything this can't settle.
-pub fn int(word: str) -> Option<Result<i64, ()>> {
+/// What `int()` accepts, in ASCII and 64 bits.
+pub fn int(word: str) -> Option<i64> {
     let text_ = pyfmt.strip(word).to_owned()
-    if !std.text.is_ascii(text_) { return .None }
-    let digits: str = ((if text.strip_prefix(text_, "+") is .Some(first) { Option<view str>.Some(first) } else { text.strip_prefix(text_, "-") }) ?? text_).to_owned()
-    if (digits.is_empty()
-        || !seq.all(std.text.split(digits, "_"), { g => !g.is_empty() && seq.all(text.bytes(g), { b => std.text.is_ascii_digit(b) }) })) { return .Some(.Err(())) }
-    let plain = {
-        let out = ""
-        for c in text_.chars() { if c != '_' { out.push_scalar(c) } }
-        out
-    }
-    match text.int(plain) { .Some(v) => .Some(.Ok(v)), .None => .None }
+    let digits = (text.strip_prefix(text_, "+") ?? text.strip_prefix(text_, "-") ?? text_).to_owned()
+    if !seq.all(std.text.split(digits, "_"), { g => !g.is_empty() && seq.all(text.bytes(g), { b => std.text.is_ascii_digit(b) }) }) { return .None }
+    text.int(text_.replace("_", ""))
 }
 
-/// What `float()` accepts, or None for anything this can't settle.
-pub fn float(word: str) -> Option<Result<f64, ()>> {
-    let text_ = pyfmt.strip(word)
-    if !std.text.is_ascii(text_) { return .None }
+/// What `float()` accepts, in ASCII and finite.
+pub fn float(word: str) -> Option<f64> {
+    let text_ = pyfmt.strip(word).to_owned()
     let bytes = text.bytes(text_)
-    let plain = ""
     for i in 0..bytes.len() {
-        if bytes[i] == '_' {
-            let between = i > 0 && std.text.is_ascii_digit(bytes[i - 1]) && i + 1 < bytes.len() && std.text.is_ascii_digit(bytes[i + 1])
-            if !between { return .Some(.Err(())) }
-        } else { plain.push_scalar(bytes[i].to_u32()) }
+        if bytes[i] == '_' && !(i > 0 && std.text.is_ascii_digit(bytes[i - 1]) && i + 1 < bytes.len() && std.text.is_ascii_digit(bytes[i + 1])) { return .None }
     }
-    .Some(text.float(plain).ok_or(()))
+    let value = text.float(text_.replace("_", ""))?
+    if value.is_finite() { .Some(value) } else { .None }
 }
 
 /// `str(Path(text))`.

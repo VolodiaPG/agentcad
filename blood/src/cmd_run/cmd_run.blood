@@ -9,8 +9,8 @@ pub enum Fail {
     Raise(str),
     /// A project or history error.
     Error(versioning.Error),
-    /// Nothing was done: the Python command runs instead.
-    Defer,
+    /// The same with its next actions.
+    Refused(project.layout.Fault),
 }
 
 pub fn Fail.from_string(move m: str) -> Fail { .Raise(m) }
@@ -103,6 +103,21 @@ priv fn note_viewer(call: cmd_run.reply.Invocation, result: json.Json, started_n
     }
 }
 
+/// Prints the response of a run that didn't start.
+priv fn refused(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, started_ns: i64, move payload: json.Json) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let shown = emit(mut ctx, payload, call, .None, .None, false)
+    note_viewer(call, shown, started_ns)
+    .Exit(1)
+}
+
+/// A usage error that depends on more than the command line's words.
+priv fn misused(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, started_ns: i64, kind: str, message: str, move option: Option<str>) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    ctx.quiet = true
+    note_viewer(call, json.obj([("status", .Str("error"))]), started_ns)
+    project.say(usage.raised(cmdline.spec(), ctx.argv, kind, text.copy(message), option).dumps())
+    .Exit(usage.EXIT)
+}
+
 pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } {
     let total = std.sys.Clock.now()
     let started_ns = clock.now_ns()
@@ -115,9 +130,6 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
     let legacy = args.str("legacy_output").cloned()
     let output: Option<str> = if label is .Some(l) && !l.is_empty() { .Some(l.clone()) } else { legacy.clone() }
     let cad_file = if script is .Some(s) { geom_step.detect.is_recognized_cad_extension(s) } else { false }
-    // A CAD file is for `import`, and Click words a missing or doubled argument.
-    if !status_only
-        && (script.is_none() || cad_file || (label.is_some() && legacy.is_some()) || (output.is_none() && !dry_run)) { fail project.Stop.Defer }
     let call = cmd_run.reply.Invocation {
         layout: ctx.layout.clone(),
         argv: ctx.argv.clone(),
@@ -143,6 +155,8 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
     // project_options and change_options, which run before the command.
     let needs_flag = args.flag("stage") || args.str("checks_file").is_some() || args.flag("defer_checks") || status_only
         || (key.is_some() && !cad_file)
+    let old: Option<json.Json> = .None
+    if key is .Some(key) { old = changes_core.requests.uninspected(ctx.layout, if cad_file { "import" } else { "run" }, key) catch { e => fail fault(mut ctx, call, e, .None) } }
     if needs_flag && !experimental {
         fail fault(
             mut ctx,
@@ -219,7 +233,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
             .Err(e) => fail fault(mut ctx, call, e, .None)
         }
     }
-    let script = script ?? ""
+    let .Some(script) = script else { fail misused(mut ctx, call, started_ns, "missing_parameter", "Missing argument 'SCRIPT'.", .None) }
     if key.is_some() && dry_run {
         fail fault(mut ctx, call, versioning.Error.project(
             "run_key_needs_retention",
@@ -227,6 +241,8 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
             "Remove --dry-run to save the attempt, or omit the key for a dry run.",
         ), .None)
     }
+    if label.is_some() && legacy.is_some() { fail misused(mut ctx, call, started_ns, "usage_error", "Use --label or the deprecated --output alias, not both.", .None) }
+    if output.is_none() && !dry_run { fail misused(mut ctx, call, started_ns, "missing_parameter", "Missing option --label.", .Some("--label")) }
     if output is .Some(name) {
         if (try versioning.validate_version_label(name)) is .Err(e) {
             let next = cmd_run.reply.retry_command(call, args, .None, [], [("label", .Some("first"))])
@@ -264,29 +280,23 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
                 ("message", .Str(message)),
                 ("next_actions", json.arr([next])),
             ])
-            let shown = emit(
-                mut ctx,
-                payload,
-                call,
-                .None,
-                .None,
-                false,
-            )
-            note_viewer(call, shown, started_ns)
-            fail .Exit(1)
+            fail refused(mut ctx, call, started_ns, payload)
         }
     }
     // `_validate_run_input`
     let path = script.clone()
-    if !(files.is_file(path) && path.clone().lower().ends_with(".py") && paths.extension(path).is_some()) {
+    if !(files.is_file(path) && (cad_file || path.clone().lower().ends_with(".py") && paths.extension(path).is_some())) {
         let (kind, message) = if !files.exists(path) { ("script_not_found", "Script file '${script}' not found.") } else if !files.is_file(path) { ("invalid_script_path", "Script path '${script}' is not a file.") } else {
             (
                 "invalid_script_type",
                 "Expected a Python CAD script (.py), got '${script}'. Shell scripts cannot be executed by agentcad run.",
             )
         }
-        let found = candidates()
-        let actions: Vec<str> = if found.is_empty() {
+        let found = if cad_file { [] } else { candidates() }
+        let actions: Vec<str> = if cad_file {
+            message.push(" Supply an existing CAD file to agentcad import.")
+            ["agentcad import --help"]
+        } else if found.is_empty() {
             message.push(" No Python scripts in this directory; write one first.")
             ["agentcad docs quickstart"]
         } else {
@@ -300,17 +310,28 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
             ("message", .Str(message)),
             ("next_actions", json.arr(actions)),
         ])
-        let shown = emit(
-            mut ctx,
-            payload,
-            call,
-            .None,
-            .None,
-            false,
-        )
-        note_viewer(call, shown, started_ns)
-        fail .Exit(1)
+        fail refused(mut ctx, call, started_ns, payload)
     }
+    if cad_file {
+        // Agents that `run` a CAD file mean `import`.
+        let given = cmdline.defaults("import", script)
+        for name in ["auto_diff", "open_view", "no_daemon", "checks_file", "defer_checks", "stage", "experimental_changes", "idempotency_key"] {
+            given.set(name, args.get(name).to_owned())
+        }
+        given.set("label", json.of(output.clone()))
+        return cmd_import.run(mut ctx, given)?
+    }
+    if text.is(args.str("runtime"), "cadquery") && !python.has_cadquery() {
+        call.runtime = .Some("cadquery")
+        call.runtime_source = .Some("command")
+        fail refused(mut ctx, call, started_ns, json.obj([
+            ("command", .Str("run")),
+            ("status", .Str("error")),
+            ("message", .Str(python.NO_CADQUERY.clone())),
+            ("suggestion", .Str("Without the extra, port the script to build123d: `agentcad docs runtimes` shows the same shape written both ways.")),
+        ]))
+    }
+    if !ctx.layout.configured() && !files.exists(ctx.layout.manifest_path()) { fail refused(mut ctx, call, started_ns, project.no_manifest("run")) }
     let manifest = ctx.manifest()?
     let change: Option<changes_core.retention.Change> = .None
     if experimental && !dry_run {
@@ -323,6 +344,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
     let run = Run { call: call.clone(), total, change, request: .None, manifest }
     if key is .Some(key) {
         let semantic = cmd_run.script.semantic(args, output, requirements)
+        if old.is_some() { semantic.set("experimental_inspect", .Bool(false)) }
         let wanted = changes_core.requests.RunRequest.new(ctx.layout.clone(), key, .Some((script.clone(), semantic))) catch { e => fail fault(mut ctx, call, e, .None) }
         let claim = wanted.begin() catch { e => fail fault(mut ctx, call, e, .None) }
         match move claim.lock() {
@@ -358,17 +380,20 @@ priv fn watched(mut ctx: project.Ctx, mut run: Run, args: cmdline.Args, started_
     }
 }
 
-/// Runs the build and answers. It only returns when the command needs an answer from elsewhere.
+/// Runs the build and answers. It only returns with an error.
 priv fn finish(mut ctx: project.Ctx, mut run: Run, shared: std.sync.Mutex<cmd_run.track.Tracker>, args: cmdline.Args, started_ns: i64) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
     let dry_run = run.call.dry_run
     let (payload, status): (json.Json, i32) = match move (try cmd_run.build.execute(mut run, shared, args)) {
         .Ok(payload) => (payload, 0)
         .Err(.Respond(payload, status)) => (payload, status)
-        .Err(.Defer) => fail project.Stop.Defer
         .Err(.Error(e)) => {
             cmd_run.track.discard_reservation(shared)
             if run.request.is_none() || e.kind != versioning.Kind.Project { fail fault(mut ctx, run.call, e, run.change.take()) }
             (project.layout.Fault.new(e.reason, e.message, e.suggestion).payload("run"), 1)
+        }
+        .Err(.Refused(f)) => {
+            if run.request.is_none() { fail refuse(mut ctx, run.call, f, run.change.take()) }
+            (f.payload("run"), 1)
         }
         .Err(.Raise(message)) => {
             match cmd_run.track.with_tracker(shared, { mut tracker => tracker.recover(message, .None, run.call) }) {
