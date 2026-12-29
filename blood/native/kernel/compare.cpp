@@ -32,8 +32,8 @@ static std::vector<TopoDS_Shape> solids_of(const TopoDS_Shape& shape) {
   return solids;
 }
 
-static TopTools_ListOfShape listed(const Json& handles) {
-  TopTools_ListOfShape list;
+static NCollection_List<TopoDS_Shape> listed(const Json& handles) {
+  NCollection_List<TopoDS_Shape> list;
   for (const Json& handle : handles.items) list.Append(kept(Json::object().set("shape", handle)));
   return list;
 }
@@ -99,7 +99,7 @@ static Json attempted(int64_t id, const std::string& label, Step step) {
   try {
     step(operation, answer);
   } catch (const Standard_Failure& e) {
-    answer.set("exception", std::string(e.DynamicType()->Name()) + ": " + e.GetMessageString());
+    answer.set("exception", std::string(e.ExceptionType()) + ": " + e.what());
   } catch (const std::exception& e) {
     answer.set("exception", std::string(e.what()));
   }

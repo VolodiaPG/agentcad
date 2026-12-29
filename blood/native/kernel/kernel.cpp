@@ -14,7 +14,6 @@
 #include <TopAbs_ShapeEnum.hxx>
 #include <TopExp.hxx>
 #include <TopoDS_Iterator.hxx>
-#include <TopTools_IndexedMapOfShape.hxx>
 #include <cstring>
 #include <map>
 #include <pthread.h>
@@ -53,7 +52,7 @@ extern "C" __attribute__((visibility("default"))) int32_t agentcad_kernel_call(
     found->second(Json::parse({reinterpret_cast<const char*>(in), in_size})).write(answer);
   } catch (const Standard_Failure& e) {
     status = 1;
-    answer = std::string(e.DynamicType()->Name()) + ": " + e.GetMessageString();
+    answer = std::string(e.ExceptionType()) + ": " + e.what();
   } catch (const std::exception& e) {
     status = 1;
     answer = e.what();
@@ -110,7 +109,7 @@ static Json properties(const Json& q) {
   Json counts = Json::object();
   const std::pair<const char*, TopAbs_ShapeEnum> kinds[] = {{"solid", TopAbs_SOLID}, {"shell", TopAbs_SHELL}, {"face", TopAbs_FACE},
                                                             {"wire", TopAbs_WIRE}, {"edge", TopAbs_EDGE}, {"vertex", TopAbs_VERTEX}};
-  for (auto& [key, kind] : kinds) { TopTools_IndexedMapOfShape map; TopExp::MapShapes(shape, kind, map); counts.set(key, map.Extent()); }
+  for (auto& [key, kind] : kinds) { ShapeSet map; TopExp::MapShapes(shape, kind, map); counts.set(key, map.Extent()); }
   return Json::object().set("volume", volume.Mass()).set("area", area.Mass()).set("center", Json::point(c.X(), c.Y(), c.Z())).set("counts", counts);
 }
 static Register r3("properties", properties);

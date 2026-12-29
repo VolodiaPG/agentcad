@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: blood/parity/reference.txt
 
       - name: Install the tools and libraries of blood/README.md
         run: |
@@ -40,8 +40,10 @@ jobs:
           mkdir "$RUNNER_TEMP/blood" && tar xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
 
-      - name: Install agentcad and the packages that the comparison needs
-        run: pip install -e ".[mcp,dev,cadquery]"
+      - name: Make the Python that the comparison needs
+        run: |
+          blood/parity/reference.sh .venv/reference
+          echo "PYTHON=$PWD/.venv/reference/bin/python" >> "$GITHUB_ENV"
 
       - name: Look for OpenCascade in the cache
         id: opencascade

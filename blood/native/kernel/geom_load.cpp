@@ -35,7 +35,7 @@ static Json geom_load(const Json& q) {
       if (!BRepTools::Read(shape, path.c_str(), builder)) return failure("brep_false");
     }
   } catch (const Standard_Failure& e) {
-    return failure("parse", e.GetMessageString());
+    return failure("parse", e.what());
   } catch (const std::exception& e) {
     return failure("parse", e.what());
   }

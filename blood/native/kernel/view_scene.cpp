@@ -5,6 +5,7 @@
 #include <Aspect_DisplayConnection.hxx>
 #include <Aspect_NeutralWindow.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepMesh_IncrementalMeshFactory.hxx>
 #include <BRepPrimAPI_MakeSphere.hxx>
 #include <Graphic3d_Camera.hxx>
 #include <Graphic3d_MaterialAspect.hxx>
@@ -48,6 +49,10 @@ static bool& in_software() {
   static bool chosen = [] { const char* asked = getenv("AGENTCAD_SOFTWARE_RENDERING"); return asked && *asked; }();
   return chosen;
 }
+// A static library leaves out the file that registers OpenCascade's mesher, unless something names it. Without the mesher
+// solids are drawn as wires.
+static const Handle(BRepMesh_IncrementalMeshFactory) mesher = new BRepMesh_IncrementalMeshFactory();
+
 static Handle(OpenGl_GraphicDriver)& driver() {
   static auto* shared = new Handle(OpenGl_GraphicDriver);
   if (shared->IsNull()) {
@@ -58,7 +63,7 @@ static Handle(OpenGl_GraphicDriver)& driver() {
     Handle(Aspect_DisplayConnection) display = new Aspect_DisplayConnection();
     Handle(OpenGl_GraphicDriver) made = new OpenGl_GraphicDriver(display);
     made->ChangeOptions().contextNoAccel = in_software();
-    made->ChangeOptions().buffersNoSwap = Standard_True;
+    made->ChangeOptions().buffersNoSwap = true;
     *shared = made;
   }
   return *shared;
@@ -82,7 +87,7 @@ static Handle(Aspect_Window) hidden_window(int width, int height) {
 #ifdef __linux__
   // GLX needs a real window of the X server, even if the picture is read from a buffer. A virtual one is never shown.
   Handle(Xw_Window) window = new Xw_Window(driver()->GetDisplayConnection(), "agentcad-render", 0, 0, width, height);
-  window->SetVirtual(Standard_True);
+  window->SetVirtual(true);
 #else
   Handle(Aspect_NeutralWindow) window = new Aspect_NeutralWindow();
   window->SetSize(width, height);
@@ -121,7 +126,7 @@ static Scene start_view(const Json& q) {
   try { throw; } catch (const Standard_Failure& e) {
     throw std::runtime_error(std::string("Linux PNG rendering requires an accessible X11/GLX display. Run from an X11/XWayland session, or use "
                                          "`xvfb-run -a agentcad ...` in a headless session. Graphics initialization failed: ") +
-                             e.DynamicType()->Name() + ": " + e.GetMessageString());
+                             std::string(e.ExceptionType()) + ": " + e.what());
   }
 #else
   throw;
@@ -261,7 +266,7 @@ static Json capture(const Json& q) {
 // {view, point: [x, y, z]} -> {x, y}: `view.Convert`
 static Json pixel(const Json& q) {
   const Json& p = q.at("point");
-  Standard_Integer x = 0, y = 0;
+  int x = 0, y = 0;
   scene(q).view->Convert(p.items.at(0).number(), p.items.at(1).number(), p.items.at(2).number(), x, y);
   return Json::object().set("x", int(x)).set("y", int(y));
 }

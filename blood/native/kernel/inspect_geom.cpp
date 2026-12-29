@@ -11,7 +11,6 @@
 #include <Bnd_Box.hxx>
 #include <ShapeAnalysis_Shell.hxx>
 #include <TopExp_Explorer.hxx>
-#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Iterator.hxx>
@@ -187,7 +186,7 @@ static Json insp_topology(const Json& q) {
     else if (e.Current().Orientation() == TopAbs_REVERSED) reversed++;
   }
   auto edges = indexed(shape, TopAbs_EDGE);
-  TopTools_IndexedDataMapOfShapeListOfShape owners;
+  ShapeUsers owners;
   TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, owners);
   for (int i = 1; i <= edges.Extent(); i++) {
     const TopoDS_Shape& edge = edges.FindKey(i);

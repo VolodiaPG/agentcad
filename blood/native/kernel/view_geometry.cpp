@@ -22,7 +22,6 @@
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <algorithm>
-#include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS_Iterator.hxx>
 #include <cstdio>
 #include <gp_Lin.hxx>
@@ -54,7 +53,7 @@ static Json load(const Json& q) {
       if (!BRepTools::Read(shape, path.c_str(), builder))
         return failed("BRepTools.Read returned false for " + name + ". The file may be incomplete or corrupted.");
     } catch (const Standard_Failure& e) {
-      return failed("Could not parse BREP file " + name + ": " + e.GetMessageString() + ".");
+      return failed("Could not parse BREP file " + name + ": " + e.what() + ".");
     }
   } else {
     try {
@@ -71,7 +70,7 @@ static Json load(const Json& q) {
                       "Try re-exporting with 'include solids' enabled in your CAD tool.");
       shape = reader.OneShape();
     } catch (const Standard_Failure& e) {
-      return failed("Could not parse STEP file " + name + ": " + e.GetMessageString() + ". The file may be incomplete or corrupted.");
+      return failed("Could not parse STEP file " + name + ": " + e.what() + ". The file may be incomplete or corrupted.");
     }
   }
   if (shape.IsNull()) return failed(name + " parsed but produced a null shape. The file may be truncated or corrupted.");
@@ -172,8 +171,8 @@ static Json nearest(const Json& q) {
   return Json::object().set("point", Json::point(p.X(), p.Y(), p.Z()));
 }
 
-static std::vector<int> indices_of(const TopoDS_Shape& member, const TopTools_IndexedMapOfShape& whole, TopAbs_ShapeEnum kind) {
-  TopTools_IndexedMapOfShape own;
+static std::vector<int> indices_of(const TopoDS_Shape& member, const ShapeSet& whole, TopAbs_ShapeEnum kind) {
+  ShapeSet own;
   TopExp::MapShapes(member, kind, own);
   std::vector<int> out;
   for (int i = 1; i <= own.Extent(); i++) out.push_back(whole.FindIndex(own.FindKey(i)));
@@ -183,7 +182,7 @@ static std::vector<int> indices_of(const TopoDS_Shape& member, const TopTools_In
 // {shape} -> {faces, members: [{shape, faces: [index], metrics}]}: part_rendering.py's candidates, in its order.
 static Json members(const Json& q) {
   const TopoDS_Shape& shape = kept(q);
-  TopTools_IndexedMapOfShape faces;
+  ShapeSet faces;
   TopExp::MapShapes(shape, TopAbs_FACE, faces);
   Json all = Json::list();
   std::set<std::vector<int>> seen;
@@ -204,7 +203,7 @@ static Json members(const Json& q) {
       BRepGProp::VolumeProperties(member, volume);
       BRepGProp::SurfaceProperties(member, area);
       gp_Pnt c = volume.CentreOfMass();
-      TopTools_IndexedMapOfShape edges;
+      ShapeSet edges;
       TopExp::MapShapes(member, TopAbs_EDGE, edges);
       Json metrics = Json::object().set("low", Json::point(low[0], low[1], low[2])).set("high", Json::point(high[0], high[1], high[2]))
           .set("volume", volume.Mass()).set("surface_area", area.Mass()).set("center", Json::point(c.X(), c.Y(), c.Z()))
@@ -222,7 +221,7 @@ static Json members(const Json& q) {
 // {shape, parts: [shape]} -> {covered}: whether the parts hold every edge and vertex of the shape.
 static Json covers(const Json& q) {
   for (TopAbs_ShapeEnum kind : {TopAbs_EDGE, TopAbs_VERTEX}) {
-    TopTools_IndexedMapOfShape whole;
+    ShapeSet whole;
     TopExp::MapShapes(kept(q), kind, whole);
     std::set<int> covered;
     for (const Json& id : q.at("parts").items) {

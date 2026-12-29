@@ -21,7 +21,7 @@ The native program answers the commands that are ported. It starts the Python pa
 
 ## Build and compare
 
-You need Blood 0.0.26, the version that `package.blood` names. Its `blood` command must be on `PATH`. You also need cmake, ninja, and a Python that has agentcad's dependencies. The other tools depend on the system:
+You need Blood 0.0.26, the version that `package.blood` names. Its `blood` command must be on `PATH`. You also need cmake, ninja, and Python 3.12 with Pillow. The other tools depend on the system:
 
 - On a Mac, you need the command line tools of Xcode.
 - On Linux, you need clang 16 or later, lld, and the headers and libraries of OpenGL, X11, OpenSSL, zlib, and libcurl 7.85 or later.
@@ -29,18 +29,21 @@ You need Blood 0.0.26, the version that `package.blood` names. Its `blood` comma
 ```sh
 ./opencascade.sh
 ./build.sh
-parity/all.sh
+parity/reference.sh ../.venv/reference
+PYTHON=../.venv/reference/bin/python parity/all.sh
 ```
 
-Run `opencascade.sh` once. It downloads OpenCascade 7.8.1 and compiles it in `build/opencascade`, which takes about 10 minutes. After that, `build.sh` builds all programs in less than a minute.
+Run `opencascade.sh` once. It downloads OpenCascade 8.0.1 and compiles it in `build/opencascade`, which takes about 10 minutes. After that, `build.sh` builds all programs in less than a minute.
 
 On Linux, the programs run on every x86_64 CPU. If yours has AVX2, you can set `BLOOD_CPU=native` when you build, but the programs then need a similar CPU.
+
+Run `parity/reference.sh` once too. It makes the Python that the comparison needs. Keep that Python outside of this folder, because Blood accepts no symbolic links here. The Python package asks for OpenCascade 7.8, which makes slightly different triangles than version 8. So this Python has OpenCascade 8.0.1 and a small module, `parity/occt8.py`, that lets the package run on it.
 
 `parity/all.sh` runs every comparison with the Python CLI and prints what differs. On Linux without a display, start it with `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`, because the display of plain `xvfb-run` restarts whenever its last program ends. It runs six comparisons at once and takes several minutes. To run only some of them, name them: `parity/all.sh run export`.
 
 `nix build` in the folder above does the same as `build.sh`. It downloads the compiler too, which `package.nix` names.
 
-On GitHub, `.github/workflows/native-linux.yml` does both on x86_64 Linux after each change: the three commands above on Ubuntu 24.04, and `nix build`.
+On GitHub, `.github/workflows/native-linux.yml` does both on x86_64 Linux after each change: the four commands above on Ubuntu 24.04, and `nix build`.
 
 ## Test
 

@@ -9,7 +9,6 @@
 #include <TopoDS_Vertex.hxx>
 #include <TopAbs_ShapeEnum.hxx>
 #include <TopExp.hxx>
-#include <TopTools_IndexedMapOfShape.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
 #include <cstdio>
@@ -29,8 +28,8 @@ struct Checked : BRepCheck_Analyzer {
   explicit Checked(const TopoDS_Shape& shape) : BRepCheck_Analyzer(shape, true, true) {}
 };
 
-inline TopTools_IndexedMapOfShape indexed(const TopoDS_Shape& shape, TopAbs_ShapeEnum kind) {
-  TopTools_IndexedMapOfShape map;
+inline ShapeSet indexed(const TopoDS_Shape& shape, TopAbs_ShapeEnum kind) {
+  ShapeSet map;
   TopExp::MapShapes(shape, kind, map);
   return map;
 }

@@ -42,6 +42,8 @@ PYTHON = [sys.executable, "-c", "import sys; del sys.path[0]; from agentcad.cli 
 # Times and random names. Anything else that differs is a difference.
 # These need masked_compare.py.
 MASKED = {"import", "run_keys"}
+# Python's OpenCascade 8 package can't return the list of what is wrong with a shape, so its answer for one says only this.
+NO_ANSWER = "Unable to convert function return value to a Python type"
 IGNORED = {"duration_ms", "timestamp", "created", "created_at", "updated_at", "elapsed_s", "timings", "phase_timings"}
 
 
@@ -143,7 +145,7 @@ def main():
     options = parser.parse_args()
     part, parts = map(int, options.part.split("/"))
     sys.path.insert(0, str(HERE))
-    good = bad = deferred = 0
+    good = bad = deferred = skipped = 0
     with tempfile.TemporaryDirectory(prefix="acad-parity-") as temp:
         temp = Path(temp).resolve()
         home = temp / "home"; home.mkdir()
@@ -163,6 +165,10 @@ def main():
                     masters[setup] = (master, values or {})
                 master, values = masters[setup]
                 want, slow, crash = execute(PYTHON, case, master, temp / "project", values, home)
+                if NO_ANSWER in json.dumps([want["stdout"], want["files"], want["log"]]):
+                    skipped += 1
+                    print(f"skip  {title}: {NO_ANSWER}")
+                    continue
                 crash = crash.stderr or "no message"
                 native = dict(case, env={**(case.get("env") or {}), **({} if case.get("hand_over") else {"AGENTCAD_NATIVE_ONLY": "1"})})
                 got, fast, done = execute([str(NATIVE)], native, master, temp / "project", values, home)
@@ -180,7 +186,7 @@ def main():
                 if len(found) > 12: print(f"        ... {len(found) - 12} more")
                 if found and want["exit"] and not want["stdout"]: print("        Python stopped with:", crash.strip().splitlines()[-1][:300])
                 if found and done.stderr: print("        stderr:", done.stderr.strip()[-300:])
-    sys.stdout.flush(); print(f"{good} equal, {bad} not, {deferred} handed to Python")
+    sys.stdout.flush(); print(f"{good} equal, {bad} not, {deferred} handed to Python" + (f", {skipped} without an answer from Python" if skipped else ""))
     sys.exit(bool(bad))
 
 

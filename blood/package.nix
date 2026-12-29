@@ -41,11 +41,11 @@ let
 
   opencascade = stdenv.mkDerivation {
     pname = "agentcad-opencascade";
-    version = "7.8.1";
+    version = "8.0.1";
     # the two downloads of opencascade.sh, which compares their hashes too
     occt = fetchurl {
-      url = "https://github.com/Open-Cascade-SAS/OCCT/archive/refs/tags/V7_8_1.tar.gz";
-      sha256 = "7321af48c34dc253bf8aae3f0430e8cb10976961d534d8509e72516978aa82f5";
+      url = "https://github.com/Open-Cascade-SAS/OCCT/archive/refs/tags/V8_0_1.tar.gz";
+      sha256 = "0d6913eae4bcc09a3653ceced6dda1aec11c35a1513d4c06762c9b002092c68a";
     };
     rapidjson = fetchurl {
       url = "https://github.com/Tencent/rapidjson/archive/ab1842a2dae061284c0a62dca1cc6d5e7e37e346.tar.gz";

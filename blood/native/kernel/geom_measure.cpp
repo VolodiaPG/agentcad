@@ -93,7 +93,7 @@ static Json geom_occupied(const Json& q) {
   partition.SetFuzzyValue(q.at("tolerance").number());
   for (auto& solid : solids) partition.AddArgument(independent_copy(solid));
   try { partition.Perform(); }
-  catch (const Standard_Failure& e) { return failure("kernel", e.GetMessageString()); }
+  catch (const Standard_Failure& e) { return failure("kernel", e.what()); }
   auto errors = [&] { std::ostringstream out; partition.DumpErrors(out); return out.str(); };
   if (partition.HasErrors()) return failure("validation", errors());
   partition.RemoveAllFromResult();
@@ -132,7 +132,7 @@ static Json face_normal(const TopoDS_Face& face, bool placed) {
     BRepTools::UVBounds(face, umin, umax, vmin, vmax);
     double u = (umin + umax) / 2, v = (vmin + vmax) / 2;
     BRepAdaptor_Surface adaptor(face);
-    GeomLProp_SLProps props(adaptor.Surface().Surface(), u, v, 1, 1e-6);
+    GeomLProp_SLProps props(adaptor.AdaptorSurfaceOriginal().Surface(), u, v, 1, 1e-6);
     if (!props.IsNormalDefined()) return Json();
     gp_Dir n = props.Normal();
     if (placed) n.Transform(adaptor.Trsf());
@@ -272,7 +272,7 @@ static Json geom_box_volume(const Json& q) {
     if (!common.IsDone()) return Json::object().set("failure", "ValueError: OCCT did not complete the Boolean intersection");
     return Json::object().set("volume", volume_of(common.Shape()));
   } catch (const Standard_Failure& e) {
-    std::string message = e.GetMessageString(), name = e.DynamicType()->Name();
+    std::string message = e.what(), name = e.ExceptionType();
     return Json::object().set("failure", message.empty() ? name : name + ": " + message);
   }
 }

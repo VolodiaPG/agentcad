@@ -2,7 +2,6 @@
 #include "geom_util.hpp"
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepBndLib.hxx>
-#include <BRepCheck_ListIteratorOfListOfStatus.hxx>
 #include <BRepCheck_Result.hxx>
 #include <BRepCheck_Shell.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
@@ -16,8 +15,6 @@
 #include <Poly_Triangulation.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp_Explorer.hxx>
-#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
-#include <TopTools_ListIteratorOfListOfShape.hxx>
 #include <TopoDS.hxx>
 #include <set>
 #include <unistd.h>
@@ -37,7 +34,7 @@ static void statuses(const BRepCheck_Analyzer& analyzer, const TopoDS_Shape& ent
   if (analyzer.IsValid(entity)) return;
   const Handle(BRepCheck_Result)& result = analyzer.Result(entity);
   if (result.IsNull()) return;
-  for (BRepCheck_ListIteratorOfListOfStatus it(result->Status()); it.More(); it.Next())
+  for (NCollection_List<BRepCheck_Status>::Iterator it(result->Status()); it.More(); it.Next())
     if (it.Value() != BRepCheck_NoError) found.insert(std::string("BRepCheck_") + STATUS[it.Value()]);
 }
 static Json names(const std::set<std::string>& found) { Json list = Json::list(); for (auto& n : found) list.add(n); return list; }
@@ -73,7 +70,7 @@ static Register r1("geom_brep_check", geom_brep_check);
 static Json geom_shells(const Json& q) {
   const TopoDS_Shape& shape = kept(q);
   auto edges = indexed(shape, TopAbs_EDGE);
-  TopTools_IndexedMapOfShape shelled;
+  ShapeSet shelled;
   std::vector<TopoDS_Shape> open;
   int closed = 0;
   for (TopExp_Explorer e(shape, TopAbs_SHELL); e.More(); e.Next()) {
@@ -89,10 +86,10 @@ static Json geom_shells(const Json& q) {
     if (!shelled.Contains(faces.FindKey(i))) { loose.add(i); loose_ids.push_back(i); }
   Json free_edges = Json::list();
   std::set<int> seen;
-  TopTools_IndexedDataMapOfShapeListOfShape full;
+  ShapeUsers full;
   TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, full);
   auto collect = [&](const TopoDS_Shape& container) {
-    TopTools_IndexedDataMapOfShapeListOfShape ancestry;
+    ShapeUsers ancestry;
     TopExp::MapShapesAndAncestors(container, TopAbs_EDGE, TopAbs_FACE, ancestry);
     for (int i = 1; i <= ancestry.Extent(); i++) {
       const TopoDS_Shape& edge = ancestry.FindKey(i);
@@ -105,7 +102,7 @@ static Json geom_shells(const Json& q) {
       BRepAdaptor_Curve curve(e);
       gp_Pnt first = curve.Value(curve.FirstParameter()), last = curve.Value(curve.LastParameter());
       std::set<int> owners;
-      for (TopTools_ListIteratorOfListOfShape it(full.FindFromKey(edge)); it.More(); it.Next()) owners.insert(faces.FindIndex(it.Value()));
+      for (NCollection_List<TopoDS_Shape>::Iterator it(full.FindFromKey(edge)); it.More(); it.Next()) owners.insert(faces.FindIndex(it.Value()));
       Json ids = Json::list();
       for (int owner : owners) ids.add(owner);
       free_edges.add(Json::object().set("id", id).set("length", props.Mass()).set("first", point(first)).set("last", point(last)).set("face_ids", ids));
@@ -123,7 +120,7 @@ static Json geom_structure(const Json& q) {
   int shells = indexed(shape, TopAbs_SHELL).Extent();
   auto faces = indexed(shape, TopAbs_FACE);
   int edges = indexed(shape, TopAbs_EDGE).Extent();
-  TopTools_IndexedMapOfShape inside;
+  ShapeSet inside;
   for (int i = 1; i <= solids.Extent(); i++) TopExp::MapShapes(solids.FindKey(i), TopAbs_FACE, inside);
   int loose = 0;
   for (int i = 1; i <= faces.Extent(); i++) loose += !inside.Contains(faces.FindKey(i));

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds OpenCascade 7.8.1, the version that build123d 0.10 uses, as static libraries in build/opencascade.
+# Builds OpenCascade 8.0.1 as static libraries in build/opencascade.
 # It takes about 10 minutes on 4 cores and needs cmake, ninja and 1 GB of disk. Run it once: opencascade.sh [JOBS]
 # On Linux it also needs clang and the headers of X11 and OpenGL.
 #
@@ -25,13 +25,13 @@ fetch() {
   echo "$3  $1.tgz" | $sha256 -c - > /dev/null || { echo "$1.tgz has another content than expected" >&2; exit 1; }
   mkdir -p "$1" && tar xzf "$1.tgz" -C "$1" --strip-components 1
 }
-fetch occt https://github.com/Open-Cascade-SAS/OCCT/archive/refs/tags/V7_8_1.tar.gz 7321af48c34dc253bf8aae3f0430e8cb10976961d534d8509e72516978aa82f5
+fetch occt https://github.com/Open-Cascade-SAS/OCCT/archive/refs/tags/V8_0_1.tar.gz 0d6913eae4bcc09a3653ceced6dda1aec11c35a1513d4c06762c9b002092c68a
 # The commit prints numbers in GLB files with the same digits as the wheel. Version 1.1.0 doesn't.
 fetch rapidjson https://github.com/Tencent/rapidjson/archive/ab1842a2dae061284c0a62dca1cc6d5e7e37e346.tar.gz 39f96f17b40f7201042c9b45d6444cb7eae1b7adfb7455412a86f6140450d32d
 # INSTALL_DIR only matters to `cmake --install`, which would write to /usr/local. Nothing here runs it.
-cmake -G Ninja -S occt -B objects -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release -DBUILD_LIBRARY_TYPE=Static \
+cmake -G Ninja -S occt -B objects -DCMAKE_BUILD_TYPE=Release -DBUILD_LIBRARY_TYPE=Static \
   "${system[@]}" -DINSTALL_DIR="$work/unused" \
-  -DBUILD_MODULE_Draw=OFF -DBUILD_MODULE_DETools=OFF -DBUILD_DOC_Overview=OFF \
+  -DBUILD_MODULE_Draw=OFF -DBUILD_DOC_Overview=OFF \
   -DUSE_FREETYPE=OFF -DUSE_TK=OFF -DUSE_FREEIMAGE=OFF -DUSE_VTK=OFF -DUSE_TBB=OFF \
   -DUSE_RAPIDJSON=ON -D3RDPARTY_RAPIDJSON_DIR="$work/rapidjson" -D3RDPARTY_RAPIDJSON_INCLUDE_DIR="$work/rapidjson/include" > cmake.log
 # The parts that native/kernel uses. If build.sh misses a symbol, add its part here.
@@ -41,6 +41,7 @@ nice ninja -C objects -j "${1:-4}" $parts > ninja.log || { grep -m 5 -E 'error:|
 mkdir -p "$out/lib" "$out/include"
 cp objects/*64/*/lib/*.a "$out/lib/" # the folders are named after the system and the compiler
 find occt/src -type f \( -name '*.hxx' -o -name '*.lxx' -o -name '*.gxx' -o -name '*.h' \) -exec cp {} "$out/include/" \;
+cp objects/include/opencascade/Standard_Version.hxx "$out/include/" # cmake makes this one
 touch "$out/done"
 cd .. && rm -rf "$work"
 echo "built $out"

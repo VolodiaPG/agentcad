@@ -7,7 +7,6 @@
 #include "geom_util.hpp"
 #include <BRep_CurveOnClosedSurface.hxx>
 #include <BRep_CurveOnSurface.hxx>
-#include <BRep_ListIteratorOfListOfCurveRepresentation.hxx>
 #include <BRep_TEdge.hxx>
 #include <BRep_TFace.hxx>
 #include <BRep_TVertex.hxx>
@@ -111,7 +110,7 @@ struct Axes {
     for (int i = 1; i <= edges.Extent(); i++) {
       auto* edge = static_cast<BRep_TEdge*>(edges.FindKey(i).TShape().get());
       if (!seen.insert(edge).second) continue;
-      for (BRep_ListIteratorOfListOfCurveRepresentation it(edge->Curves()); it.More(); it.Next()) {
+      for (NCollection_List<Handle(BRep_CurveRepresentation)>::Iterator it(edge->Curves()); it.More(); it.Next()) {
         const Handle(BRep_CurveRepresentation)& kind = it.Value();
         if (kind->IsCurve3D()) curve(kind->Curve3D());
         else if (kind->IsCurveOnSurface()) {

@@ -4,11 +4,12 @@
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRep_Tool.hxx>
 #include <Message_ProgressRange.hxx>
+#include <NCollection_IndexedDataMap.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Quantity_Color.hxx>
 #include <RWGltf_CafWriter.hxx>
 #include <StlAPI_Writer.hxx>
-#include <TColStd_IndexedDataMapOfStringString.hxx>
+#include <TCollection_AsciiString.hxx>
 #include <TDataStd_Name.hxx>
 #include <TDocStd_Document.hxx>
 #include <TopExp_Explorer.hxx>
@@ -82,7 +83,7 @@ static Json geom_glb(const Json& q) {
     }
   }
   RWGltf_CafWriter writer(TCollection_AsciiString(q.at("path").string().c_str()), true);
-  return Json::object().set("written", bool(writer.Perform(document, TColStd_IndexedDataMapOfStringString(), Message_ProgressRange())));
+  return Json::object().set("written", bool(writer.Perform(document, NCollection_IndexedDataMap<TCollection_AsciiString, TCollection_AsciiString>(), Message_ProgressRange())));
 }
 static Register r2("geom_glb", geom_glb);
 

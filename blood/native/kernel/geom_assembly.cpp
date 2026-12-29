@@ -1,11 +1,10 @@
 // The STEP document reader, which keeps names and the assembly tree (step_assembly.py).
 #include "geom_util.hpp"
+#include <NCollection_Sequence.hxx>
 #include <STEPCAFControl_Reader.hxx>
 #include <STEPCAFControl_Writer.hxx>
-#include <TColStd_SequenceOfAsciiString.hxx>
 #include <TCollection_AsciiString.hxx>
 #include <TDF_Label.hxx>
-#include <TDF_LabelSequence.hxx>
 #include <TDF_Tool.hxx>
 #include <TDataStd_Name.hxx>
 #include <TDocStd_Document.hxx>
@@ -42,7 +41,7 @@ static Json geom_assembly_read(const Json& q) {
   reader.SetLayerMode(false);
   if (reader.ReadFile(path.c_str()) != IFSelect_RetDone) return failure("STEP parser did not complete");
   reader.ChangeReader().SetSystemLengthUnit(1.0);
-  TColStd_SequenceOfAsciiString units, angles, solid_angles;
+  NCollection_Sequence<TCollection_AsciiString> units, angles, solid_angles;
   reader.ChangeReader().FileUnits(units, angles, solid_angles);
   if (!reader.Transfer(document)) return failure("STEP document transfer did not complete");
   TopoDS_Shape shape = reader.ChangeReader().OneShape();
@@ -54,7 +53,7 @@ static Json geom_assembly_read(const Json& q) {
   Handle(XCAFDoc_ShapeTool) tool = XCAFDoc_DocumentTool::ShapeTool(document->Main());
   const TopAbs_ShapeEnum kinds[] = {TopAbs_SOLID, TopAbs_FACE, TopAbs_EDGE};
   const char* fields[] = {"solid_ids", "face_ids", "edge_ids"};
-  TopTools_IndexedMapOfShape maps[3];
+  ShapeSet maps[3];
   for (int i = 0; i < 3; i++) maps[i] = indexed(shape, kinds[i]);
   std::map<std::string, TopoDS_Shape> defined;
   Json definitions = Json::list(), occurrences = Json::list();
@@ -89,7 +88,7 @@ static Json geom_assembly_read(const Json& q) {
     for (int i = 0; i < 3; i++) {
       Json ids = Json::list();
       if (!assembly) {
-        TopTools_IndexedMapOfShape members = indexed(intrinsic.Located(location), kinds[i]);
+        ShapeSet members = indexed(intrinsic.Located(location), kinds[i]);
         for (int m = 1; m <= members.Extent(); m++) {
           int id = maps[i].FindIndex(members.FindKey(m));
           if (!id) { why = "source occurrence does not map to the loaded topology"; return false; }
@@ -100,7 +99,7 @@ static Json geom_assembly_read(const Json& q) {
     }
     occurrences.add(row);
     if (assembly) {
-      TDF_LabelSequence children;
+      NCollection_Sequence<TDF_Label> children;
       XCAFDoc_ShapeTool::GetComponents(target, children);
       ancestors.insert(definition);
       for (int i = 1; i <= children.Length(); i++)
@@ -109,7 +108,7 @@ static Json geom_assembly_read(const Json& q) {
     }
     return true;
   };
-  TDF_LabelSequence roots;
+  NCollection_Sequence<TDF_Label> roots;
   tool->GetFreeShapes(roots);
   for (int i = 1; i <= roots.Length(); i++) {
     std::set<std::string> ancestors;
