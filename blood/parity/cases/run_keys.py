@@ -22,8 +22,7 @@ def old_run_key(folder):
     """A key that was saved while inspection was not on by default."""
     one_version(folder)
     subprocess.run([sys.executable, "-c", OLD, *KEYED], cwd=folder, check=True, capture_output=True, env={
-        **os.environ, "AGENTCAD_DAEMON": "1", "BROWSER": "true", "HOME": str(folder.parent / "home"),
-        "PYTHONPATH": str(Path(__file__).resolve().parents[3] / "src")})
+        **os.environ, "AGENTCAD_DAEMON": "1", "BROWSER": "true", "HOME": str(folder.parent / "home")})
 
 
 def repairable(folder):

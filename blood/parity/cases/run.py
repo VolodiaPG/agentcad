@@ -1,4 +1,4 @@
-from projects import cadquery_project, core_only, expected, one_version, scripted, two_parts, unmade, unmade_text
+from projects import cadquery_project, core_only, expected, one_version, scripted, two_parts, unmade, unmade_cadquery, unmade_text
 
 
 def run(name, setup, *argv, **more):
@@ -19,7 +19,8 @@ CASES = [
     run("after-core-only", core_only, "changed.py", "--label", "v3", "--no-view"),
     run("disjoint", core_only, "moved.py", "--label", "v3", "--no-view"),
     run("changed-parts", two_parts, "part.py", "--label", "v2", "--no-view"),
-    run("cadquery-project", cadquery_project, "cq.py", "--label", "v1", "--no-view"),
+    run("cadquery-project", cadquery_project, "part.py", "--label", "v1", "--no-view"),
+    run("cadquery-project-script", cadquery_project, "cq.py", "--label", "v1", "--no-view"),
     run("overlap", scripted, "overlap.py", "--label", "v1", "--no-view"),
     run("core-only", one_version, "part.py", "--label", "v2", "--no-preview", "--no-diff", "--no-view"),
     run("no-diff", one_version, "part.py", "--label", "v2", "--no-diff", "--no-view"),
@@ -45,6 +46,10 @@ CASES = [
     run("no-script", scripted, "nope.py", "--label", "v1"),
     run("not-python", scripted, "notes.txt", "--label", "v1"),
     run("cadquery", scripted, "cq.py", "--label", "v1", "--no-view"),
+    run("cadquery-bare", scripted, "bare_cq.py", "--label", "v1", "--no-view"),
+    run("cadquery-unpinned", unmade_cadquery, "cq.py", "--label", "v1", "--no-view"),
+    run("cadquery-forced", scripted, "cq.py", "--label", "v1", "--runtime", "build123d", "--no-view"),
+    run("not-cadquery", scripted, "not_cq.py", "--label", "v1", "--no-view"),
     run("both", scripted, "both.py", "--label", "v1", "--no-view"),
     run("wrong-runtime", scripted, "part.py", "--label", "v1", "--runtime", "cadquery"),
     run("sketch", scripted, "sketch.py", "--label", "v1", "--no-view"),
@@ -64,8 +69,6 @@ CASES = [
     run("no-project-dry", unmade, "part.py", "--dry-run"),
     run("no-project-configured", unmade, "part.py", "--label", "v1", "--build-dir", "out"),
     run("latin1", unmade_text, "latin1.py", "--label", "v1"),
-    # The Python of the cases has CadQuery, and this one has not.
-    run("cadquery-missing", scripted, "part.py", "--label", "v1", "--runtime", "cadquery", env={"AGENTCAD_PYTHON": "/usr/bin/false"}, native={"exit": 1, "status": "error", "runtime_source": "command"}),
     run("timeout", scripted, "forever.py", "--label", "v1", env={"AGENTCAD_RUN_TIMEOUT_S": "12"},
         ignore_extra=["active_phase_elapsed_ms", "validation_ms"]),
     run("configured", scripted, "part.py", "--label", "v1", "--no-view", "--build-dir", "out"),

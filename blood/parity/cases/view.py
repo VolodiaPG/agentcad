@@ -25,7 +25,6 @@ from projects import broken, empty, fresh, plain_stage_served, retained, shapes,
 
 STATE = tempfile.mkdtemp(prefix="acad-viewer-state-")
 ENV = {"AGENTCAD_VIEWER_HOME": STATE, "BROWSER": "true"}
-SOURCE = str(Path(__file__).resolve().parents[3] / "src")
 
 
 def stop_configured():
@@ -44,7 +43,7 @@ def stop_configured():
 
 
 def stop():
-    env = {**os.environ, "AGENTCAD_VIEWER_HOME": STATE, "PYTHONPATH": SOURCE}
+    env = {**os.environ, "AGENTCAD_VIEWER_HOME": STATE}
     subprocess.run([sys.executable, "-m", "agentcad", "viewer", "stop"], cwd=STATE, env=env, capture_output=True)
     shutil.rmtree(STATE, ignore_errors=True)
     stop_configured()

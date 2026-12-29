@@ -42,6 +42,6 @@ pub fn refuse(mut ctx: project.Ctx, command: str, move message: str, move extra:
 /// Makes the project that a page and its comments belong to, if there is none. True: this call made it.
 pub fn ensure_project(layout: project.layout.Layout) -> bool needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
     if files.exists(layout.manifest_path()) { return false }
-    cmd_setup.bootstrap(layout, .None)?
+    cmd_setup.bootstrap(layout)?
     true
 }

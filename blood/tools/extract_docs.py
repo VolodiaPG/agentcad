@@ -1,6 +1,6 @@
 """Write the texts and parameter facts that the native text commands and usage errors embed.
 
-    python blood/tools/extract_docs.py
+    PYTHON blood/tools/extract_docs.py     where PYTHON is the one that parity/reference.sh makes
 
 data/texts/cli.json leaves out a bound of 0, the name of a number type, environment variables and file parameters, so
 data/usage.texts/params.json has them.
@@ -27,9 +27,8 @@ def rollup(sections):
     return "\n".join(grouped)
 
 
-for runtime in ("build123d", "cadquery"):
-    sections = get_sections(runtime)
-    (data / "cmd_docs.texts" / f"docs_{runtime}.json").write_text(json.dumps({"sections": sections, "full": rollup(sections)}) + "\n")
+sections = get_sections("build123d")
+(data / "cmd_docs.texts" / "docs.json").write_text(json.dumps({"sections": sections, "full": rollup(sections)}) + "\n")
 
 (data / "cmd_feedback.texts" / "template.md").write_text(FEEDBACK_TEMPLATE)
 

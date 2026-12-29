@@ -1,13 +1,8 @@
-"""Lets `src/agentcad` and CadQuery, both written for OpenCascade 7, run on Python's OpenCascade 8 package.
+"""Lets this package run on the Python package of OpenCascade 8, which build123d 0.13 and 0.14 use.
 
-The native program contains OpenCascade 8, and the comparison with Python is only exact when both sides use the same
-version. OpenCascade 8 removed names such as `TopTools_ListOfShape`; this module puts them back when `OCP` is imported.
-`reference.sh` copies it into the reference Python, which imports it at start.
-
-It also makes Pillow place the letters of a label itself. If the machine has FriBidi, Pillow leaves that to HarfBuzz,
-which moves some letters by a pixel. The native program always places them as Pillow does without FriBidi.
-
-And it gives the version of the OpenCascade package as the native program does, "8.0.1", without the package's own numbers.
+The package is written for OpenCascade 7. Version 8 removed names such as ``TopTools_ListOfShape``, so importing this
+module puts them back as soon as something imports ``OCP``. The native program (blood/) imports it before it starts a
+script or the daemon. With OpenCascade 7, nothing changes.
 """
 import importlib.machinery
 import sys
@@ -27,8 +22,11 @@ COLLECTIONS = {
 
 
 def restore(ocp):
+    if not hasattr(ocp, "collections"):
+        return  # OpenCascade 7
     for package, names in COLLECTIONS.items():
-        for old, new in names.items(): setattr(getattr(ocp, package), f"{package}_{old}", getattr(ocp.collections, new))
+        for old, new in names.items():
+            setattr(getattr(ocp, package), f"{package}_{old}", getattr(ocp.collections, new))
     ocp.GCE2d.GCE2d_MakeSegment = ocp.GC.GC_MakeSegment2d
     ocp.LProp3d.LProp3d_CLProps = ocp.GeomLProp.GeomLProp_CLProps
     ocp.NCollection.NCollection_Utf8String = ocp.NCollection.NCollection_String
@@ -41,19 +39,23 @@ def restore(ocp):
     ocp.Message.Message.DefaultMessenger_s().RemovePrinters(ocp.Message.Message_PrinterOStream.get_type_descriptor_s())
 
 
-def place_letters(font):
-    font.HAVE_RAQM = False
+def name_version(geometry_manifest):
+    """Give the version of OpenCascade 8 as the native program writes it, "8.0.1", whatever package holds it."""
+    of_package = geometry_manifest._kernel_version
+
+    def kernel_version():
+        import OCP
+
+        return ".".join(OCP.__version__.split(".")[:3]) if hasattr(OCP, "collections") else of_package()
+
+    geometry_manifest._kernel_version = kernel_version
 
 
-def shorten_version(metadata):
-    full = metadata.version
-    metadata.version = lambda name: ".".join(full(name).split(".")[:3]) if name == "cadquery-ocp" else full(name)
+# The modules that change, and how. Each change happens right after the module's import.
+CHANGES = {"OCP.OCP": restore, "agentcad.geometry_manifest": name_version}
 
 
-CHANGES = {"OCP.OCP": restore, "PIL._imagingft": place_letters, "importlib.metadata": shorten_version}
-
-
-class Finder(importlib.machinery.PathFinder):
+class _Finder(importlib.machinery.PathFinder):
     @classmethod
     def find_spec(cls, name, path=None, target=None):
         spec = super().find_spec(name, path, target) if name in CHANGES else None
@@ -63,4 +65,4 @@ class Finder(importlib.machinery.PathFinder):
         return spec
 
 
-sys.meta_path.insert(0, Finder)
+sys.meta_path.insert(0, _Finder)

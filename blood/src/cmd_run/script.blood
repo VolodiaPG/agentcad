@@ -52,28 +52,19 @@ pub fn begin_change(mut change: changes_core.retention.Change, call: cmd_run.rep
     }
 }
 
-/// Whether the text alone settles the runtime: no other library's name is in it, so there is nothing to parse.
-pub fn needs_detection(source: str, over: Option<view str>, project_: Option<view str>) -> bool {
-    let chosen: Option<view str> = if over is .Some(first) { .Some(first) } else { project_ }
-    if text.is(chosen, "cadquery") || !std.text.is_ascii(source) { return true }
-    if over.is_some() { return false }
+/// Whether the text has the name of CadQuery. Only a script with one needs parsing, to see whether it is code.
+pub fn names_cadquery(source: str) -> bool {
+    if source.contains("cadquery") { return true }
     let bytes = text.bytes(source)
-    source.contains("cadquery") || {
-        let found = false
-        let i: u64 = 0
-        for item in seq.windows(bytes, 2) {
-            if (item == text.bytes("cq") && (i == 0 || !needs_detection_word(bytes[i - 1]))
-                && (if seq.get(bytes, i + 2) is .Some(b) { !needs_detection_word(b) } else { true })) {
-                found = true
-                break
-            }
-            i += 1
-        }
-        found
+    let i: u64 = 0
+    for item in seq.windows(bytes, 2) {
+        if item == text.bytes("cq") && (i == 0 || !in_word(bytes[i - 1])) && !(if seq.get(bytes, i + 2) is .Some(b) { in_word(b) } else { false }) { return true }
+        i += 1
     }
+    false
 }
 
-priv fn needs_detection_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+priv fn in_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
 
 /// One request to the script's process.
 pub fn ask(move request: json.Json, use_daemon: bool) -> worker.Answer needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cmd_run.Fail } {

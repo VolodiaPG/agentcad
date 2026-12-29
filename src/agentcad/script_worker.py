@@ -10,8 +10,8 @@ Request: ``source``, ``runtime``, ``params`` (values, not text) or ``params_text
 ``cwd``, ``env``, and the output paths ``step``, ``shapes`` and ``stl`` (each may be null), and ``regions``, a
 folder for the pictures of ``show_regions`` (null: none). ``shapes`` receives one binary BREP compound that holds
 the whole result first and then each part, so that parts keep sharing faces with the result. ``validate_only``
-checks the source and runs nothing. ``timeout_s`` ends a script that takes longer. ``detect`` (``override``,
-``project_default``) asks only which runtime the source selects.
+checks the source and runs nothing. ``timeout_s`` ends a script that takes longer. ``detect`` asks only whether the
+source uses CadQuery.
 """
 
 from __future__ import annotations
@@ -96,22 +96,11 @@ def _region_map(entry: dict, folder: str | None) -> dict:
     return answer
 
 
-def _detect(source: str, override: str | None, project_default: str | None) -> dict[str, Any]:
-    """Runtime selection needs the syntax tree, so the native program asks for it when the text alone can't tell."""
-    from agentcad.runners import dispatch
+def _detect(source: str) -> dict[str, Any]:
+    """Whether the script uses CadQuery, which the native program refuses. Only the syntax tree tells code from a comment."""
+    from agentcad.runners.dispatch import _referenced_runtimes
 
-    runtime_source = "detection"
-    try:
-        name, runtime_source = dispatch.select_runtime(source, override=override, project_default=project_default)
-        if runtime_source == "project":
-            dispatch.validate_project_source(source, name)
-        dispatch.get_runner(name)
-    except ValueError as exc:
-        answer = {"status": "runtime_error", "message": str(exc), "runtime_source": runtime_source}
-        if dispatch.MISSING_CADQUERY_MESSAGE in str(exc):
-            answer["suggestion"] = dispatch.PORT_TO_BUILD123D_HINT
-        return answer
-    return {"status": "detected", "runtime": name, "runtime_source": runtime_source}
+    return {"status": "detected", "cadquery": "cadquery" in _referenced_runtimes(source)}
 
 
 def _static_errors(source: str, runtime: str) -> list:
@@ -140,9 +129,8 @@ def execute(request: dict[str, Any]) -> dict[str, Any]:
     from agentcad.runners.dispatch import get_runner
 
     source = request["source"]
-    detect = request.get("detect")
-    if detect is not None:
-        return _detect(source, detect.get("override"), detect.get("project_default"))
+    if request.get("detect"):
+        return _detect(source)
     runtime = request["runtime"]
     errors = _static_errors(source, runtime)
     if errors:

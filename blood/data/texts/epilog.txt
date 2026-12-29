@@ -17,9 +17,7 @@ BUILD123D AUTHORING
   Pick sketch profiles by number: show_regions(sketch_regions(...)) writes a
   numbered region map, then extrude the picked regions. See `docs patterns`.
 
-  CadQuery compatibility remains available for existing projects and scripts
-  via the optional extra: pip install "agentcad[cadquery]". It is not part of
-  the default install. See `agentcad docs runtimes` for the workflow.
+  CadQuery scripts do not run. See `agentcad docs runtimes` to port one.
 
 
 REQUIRED WORKFLOW: INSPECT -> SPECIFY -> BUILD -> VALIDATE -> DELIVER
@@ -144,8 +142,7 @@ COMMAND REFERENCE: CREATE AND IMPORT
                          successful version (default on).
     --params K=V,...     Override top-level constants; values may be numbers,
                          booleans, or strings.
-    --runtime ENGINE     Explicit compatibility override; see
-                         `agentcad docs runtimes`.
+    --runtime build123d  The only runtime, so you can omit this.
     --dry-run            Return validation and metrics without consuming a
                          version or writing artifacts. --label is optional.
 

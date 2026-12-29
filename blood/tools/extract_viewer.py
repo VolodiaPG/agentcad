@@ -1,6 +1,6 @@
 """Write the viewer's constants that the native CLI embeds, from the Python package.
 
-    python blood/tools/extract_viewer.py
+    PYTHON blood/tools/extract_viewer.py     where PYTHON is the one that parity/reference.sh makes
 
 The pages themselves (viewer.html, page.html and favicon.svg) are originals. Python reads them from data/.
 """

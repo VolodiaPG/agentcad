@@ -16,7 +16,6 @@ from pathlib import Path
 
 CASES = []
 HERE = Path(__file__).resolve().parent
-SRC = HERE.parent.parent.parent / "src"
 FLAG = "--experimental-changes"
 MEASUREMENTS = {
     "dimensions": {"x": 60.0, "y": 40.0, "z": 12.000000000000002},
@@ -49,7 +48,7 @@ PROBES = [os.environ.get("AGENTCAD_PROBES", str(HERE.parent.parent / "build" / "
 
 def environment(**extra):
     env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTCAD_")}
-    env.update(PYTHONPATH=str(SRC), AGENTCAD_DAEMON="1", BROWSER="true", **extra)
+    env.update(AGENTCAD_DAEMON="1", BROWSER="true", **extra)
     return env
 
 

@@ -1,5 +1,5 @@
 <!-- agentcad:start -->
-<!-- agentcad-guide: 99d703d5ed64 -->
+<!-- agentcad-guide: a24cb7fcdb78 -->
 # agentcad — CAD tool for AI agents
 
 You have access to `agentcad`, a CLI that turns build123d Python scripts into 3D
@@ -533,8 +533,7 @@ sharing choice after restarting.
   show_object(result)   # Part holding two solids: base + land, not fused
   ```
 - For OCP internals (`gp_Pnt`, `BRepPrimAPI`, etc.), import manually.
-- CadQuery compatibility remains available for existing projects. See
-  `agentcad docs runtimes` for that separate workflow.
+- CadQuery scripts do not run. See `agentcad docs runtimes` to port one.
 
 ## Key commands
 

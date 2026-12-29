@@ -2,7 +2,16 @@
 
 This folder holds a rewrite of agentcad in [Blood](https://github.com/anomalyco/blood), a compiled language. It builds a program for Macs with Apple silicon and for x86_64 Linux. The rewrite is experimental and is not part of the Python package. Blood itself is a very early release, so a new version of it can need changes here.
 
-The native program answers every command and every tool of the MCP server itself. It starts Python only to run a CAD script, because such a script is a Python program. Only `run` and the daemon, which keeps CadQuery loaded between runs, need this. If the program does not find the Python that has CadQuery and agentcad installed, set `AGENTCAD_PYTHON` to it. Everything else works on a machine without Python.
+The native program answers every command and every tool of the MCP server itself. It starts Python only to run a CAD script, because such a script is a Python program. Only `run` and the daemon, which keeps build123d loaded between runs, need this. Everything else works on a machine without Python.
+
+Scripts use [build123d](https://github.com/gumyr/build123d) 0.14. [uv](https://docs.astral.sh/uv/) makes the Python that has it:
+
+```sh
+uv sync --project blood-python
+export AGENTCAD_PYTHON=$PWD/blood-python/.venv/bin/python
+```
+
+Run these commands in the folder above. Without the variable, the program uses the `python` in its own folder.
 
 | Folder | Contents |
 |---|---|
@@ -15,13 +24,13 @@ The native program answers every command and every tool of the MCP server itself
 | `src/probes` | A program that calls library functions directly, for the comparison |
 | `native/kernel` | The geometry library: OpenCascade behind one JSON call, written in C++ |
 | `native/*.c` | System calls that Blood's library does not have |
-| `data` | The texts that the programs contain. `embed.sh` turns them into Blood source files in `texts`. The viewer's `viewer.html`, `page.html` and `favicon.svg` are originals: edit them here, and the Python package reads them too. The scripts in `tools` write most other texts from the Python package |
+| `data` | The texts that the programs contain. `embed.sh` turns them into Blood source files in `texts`. The viewer's `viewer.html`, `page.html` and `favicon.svg` are originals: edit them here, and the Python package reads them too. The scripts in `tools` write most other texts from the Python package, without its passages about CadQuery |
 | `parity` | The comparison with the Python CLI |
 | `tools` | Scripts that extract texts and options from the Python package |
 
 ## Build and compare
 
-You need Blood 0.0.26, the version that `package.blood` names. Its `blood` command must be on `PATH`. You also need cmake, ninja, and Python 3.12 with Pillow. The other tools depend on the system:
+You need Blood 0.0.26, the version that `package.blood` names. Its `blood` command must be on `PATH`. You also need cmake, ninja, uv, and Python 3.12 with Pillow. The other tools depend on the system:
 
 - On a Mac, you need the command line tools of Xcode.
 - On Linux, you need clang 16 or later, lld, and the headers and libraries of OpenGL, X11, OpenSSL, zlib, and libcurl 7.85 or later.
@@ -37,7 +46,7 @@ Run `opencascade.sh` once. It downloads OpenCascade 8.0.1 and compiles it in `bu
 
 On Linux, the programs run on every x86_64 CPU. If yours has AVX2, you can set `BLOOD_CPU=native` when you build, but the programs then need a similar CPU.
 
-Run `parity/reference.sh` once too. It makes the Python that the comparison needs. Keep that Python outside of this folder, because Blood accepts no symbolic links here. The Python package asks for OpenCascade 7.8, which makes slightly different triangles than version 8. So this Python has OpenCascade 8.0.1 and a small module, `parity/occt8.py`, that lets the package run on it.
+`parity/reference.sh` makes the Python that the comparison needs, in a second or two. Run it again after each change to `src/agentcad`. Keep that Python outside of this folder, because Blood accepts no symbolic links here. It has the same packages as the Python for scripts, and a copy of the Python package that `parity/reference.patch` changed. The patch removes CadQuery from the copy's options, answers and texts, so the native program has to answer exactly as the copy does.
 
 `parity/all.sh` runs every comparison with the Python CLI and prints what differs. On Linux without a display, start it with `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`, because the display of plain `xvfb-run` restarts whenever its last program ends. It runs six comparisons at once and takes several minutes. To run only some of them, name them: `parity/all.sh run export`.
 
@@ -86,6 +95,8 @@ The comparisons keep the answers equal to Python's. The native program differs o
 
 | Topic | The native program |
 |---|---|
+| CadQuery | It runs only build123d scripts, and refuses a CadQuery script before it creates a version. `agentcad docs runtimes` tells how to port one. A project that was made for CadQuery runs build123d scripts like any other |
+| build123d | Scripts run with version 0.14, which contains OpenCascade 8. The Python package asks for version 0.10 and OpenCascade 7.8. `src/agentcad/occt8.py` lets its functions for scripts work with version 8 |
 | `geometry_manifest.json` | It notes the version of its own OpenCascade, such as "8.0.1", because the numbers of faces and edges come from there. It accepts a file that Python wrote with the same version, but Python refuses one that this program wrote. A file from another version is refused, because OpenCascade 7.8.1 and 8.0.1 number the faces of a few STEP files differently. Import such a STEP file again |
 | `import` | A wrong option or a missing argument ends with status 2, as in all other commands |
 | Numbers on the command line | They have to be finite, fit in 64 bits, and be written with ASCII digits |
@@ -103,11 +114,12 @@ If a case of a comparison shows such a difference, it has a `native` key with th
 
 `src/agentcad` in the folder above is the Python package that other people develop. After a merge from there, bring each change of behavior to this folder:
 
-1. Run the scripts in `tools` again. They write the texts and options that changed to `data`.
-2. Read the Python source of the change and of every function that it calls. Never guess a file name, a key or a constant.
-3. For a new command, add a folder `src/cmd_NAME` with `pub fn run(mut ctx: project.Ctx, args: cmdline.Args)`, and add the command to `run_command` in `src/agentcad/main.blood`. Put code that several commands need in a folder of its own.
-4. Write cases in `parity/cases/NAME.py` that cover each option, each error and each kind of project. Add projects to `parity/projects.py`.
-5. Build, and compare: `python parity/compare.py parity/cases/NAME.py --time`.
+1. Run `parity/reference.sh`. If it can't apply `reference.patch`, correct the patch as its first lines tell.
+2. Run the scripts in `tools` again with the Python that `reference.sh` made. They write the texts and options that changed to `data`.
+3. Read the Python source of the change and of every function that it calls. Never guess a file name, a key or a constant.
+4. For a new command, add a folder `src/cmd_NAME` with `pub fn run(mut ctx: project.Ctx, args: cmdline.Args)`, and add the command to `run_command` in `src/agentcad/main.blood`. Put code that several commands need in a folder of its own.
+5. Write cases in `parity/cases/NAME.py` that cover each option, each error and each kind of project. Add projects to `parity/projects.py`.
+6. Build, and compare: `../.venv/reference/bin/python parity/compare.py parity/cases/NAME.py --time`.
 
 A case may list keys in `ignore`, and needs a comment that says why the values differ. A case that passes for the wrong reason is worse than one that fails, so make sure that each setup really makes the state that its name says.
 

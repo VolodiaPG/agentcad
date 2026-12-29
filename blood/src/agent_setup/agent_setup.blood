@@ -11,13 +11,6 @@ pub enum Failure {
     Fault(project.layout.Fault),
 }
 
-/// `effective_runtime`: the flag, else the project's, else build123d.
-pub fn runtime(ctx: project.Ctx, chosen: Option<view str>) -> str needs { std.sys.Fs } {
-    if chosen is .Some(r) { return r.to_owned() }
-    let pinned: Option<str> = if (try ctx.layout.read_manifest(false)).ok() is .Some(m) { m.str_at("runtime").cloned() } else { .None }
-    match move pinned { .Some(r) if r == "cadquery" => r, _ => "build123d" }
-}
-
 /// What the `skill` and `instructions` groups do before their subcommand.
 pub fn group_gate(ctx: project.Ctx) needs { std.sys.Fs } fails { project.Stop } {
     if ctx.layout.configured() && files.exists(ctx.layout.manifest_path()) { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
@@ -100,8 +93,8 @@ priv fn targets(target: str, root: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// `install_instructions`: every target is read before one is written.
-pub fn install_instructions(root: str, target: str, runtime: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
-    let block = texts.instructions(runtime)
+pub fn install_instructions(root: str, target: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let block = texts.instructions()
     let originals: Vec<(str, str)> = []
     for path in move targets(target, root) {
         let original = if files.exists(path) { read_text(path)? } else { "" }
@@ -117,18 +110,18 @@ pub fn install_instructions(root: str, target: str, runtime: str) -> Vec<str> ne
 }
 
 /// `install_skill`: the path that it wrote.
-pub fn install_skill(root: str, runtime: str) -> str needs { std.sys.Fs } fails { Failure } {
+pub fn install_skill(root: str) -> str needs { std.sys.Fs } fails { Failure } {
     let folder = paths.join(paths.join(paths.join(root, ".claude"), "skills"), "agentcad")
     match make_dirs(folder) { .Ok(v) => v, .Err(e) => fail Failure.Io(e) }
     let path = paths.join(folder, "SKILL.md")
     let name = path.clone()
-    files.write(path, texts.skill(runtime)) catch { e => fail Failure.Io(usage.py.os_error(e, name)) }
+    files.write(path, texts.skill()) catch { e => fail Failure.Io(usage.py.os_error(e, name)) }
     name
 }
 
 /// `install_agent_setup`: an OS error is reported in the status, any other failure ends the command.
-pub fn install_all(root: str, runtime: str) -> json.Json needs { std.sys.Fs } fails { Failure } {
-    let installed: Result<(str, Vec<str>), Failure> = match (try install_skill(root, runtime)) { .Ok(skill) => (try install_instructions(root, "auto", runtime)).map { move files_ => (skill, files_) }, .Err(e) => .Err(e) }
+pub fn install_all(root: str) -> json.Json needs { std.sys.Fs } fails { Failure } {
+    let installed: Result<(str, Vec<str>), Failure> = match (try install_skill(root)) { .Ok(skill) => (try install_instructions(root, "auto")).map { move files_ => (skill, files_) }, .Err(e) => .Err(e) }
     let (skill, files_) = match move installed {
         .Ok(x) => x
         .Err(.Io(why)) => return json.obj([
@@ -143,7 +136,7 @@ pub fn install_all(root: str, runtime: str) -> json.Json needs { std.sys.Fs } fa
     }
     json.obj([
         ("status", .Str("ready")),
-        ("guide_fingerprint", .Str(texts.fingerprint(runtime))),
+        ("guide_fingerprint", .Str(texts.fingerprint())),
         (
             "targets",
             .Arr(

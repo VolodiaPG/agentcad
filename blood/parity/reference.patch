@@ -1,0 +1,569 @@
+What the Python side of the comparison does differently from src/agentcad. reference.sh applies this to a copy.
+
+The native program has no CadQuery, so neither has this copy: its options, its answers and its texts are those that the
+native program has to give. The scripts in ../tools read the native texts from this copy too.
+
+If a change of src/agentcad makes a part of this fail to apply, copy src to a/src and to b/src in another folder, correct
+the files in b/src, and write this file again there: diff -ru a/src/agentcad b/src/agentcad
+
+--- a/src/agentcad/cli.py
++++ b/src/agentcad/cli.py
+@@ -454,9 +454,7 @@
+   Pick sketch profiles by number: show_regions(sketch_regions(...)) writes a
+   numbered region map, then extrude the picked regions. See `docs patterns`.
+ 
+-  CadQuery compatibility remains available for existing projects and scripts
+-  via the optional extra: pip install "agentcad[cadquery]". It is not part of
+-  the default install. See `agentcad docs runtimes` for the workflow.
++  CadQuery scripts do not run. See `agentcad docs runtimes` to port one.
+ """
+ 
+ 
+@@ -503,8 +501,7 @@
+             "skill commands follow that project mode."
+         )
+         run_runtime_help = (
+-            "--runtime ENGINE     Explicit compatibility override; see\n"
+-            "                         `agentcad docs runtimes`."
++            "--runtime build123d  The only runtime, so you can omit this."
+         )
+     return (
+         _GUIDE_TEMPLATE
+@@ -767,32 +764,11 @@
+ 
+         invalid_option = payload["invalid_option"]
+         if invalid_option == "--runtime" and payload["error_kind"] == "invalid_value":
+-            from agentcad.project import resolve_project
+-            from agentcad.runners.dispatch import DEFAULT_RUNTIME
+-
+-            # Click rejects the choice before project_options runs. Honor the
+-            # recovered --build-dir instead of inspecting an unrelated history.
+-            build_dir = None
+-            for index, token in enumerate(kept):
+-                if token == "--build-dir" and index + 1 < len(kept):
+-                    build_dir = kept[index + 1]
+-                elif token.startswith("--build-dir="):
+-                    build_dir = token.partition("=")[2]
+-            try:
+-                configured = resolve_project(build_dir).read_manifest().get("runtime")
+-            except ProjectError:
+-                configured = None
+             message += (
+                 " --runtime names the CAD library, not the language; scripts "
+-                "are always Python. Omit it to use the project runtime."
++                "are always Python. Omit it."
+             )
+-            if configured in {"build123d", "cadquery"}:
+-                message += f" This project uses {configured} (--runtime {configured})."
+-            else:
+-                message += (
+-                    f" Unpinned projects detect source syntax, then default to "
+-                    f"{DEFAULT_RUNTIME}; supported runtimes are build123d and cadquery."
+-                )
++            message += " The only runtime is build123d."
+         elif (
+             payload["error_kind"] == "unknown_option"
+             and invalid_option in self._RUN_SCRIPT_OPTION_SPELLINGS
+Only in b/src/agentcad/commands: __pycache__
+--- a/src/agentcad/commands/docs.py
++++ b/src/agentcad/commands/docs.py
+@@ -378,19 +378,13 @@
+         "\n"
+         "  pip install agentcad\n"
+         "\n"
+-        "  This installs agentcad and everything the default build123d runtime\n"
+-        "  needs (build123d, the OpenCascade binding, Click). No separate\n"
++        "  This installs agentcad and everything that build123d scripts\n"
++        "  need (build123d, the OpenCascade binding, Click). No separate\n"
+         "  package installation is needed.\n"
+         "\n"
+         "  Optional extras:\n"
+         "    pip install \"agentcad[mcp]\"       # MCP server for native agent tools\n"
+-        "    pip install \"agentcad[cadquery]\"  # CadQuery compatibility runtime\n"
+         "\n"
+-        "  CadQuery is NOT included by default. The cadquery extra adds CadQuery\n"
+-        "  and its own dependency chain (CasADi plus bundled COIN-OR solver\n"
+-        "  libraries), a larger third-party license surface than the default\n"
+-        "  install. Only add it for existing CadQuery scripts or projects.\n"
+-        "\n"
+         "  After installing, the 'agentcad' command is available in your shell.\n"
+         "  Run 'agentcad docs' to see full documentation.\n"
+     ),
+@@ -463,15 +457,14 @@
+         "  JSON geometry contract during Validate.\n"
+         "\n"
+         "  Build\n"
+-        "  run     — Execute a build123d script (or explicit CadQuery compatibility\n"
+-        "            script), producing versioned STEP output.\n"
++        "  run     — Execute a build123d script, producing versioned STEP output.\n"
+         "            Use --label to name the version; the artifact path is returned\n"
+         "            in outputs.step. --output is a deprecated alias for --label\n"
+         "            and never denotes a destination path. --label is optional\n"
+         "            with --dry-run, which writes nothing.\n"
+         "            Pass an existing .py script; shell scripts are rejected.\n"
+-        "            --runtime selects build123d or cadquery, not python; omit it\n"
+-        "            to follow the project runtime. --export accepts stl, glb, obj.\n"
++        "            --runtime names the CAD library, always build123d; omit it.\n"
++        "            --export accepts stl, glb, obj.\n"
+         "            STEP is always produced by a successful build; use outputs.step\n"
+         "            without --export step. Input errors include next_actions.\n"
+         "            Normally produces: STEP, GLB, viewer.html, and (from v2) diff PNGs.\n"
+@@ -696,8 +689,8 @@
+         "              command per Python script in the directory.\n"
+         "              Missing paths, non-file inputs, and non-Python scripts (such\n"
+         "              as .sh) are rejected before daemon routing. CAD file inputs\n"
+-        "              still dispatch to import. --runtime selects build123d or\n"
+-        "              cadquery, not python; omit it to follow the project runtime.\n"
++        "              still dispatch to import. --runtime names the CAD library,\n"
++        "              always build123d; omit it.\n"
+         "              --export accepts mesh formats stl, glb, obj. STEP is always\n"
+         "              produced by a successful build: read outputs.step, without\n"
+         "              --export step. Invalid formats return a corrected command.\n"
+@@ -2103,7 +2096,7 @@
+     "daemon": (
+         "Daemon (auto-managed background worker):\n"
+         "  The first 'agentcad run' in a venv spawns a background daemon\n"
+-        "  that keeps CadQuery/OCP loaded in memory. Subsequent heavy commands\n"
++        "  that keeps build123d loaded in memory. Subsequent heavy commands\n"
+         "  route through it without paying that parent-process import cost\n"
+         "  again; optional comparison workers still have their own cost.\n"
+         "  Each venv gets its own daemon (per-venv socket path). After a pip\n"
+@@ -2347,8 +2340,7 @@
+         "  Available tools:\n"
+         "    feedback  Record local observations; human-controlled sharing and diagnostic previews\n"
+         "    import_cad Import local STEP/STP/BREP with a default inspection bundle\n"
+-        "    run       Execute a build123d script (or explicit CadQuery compatibility\n"
+-        "              script), producing STEP + metrics\n"
++        "    run       Execute a build123d script, producing STEP + metrics\n"
+         "    run_status Read a saved authored run by key, without its working script\n"
+         "    changes_list Browse retained attempts with cursor pagination\n"
+         "    changes_show Read verified saved source, geometry, checks and diagnostics\n"
+@@ -2647,102 +2639,48 @@
+         "  API separately; local staging/promotion parity is not implied.\n"
+     ),
+     "runtimes": (
+-        "Choosing a runtime — build123d default, CadQuery compatibility:\n"
+-        "  agentcad uses build123d for new projects. CadQuery remains available\n"
+-        "  for existing scripts and explicit compatibility workflows. Both target\n"
+-        "  the OCP (OpenCascade) kernel, but their script-writing APIs are distinct.\n"
++        "The CAD library of scripts — build123d:\n"
++        "  Every script uses build123d. CadQuery is not supported: `run` refuses a\n"
++        "  script that imports cadquery or uses `cq.*`, and creates no version.\n"
+         "\n"
+         "  Same shape, both ways:\n"
+         "\n"
++        "    CadQuery:\n"
++        "      box = cq.Workplane('XY').box(10, 20, 5)\n"
++        "      show_object(box)\n"
++        "\n"
+         "    build123d:\n"
+         "      box = Box(10, 20, 5)\n"
+         "      show_object(box)\n"
+         "\n"
+-        "    CadQuery compatibility:\n"
+-        "      box = cq.Workplane('XY').box(10, 20, 5)\n"
+-        "      show_object(box)\n"
++        "  To port a script, use direct primitives, and Python operators for\n"
++        "  booleans (-, +, &). See `agentcad docs preamble`, `quickstart`,\n"
++        "  `patterns`, `helpers` and `examples`.\n"
+         "\n"
+-        "  When to pick which:\n"
+-        "    build123d  Default for new projects. Direct primitives, Python\n"
+-        "               operators for booleans (-, +, &), better composition for\n"
+-        "               complex assemblies.\n"
+-        "    cadquery   Explicit compatibility runtime with a Workplane-fluent API.\n"
+-        "               Use it when maintaining or porting existing CadQuery scripts.\n"
++        "  A project whose agentcad.json has the runtime cadquery runs build123d\n"
++        "  scripts like any other. Its existing versions keep working.\n"
+         "\n"
+-        "  How dispatch works (highest precedence to lowest):\n"
+-        "    1. Explicit `--runtime` flag on `agentcad run` — beats everything.\n"
+-        "    2. Project manifest (agentcad.json `runtime` key). New projects\n"
+-        "       pin build123d by default. References to the other API (even\n"
+-        "       mixed imports) are a mismatch against this pin, not ambiguity.\n"
+-        "       Remove the conflicting imports/API usage to keep the project\n"
+-        "       runtime, or explicitly override it for an intentional switch.\n"
+-        "       Mismatches are rejected before daemon startup or version creation.\n"
+-        "    3. Legacy projects without a runtime field detect explicit imports\n"
+-        "       and zero-import `cq.*` usage for backward compatibility.\n"
+-        "    4. Global default: build123d.\n"
+-        "    Unpinned scripts referencing both APIs are rejected as ambiguous.\n"
+-        "    Run responses report `runtime` and `runtime_source`: command,\n"
+-        "    project, or detection (including the global default fallback).\n"
+-        "    Ambiguous detection reports runtime_source but no selected runtime.\n"
+-        "\n"
+-        "  Using CadQuery compatibility:\n"
+-        "    CadQuery is an optional extra, not part of the default install:\n"
+-        "      pip install \"agentcad[cadquery]\"\n"
+-        "    then `agentcad daemon restart` if a daemon is running. Without the\n"
+-        "    extra, selecting the cadquery runtime returns a structured error\n"
+-        "    with that command.\n"
+-        "    Initialize with `agentcad init --runtime cadquery`, edit the runtime\n"
+-        "    in `agentcad.json`, or pass `--runtime cadquery` for a one-off run or\n"
+-        "    docs lookup. Existing version directories keep working — meta.json\n"
+-        "    records the runtime used.\n"
+-        "\n"
+-        "  See `agentcad docs preamble`, `quickstart`, `patterns`, and `helpers`\n"
+-        "  for runtime-specific guidance. These topics auto-route to the\n"
+-        "  project's runtime; --runtime cadquery / --runtime build123d overrides.\n"
+-        "  `agentcad docs examples` is build123d-only. For CadQuery worked\n"
+-        "  scripts, use `agentcad docs quickstart` or `agentcad docs patterns`.\n"
++        "  Run responses report `runtime`, always build123d, and\n"
++        "  `runtime_source`: command (--runtime build123d), project (the\n"
++        "  `runtime` key of agentcad.json), or detection (neither).\n"
+     ),
+     "build123d": (
+         "build123d runtime — overview pointer:\n"
+-        "  build123d is the default runtime for new agentcad projects. This\n"
+-        "  topic is just a pointer; the real content lives in the runtime-aware\n"
+-        "  topics below (each shows build123d content when the project's runtime\n"
+-        "  is build123d, or when you pass `--runtime build123d`).\n"
++        "  build123d is the CAD library of every agentcad script. This topic is\n"
++        "  just a pointer; the real content lives in the topics below.\n"
+         "\n"
+         "  Start here:\n"
+-        "    agentcad docs runtimes      — build123d default and CadQuery compatibility\n"
+-        "    agentcad docs quickstart    — first script (build123d when applicable)\n"
++        "    agentcad docs runtimes      — how to port a CadQuery script\n"
++        "    agentcad docs quickstart    — first script\n"
+         "    agentcad docs preamble      — pre-injected names in scripts\n"
+         "    agentcad docs patterns      — booleans, edges, fillets, sketches\n"
+         "    agentcad docs helpers       — using agentcad.api from build123d\n"
+         "    agentcad docs examples      — worked examples (plate, bracket, gear)\n"
+         "    agentcad docs parts         — current per-part limitation (issue #69)\n"
+         "\n"
+-        "  Start a new build123d project (no runtime flag needed):\n"
++        "  Start a new project:\n"
+         "    agentcad init --name myproject\n"
+-        "\n"
+-        "  To get build123d docs without a project pinned to it:\n"
+-        "    agentcad docs <section> --runtime build123d\n"
+     ),
+-    "cadquery": (
+-        "CadQuery compatibility — overview pointer:\n"
+-        "  CadQuery remains supported as an explicit compatibility mode for\n"
+-        "  existing CadQuery scripts and projects. It is not the default; new\n"
+-        "  projects use build123d.\n"
+-        "\n"
+-        "  Install the optional extra first (not part of `pip install agentcad`):\n"
+-        "    pip install \"agentcad[cadquery]\"\n"
+-        "    agentcad daemon restart          # if a daemon is already running\n"
+-        "\n"
+-        "  Entry points:\n"
+-        "    agentcad init --name legacy --runtime cadquery    # pin a project\n"
+-        "    agentcad run legacy.py --label legacy --runtime cadquery\n"
+-        "    agentcad docs <section> --runtime cadquery        # compat docs\n"
+-        "\n"
+-        "  A project pinned to cadquery (agentcad.json runtime key) routes run,\n"
+-        "  docs, --help, and skill to the compatibility API automatically.\n"
+-        "  See `agentcad docs runtimes` for the full dispatch rules.\n"
+-    ),
+     "editing": (
+         "Editing existing CAD files (build123d runtime):\n"
+         "\n"
+@@ -3669,10 +3607,10 @@
+ @click.option(
+     "--runtime",
+     default=None,
+-    type=click.Choice(["cadquery", "build123d"]),
++    type=click.Choice(["build123d"]),
+     help=(
+-        "Show docs for a specific runtime. Default: read project mode "
+-        "from agentcad.json, fall back to the global default runtime."
++        "The CAD library that the docs are about. build123d is the only one, "
++        "so you can omit this."
+     ),
+ )
+ @project_options
+--- a/src/agentcad/commands/import_cmd.py
++++ b/src/agentcad/commands/import_cmd.py
+@@ -58,12 +58,10 @@
+ @click.option(
+     "--runtime",
+     default=None,
+-    type=click.Choice(["cadquery", "build123d"]),
++    type=click.Choice(["build123d"]),
+     help=(
+-        "Pin the CAD engine of the manifest bootstrapped by --init, and so of "
+-        "the edit.py scaffold. Mirrors `agentcad init --runtime`. Only valid "
+-        "together with --init: an existing manifest already records its "
+-        "runtime. Defaults to build123d."
++        "The CAD library of the project that --init creates. build123d is the "
++        "only one, so you can omit this. Only valid together with --init."
+     ),
+ )
+ @click.option(
+@@ -1009,6 +1007,7 @@
+     kernel-neutral path (`importers.importStep` + native selectors)
+     since the M60 helpers fail-fast under cq.
+     """
++    runtime = "build123d"
+     if runtime == "cadquery":
+         source = _edit_scaffold_cadquery(version_dir, original_filename, label)
+     else:
+--- a/src/agentcad/commands/init.py
++++ b/src/agentcad/commands/init.py
+@@ -58,13 +58,10 @@
+ @click.option(
+     "--runtime",
+     default=None,
+-    type=click.Choice(["cadquery", "build123d"]),
++    type=click.Choice(["build123d"]),
+     help=(
+-        "Default CAD engine for `agentcad run` in this project. "
+-        "Pins the project mode; scripts written for the other engine require "
+-        "an explicit `agentcad run --runtime` override. Engine-specific docs "
+-        "follow this mode. Defaults to the global default runtime (currently "
+-        f"{dispatch.DEFAULT_RUNTIME}) and is recorded in the manifest."
++        "The CAD library of the project's scripts, recorded in the manifest. "
++        "build123d is the only one, so you can omit this."
+     ),
+ )
+ @click.option(
+--- a/src/agentcad/commands/instructions.py
++++ b/src/agentcad/commands/instructions.py
+@@ -136,7 +136,7 @@
+ @click.option(
+     "--runtime",
+     default=None,
+-    type=click.Choice(["cadquery", "build123d"]),
++    type=click.Choice(["build123d"]),
+     help="Show the block for an explicit runtime instead of the project mode.",
+ )
+ def show(runtime):
+@@ -165,7 +165,7 @@
+ @click.option(
+     "--runtime",
+     default=None,
+-    type=click.Choice(["cadquery", "build123d"]),
++    type=click.Choice(["build123d"]),
+     help="Install the block for an explicit runtime instead of the project mode.",
+ )
+ def install(target, runtime):
+--- a/src/agentcad/commands/run.py
++++ b/src/agentcad/commands/run.py
+@@ -1673,11 +1673,10 @@
+ @click.option(
+     "--runtime",
+     default=None,
+-    type=click.Choice(["cadquery", "build123d"]),
++    type=click.Choice(["build123d"]),
+     help=(
+-        "One-off runtime override. Without it, the project runtime is "
+-        "authoritative; legacy unpinned projects detect source syntax, then "
+-        "fall back to build123d."
++        "The CAD library of the script. build123d is the only one, so you can "
++        "omit this."
+     ),
+ )
+ @click.option(
+@@ -1707,9 +1706,7 @@
+     --stage saves a checked candidate at change.geometry instead of accepting a
+     version. outputs.step stays null; inspect the candidate, then use promote.
+ 
+-    New projects use build123d. CadQuery scripts remain supported in projects
+-    explicitly pinned to the compatibility runtime or through
+-    ``--runtime cadquery``.
++    Scripts use build123d. A script that uses CadQuery is refused.
+ 
+     If `script` is a CAD file (.step / .stp / .brep), dispatches to
+     `agentcad import` instead — agents who instinctively reach for `run`
+--- a/src/agentcad/commands/skill.py
++++ b/src/agentcad/commands/skill.py
+@@ -46,7 +46,7 @@
+ 
+ def _skill_content(runtime: str) -> str:
+     frontmatter = (
+-        _CADQUERY_FRONTMATTER if runtime == "cadquery" else _BUILD123D_FRONTMATTER
++        _BUILD123D_FRONTMATTER
+     )
+     return frontmatter + guide_body(runtime)
+ 
+@@ -88,7 +88,7 @@
+ @click.option(
+     "--runtime",
+     default=None,
+-    type=click.Choice(["cadquery", "build123d"]),
++    type=click.Choice(["build123d"]),
+     help="Show the skill for an explicit runtime instead of the project mode.",
+ )
+ def show(runtime):
+@@ -107,7 +107,7 @@
+ @click.option(
+     "--runtime",
+     default=None,
+-    type=click.Choice(["cadquery", "build123d"]),
++    type=click.Choice(["build123d"]),
+     help="Install the skill for an explicit runtime instead of the project mode.",
+ )
+ def install(runtime):
+--- a/src/agentcad/daemon.py
++++ b/src/agentcad/daemon.py
+@@ -1025,8 +1025,6 @@
+         }
+ 
+     result = {"running": True, "pid": pid, "identity_verified": instance_id is not None}
+-    if "cadquery_available" in resp:
+-        result["cadquery_available"] = bool(resp["cadquery_available"])
+     version = resp.get("version")
+     if version is not None:
+         result["version"] = version
+@@ -1336,7 +1334,7 @@
+     else:
+         msg = (
+             f"Daemon did not confirm a matching startup identity within {timeout_s:.0f}s — "
+-            "OCP/CadQuery cold import may be unusually slow on this machine. "
++            "The first import of build123d may be unusually slow on this machine. "
+             "Try `agentcad daemon start` again (the import should be cached "
+             "now), or increase the timeout."
+         )
+--- a/src/agentcad/guide.py
++++ b/src/agentcad/guide.py
+@@ -551,8 +551,7 @@
+   show_object(result)   # Part holding two solids: base + land, not fused
+   ```
+ - For OCP internals (`gp_Pnt`, `BRepPrimAPI`, etc.), import manually.
+-- CadQuery compatibility remains available for existing projects. See
+-  `agentcad docs runtimes` for that separate workflow.
++- CadQuery scripts do not run. See `agentcad docs runtimes` to port one.
+ 
+ ## Key commands
+ 
+@@ -775,8 +774,6 @@
+ 
+ def guide_body(runtime: str) -> str:
+     """The canonical operating guide, without any surface-specific wrapper."""
+-    if runtime == "cadquery":
+-        return _cadquery_guide_body()
+     return GUIDE_BODY
+ 
+ 
+--- a/src/agentcad/mcp/server.py
++++ b/src/agentcad/mcp/server.py
+@@ -87,8 +87,8 @@
+ 
+ 
+ mcp = AgentCADMCP(name="agentcad", instructions=(
+-    "AgentCAD local and cloud CAD tools. Default runtime is build123d (CadQuery is explicit "
+-    "compatibility mode via runtime='cadquery'). Follow the five-stage workflow: "
++    "AgentCAD local and cloud CAD tools. Scripts use build123d, "
++    "and CadQuery is not supported. Follow the five-stage workflow: "
+     "Inspect -> Specify -> Build -> Validate -> Deliver. A successful command or accepted cloud "
+     "job does not authorize delivery: verify valid geometry, delivery_readiness.ready, any "
+     "spec.json verdict, and rendered views separately. Local tools run offline with no account; "
+@@ -620,7 +620,7 @@
+     cwd: str,
+     label: str | None = None,
+     initialize: bool = False,
+-    runtime: Literal["build123d", "cadquery"] | None = None,
++    runtime: Literal["build123d"] | None = None,
+     validation_profile: Literal["deliverable", "kernel"] = "deliverable",
+     view: bool = True,
+     diff: bool = True,
+@@ -788,8 +788,6 @@
+ ) -> dict:
+     """Execute a build123d script and produce a versioned STEP file with metrics.
+ 
+-    New projects use build123d. Existing CadQuery compatibility projects follow
+-    the runtime pinned in their agentcad.json.
+     Saved STEP versions issue typed geometry IDs by default.
+     Use inspect with report=True or entity_id to inspect the result without re-importing.
+     Reports/images are prepared on request; dry runs do not issue IDs.
+@@ -1473,12 +1471,11 @@
+     cwd: str | None = None,
+     build_dir: str | None = None,
+ ) -> dict:
+-    """Show build123d documentation, or explicit CadQuery compatibility docs.
++    """Show agentcad documentation.
+ 
+     Args:
+         section: Optional section name (quickstart, commands, helpers, patterns, etc).
+-        runtime: Optional runtime override. Pass ``cadquery`` to retrieve the
+-            same compatibility docs as ``agentcad docs --runtime cadquery``.
++        runtime: The CAD library that the docs are about, always build123d.
+         cwd: Optional source project directory for runtime-aware documentation.
+         build_dir: Optional artifact/history root, relative to the project root.
+             Overrides agentcad.toml for this call only.
+--- a/src/agentcad/occt8.py
++++ b/src/agentcad/occt8.py
+@@ -52,7 +52,10 @@
+ 
+ 
+ # The modules that change, and how. Each change happens right after the module's import.
+-CHANGES = {"OCP.OCP": restore, "agentcad.geometry_manifest": name_version}
++CHANGES = {"OCP.OCP": restore, "agentcad.geometry_manifest": name_version,
++           # If the machine has FriBidi, Pillow leaves the letters of a label to HarfBuzz, which moves some by a pixel.
++           # The native program always places them as Pillow does without FriBidi.
++           "PIL._imagingft": lambda font: setattr(font, "HAVE_RAQM", False)}
+ 
+ 
+ class _Finder(importlib.machinery.PathFinder):
+Only in b/src/agentcad/runners: __pycache__
+--- a/src/agentcad/runners/dispatch.py
++++ b/src/agentcad/runners/dispatch.py
+@@ -27,24 +27,19 @@
+ 
+ RuntimeName = Literal["cadquery", "build123d"]
+ 
+-_VALID_RUNTIMES: tuple[RuntimeName, ...] = ("cadquery", "build123d")
++_VALID_RUNTIMES: tuple[RuntimeName, ...] = ("build123d",)
+ DEFAULT_RUNTIME: RuntimeName = "build123d"
+ 
+ # The default `pip install agentcad` ships build123d only. CadQuery lives
+ # behind the `cadquery` extra, so a project or script that selects it on a
+ # default installation gets this one message everywhere (run, init, daemon,
+ # helpers) instead of a ModuleNotFoundError from whichever import fires first.
+-MISSING_CADQUERY_MESSAGE = (
+-    "CadQuery compatibility is not installed. Install it with "
+-    "`pip install \"agentcad[cadquery]\"` in the same environment as agentcad, "
+-    "then run `agentcad daemon restart` if a daemon is running."
+-)
++MISSING_CADQUERY_MESSAGE = "The script uses CadQuery, and agentcad supports only build123d."
+ 
+ # Offered alongside the missing-extra error on `run`, where porting is a
+ # real alternative to installing (it is not on `init`).
+ PORT_TO_BUILD123D_HINT = (
+-    "Without the extra, port the script to build123d: `agentcad docs runtimes` "
+-    "shows the same shape written both ways."
++    "Port the script to build123d: `agentcad docs runtimes` shows the same shape written both ways."
+ )
+ 
+ 
+@@ -152,11 +147,8 @@
+ 
+ def _declared_runtime(source: str) -> RuntimeName | None:
+     names = _referenced_runtimes(source)
+-    if len(names) > 1:
+-        raise ValueError(
+-            "runtime ambiguous: script references both cadquery and build123d. "
+-            "Remove one, or pass --runtime=<cadquery|build123d> to force a choice."
+-        )
++    if "cadquery" in names:
++        raise ValueError(MISSING_CADQUERY_MESSAGE)
+     return next(iter(names), None)
+ 
+ 
+@@ -223,22 +215,7 @@
+ 
+ def validate_project_source(source: str, runtime: RuntimeName) -> None:
+     """Reject references to another API without overriding the project pin."""
+-    other: RuntimeName = "cadquery" if runtime == "build123d" else "build123d"
+-    if other not in _referenced_runtimes(source):
+-        return
+-    message = (
+-        f"runtime mismatch: project uses {runtime}, but the script references {other}. "
+-        f"Remove the {other} imports and API usage, and use {runtime} throughout. "
+-        f"See `agentcad docs preamble --runtime {runtime}`. "
+-    )
+-    if other == "cadquery" and not runtime_available(other):
+-        message += f"If you intended to use {other}: {MISSING_CADQUERY_MESSAGE} Then "
+-    else:
+-        message += f"If you intended to use {other}, "
+-    message += (
+-        f"pass --runtime {other} for a one-off run, or update the runtime in agentcad.json."
+-    )
+-    raise ValueError(message)
++    _declared_runtime(source)
+ 
+ 
+ def resolve(

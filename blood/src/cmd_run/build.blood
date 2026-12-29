@@ -252,53 +252,27 @@ priv fn record_failure(run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tr
     respond(out, 1)
 }
 
-/// The runtime by precedence: `--runtime`, the project, the imports, build123d.
+/// The runtime is always build123d. This notes what chose it, and refuses a CadQuery script unless `--runtime` is there.
 priv fn select_runtime(mut run: cmd_run.Run, args: cmdline.Args, source: str) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cmd_run.Fail } {
-    let over = args.str("runtime")
-    let chosen = text_at(run.manifest, "runtime")
-    let project_: Option<str> = if chosen == "cadquery" || chosen == "build123d" { .Some(chosen.to_owned()) } else { .None }
-    if over is .Some(r) {
-        run.call.runtime = .Some(r.to_owned())
-        run.call.runtime_source = .Some("command")
+    let forced = args.str("runtime")
+    let from = if forced.is_some() { "command" } else if text_at(run.manifest, "runtime") == "build123d" { "project" } else { "detection" }
+    // An attempt of an earlier release, which `recover` runs again, can name CadQuery itself.
+    let refused = text.is(forced, "cadquery")
+    if forced.is_none() && cmd_run.script.names_cadquery(source) {
+        let request = json.obj([("source", .Str(text.copy(source))), ("detect", .Bool(true))])
+        let answer = cmd_run.script.ask(request, !args.flag("no_daemon") && run.request.is_none())?.result
+        if text_at(answer, "status") != "detected" { fail .Raise(text_at(answer, "exception").to_owned()) }
+        refused = answer.at("cadquery").truthy()
     }
-    let pinned = project_.clone()
-    if !cmd_run.script.needs_detection(source, over, seq.as_view(project_)) {
-        let (name, from): (str, str) = match (over, project_) {
-            (.Some(r), _) => (r.to_owned(), "command")
-            (.None, .Some(p)) => (p.clone(), "project")
-            (.None, .None) => ("build123d", "detection")
-        }
-        run.call.runtime = .Some(name)
+    if !refused || from == "project" {
+        run.call.runtime = .Some("build123d")
         run.call.runtime_source = .Some(from.clone())
-        return
     }
-    let request = json.obj([
-        ("source", .Str(text.copy(source))),
-        (
-            "detect",
-            json.obj([("override", json.of(over.cloned())), ("project_default", json.of(project_.clone()))]),
-        ),
-    ])
-    let answer = cmd_run.script.ask(request, !args.flag("no_daemon") && run.request.is_none())?.result
-    match text_at(answer, "status") {
-        "detected" => {
-            run.call.runtime = .Some(text_at(answer, "runtime").to_owned())
-            run.call.runtime_source = .Some(text_at(answer, "runtime_source").to_owned())
-        }
-        "runtime_error" => {
-            let from = text_at(answer, "runtime_source").to_owned()
-            // An explicit runtime that isn't installed is reported as such, before anything about the project.
-            // The runtime that the command or the project chose is reported with its refusal.
-            if from != "detection" {
-                run.call.runtime = if over.cloned() is .Some(first) { .Some(first) } else { pinned }
-                run.call.runtime_source = .Some(from.clone())
-            }
-            let payload = command_error(text_at(answer, "message").to_owned())
-            if over.is_none() { payload.set("runtime_source", .Str(from)) }
-            if answer.get("suggestion") is .Some(s) { payload.set("suggestion", s.to_owned()) }
-            fail respond(payload, 1)
-        }
-        _ => fail .Raise(text_at(answer, "exception").to_owned())
+    if refused {
+        let payload = command_error(cmd_run.text.CADQUERY.clone())
+        payload.set("runtime_source", .Str(from.clone()))
+        payload.set("suggestion", .Str(cmd_run.text.PORT_TO_BUILD123D.clone()))
+        fail respond(payload, 1)
     }
 }
 

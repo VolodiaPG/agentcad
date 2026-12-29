@@ -36,16 +36,3 @@ pub fn prefix(program: str) -> Option<str> needs { host.C, std.sys.Fs } {
     let .Ok((_, shown)) = host.capture(command(program, "import os; print(os.path.realpath(sys.prefix))"), []) else { return .None }
     .Some(text.lossy(shown).trim_view().to_owned())
 }
-
-/// Whether scripts can use CadQuery, an optional package.
-pub fn has_cadquery() -> bool needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let program = interpreter() ?? "python3"
-    let lib = paths.beside(paths.parent(program) ?? "", "lib")
-    for version in ["python3.10", "python3.11", "python3.12"] {
-        if files.is_dir(paths.join(paths.join(lib, version), "site-packages/cadquery")) { return true }
-    }
-    // Its packages can be elsewhere.
-    match host.capture(command(program, "import importlib.util; print(importlib.util.find_spec('cadquery') is not None)"), []) { .Ok((_, shown)) => text.lossy(shown).trim_view() == "True", .Err(_) => false }
-}
-
-pub const NO_CADQUERY: str = "CadQuery compatibility is not installed. Install it with `pip install \"agentcad[cadquery]\"` in the same environment as agentcad, then run `agentcad daemon restart` if a daemon is running."

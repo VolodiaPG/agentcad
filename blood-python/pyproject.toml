@@ -1,0 +1,25 @@
+# The Python that runs the CAD scripts of the native program, with the versions of uv.lock.
+#
+#   uv sync --project blood-python     makes it in blood-python/.venv
+#
+# It is not in blood/, because Blood accepts no symbolic links there, and such a folder has some.
+# After a change here or in the pyproject.toml of the package, run: uv lock --project blood-python
+[project]
+name = "agentcad-scripts"
+version = "0"
+requires-python = "==3.12.*"
+dependencies = ["agentcad", "build123d==0.14.0"]
+
+[dependency-groups]
+# What the comparison in blood/parity needs too
+reference = ["agentcad[mcp]", "trimesh", "vtk"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'", "sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# The package asks for build123d 0.10, which needs OpenCascade 7.8. build123d 0.14 brings OpenCascade 8 as
+# cadquery-ocp-novtk, and cadquery-ocp has the same folder, so it can't be installed too.
+override-dependencies = ["build123d==0.14.0", "ocp-gordon>=0.3.1,<0.4", "cadquery-ocp; sys_platform == 'never'"]
+
+[tool.uv.sources]
+agentcad = { path = "..", editable = true }

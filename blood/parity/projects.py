@@ -15,8 +15,7 @@ show_object(part)
 
 
 def agentcad(folder, *argv, check=True):
-    env = {**os.environ, "AGENTCAD_DAEMON": "1", "BROWSER": "true", "HOME": str(folder.parent / "home"),
-           "PYTHONPATH": str(Path(__file__).resolve().parent.parent.parent / "src")}
+    env = {**os.environ, "AGENTCAD_DAEMON": "1", "BROWSER": "true", "HOME": str(folder.parent / "home")}
     done = subprocess.run([sys.executable, "-m", "agentcad", *argv], cwd=folder, env=env, capture_output=True, text=True)
     if check and done.returncode: raise SystemExit(f"setup failed: agentcad {' '.join(argv)}\n{done.stdout}\n{done.stderr}")
     return done
@@ -28,7 +27,11 @@ def empty(folder): pass
 def fresh(folder): agentcad(folder, "init", "--name", "demo")
 
 
-def cadquery(folder): agentcad(folder, "init", "--name", "demo", "--runtime", "cadquery")
+def cadquery(folder):
+    """A project that an earlier release made for CadQuery."""
+    fresh(folder)
+    manifest = folder / "agentcad.json"
+    manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "runtime": "cadquery"}, indent=2) + "\n")
 
 
 def built(folder):
@@ -285,8 +288,7 @@ def commented(folder):
             "for text in ('draft one', 'draft two'):\n"
             "    create_comment('.', {'text': text, 'anchor': {'kind': 'view'}, 'source_version': 2,"
             " 'screenshot': 'data:image/png;base64,aGVsbG8='})\n")
-    subprocess.run([sys.executable, "-c", code], cwd=folder, check=True,
-                   env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent.parent / "src")})
+    subprocess.run([sys.executable, "-c", code], cwd=folder, check=True)
     return values
 
 
@@ -566,6 +568,8 @@ RUN_SCRIPTS = {
     "vec.py": "show_object(Box(1, 1, 1).translated((1, 2, 3)))\n",
     "noisy.py": "import sys, warnings\nprint('hello')\nprint('x' * 5000)\nwarnings.warn('careful')\nsys.stderr.write('note\\n')\nshow_object(Box(2, 3, 4))\n",
     "cq.py": "import cadquery as cq\nshow_object(cq.Workplane('XY').box(10, 10, 5))\n",
+    "bare_cq.py": "# 45° chamfer\nshow_object(cq.Workplane('XY').box(10, 10, 5))\n",
+    "not_cq.py": "cq = 5  # not cadquery\nshow_object(Box(cq, cq, cq))\n",
     "both.py": "import cadquery as cq\nfrom build123d import Box\nshow_object(Box(1, 1, 1))\n",
     "sketch.py": "with BuildSketch() as s:\n    Rectangle(20, 10)\nshow_regions(s.sketch)\n",
     "maps.py": (
@@ -584,6 +588,14 @@ RUN_SCRIPTS = {
 
 def unmade(folder):
     (folder / "part.py").write_text(RUN_SCRIPTS["part.py"])
+
+
+def unmade_cadquery(folder):
+    """A CadQuery script in a project whose agentcad.json names no runtime."""
+    fresh(folder)
+    manifest = folder / "agentcad.json"
+    manifest.write_text(json.dumps({k: v for k, v in json.loads(manifest.read_text()).items() if k != "runtime"}, indent=2) + "\n")
+    (folder / "cq.py").write_text(RUN_SCRIPTS["cq.py"])
 
 
 def unmade_text(folder):
@@ -624,4 +636,4 @@ def core_only(folder):
 
 def cadquery_project(folder):
     cadquery(folder)
-    (folder / "cq.py").write_text("import cadquery as cq\nshow_object(cq.Workplane('XY').box(10, 10, 5))\n")
+    for name in ("cq.py", "part.py"): (folder / name).write_text(RUN_SCRIPTS[name])

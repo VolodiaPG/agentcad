@@ -24,11 +24,10 @@ priv fn fill(template: str, values: [(str, str)]) -> str {
     out
 }
 
-pub fn edit(version_dir: str, original: str, label: str, runtime: str, build_dir: Option<view str>, geometry_manifest: bool) -> str {
+pub fn edit(version_dir: str, original: str, label: str, build_dir: Option<view str>, geometry_manifest: bool) -> str {
     let step = json.Json.Str("${version_dir}/output.step").dumps()
-    let template = if runtime == "cadquery" { cmd_import.scaffold.texts.SCAFFOLD_CADQUERY_TXT } else { cmd_import.scaffold.texts.SCAFFOLD_BUILD123D_TXT }
-    let source = fill(template, [("@STEP@", step.clone()), ("@LABEL@", text.copy(label)), ("@ORIGINAL@", text.copy(original))])
-    if runtime != "cadquery" && geometry_manifest {
+    let source = fill(cmd_import.scaffold.texts.SCAFFOLD_TXT, [("@STEP@", step.clone()), ("@LABEL@", text.copy(label)), ("@ORIGINAL@", text.copy(original))])
+    if geometry_manifest {
         let name = geom_step.name(version_dir)
         let token = (text.first_part(name, "_") ?? "").to_owned()
         let lookup = "# Typed IDs are bound to this baseline's geometry_manifest.json.\n# Inspect IDs, images and code selectors refer to this saved baseline.\n# Look up one record: agentcad inspect ${shlex.quote("${version_dir}/output.step")} --id face_${token}_1\n# Select it with geometry.pick_face('face_v...') or geometry.pick_edge('edge_v...').\n# Selectors address the original baseline; inspect each newly saved version.\n\n# --- Edit here"

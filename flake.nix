@@ -23,9 +23,9 @@
   outputs = { nixpkgs, pyproject-nix, uv2nix, pyproject-build-systems, ... }:
     let
       inherit (nixpkgs) lib;
-      # The systems that have a wheel of cadquery-ocp 7.8, a compiler of Blood and a current nixpkgs
+      # The systems that have a wheel of OpenCascade, a compiler of Blood and a current nixpkgs
       systems = [ "aarch64-darwin" "x86_64-linux" ];
-      workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./.; };
+      workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./blood-python; };
 
       package = pkgs:
         let
@@ -34,42 +34,23 @@
             (lib.composeManyExtensions [
               pyproject-build-systems.overlays.wheel
               (workspace.mkPyprojectOverlay { sourcePreference = "wheel"; })
-              # OCP looks for the libraries of VTK in the folder beside its own, and in Nix each package has its own folder.
-              (final: prev: {
-                cadquery-ocp = prev.cadquery-ocp.overrideAttrs (old:
-                  let packages = "${final.vtk}/${python.sitePackages}"; in
-                  if pkgs.stdenv.hostPlatform.isDarwin then {
-                    # a changed library needs a new signature
-                    nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.darwin.sigtool ];
-                    postFixup = ''
-                      library=$(echo $out/${python.sitePackages}/OCP/OCP.*.so)
-                      install_name_tool -add_rpath ${packages}/vtkmodules/.dylibs $library
-                      codesign -f -s - $library
-                    '';
-                  } else {
-                    preFixup = "addAutoPatchelfSearchPath ${packages}";
-                  });
-              })
             ]);
-          # agentcad with its Python commands, and a Python that has agentcad and build123d. Nobody can add an extra to it
-          # later, so it has `mcp`, which includes what `cloud` needs.
-          environment = pythonSet.mkVirtualEnv "agentcad" { agentcad = [ "mcp" ]; };
+          # The Python that runs the scripts
+          environment = pythonSet.mkVirtualEnv "agentcad-scripts" workspace.deps.default;
           native = pkgs.callPackage ./blood/package.nix {
             inherit (pkgs.darwin) sigtool;
             inherit (pythonSet) pillow;
             python3 = python;
           };
         in
-        pkgs.symlinkJoin {
-          name = "agentcad";
-          paths = [ environment ];
+        pkgs.runCommand "agentcad" {
           nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
-          postBuild = ''
-            rm $out/bin/agentcad
-            makeWrapper ${native}/bin/agentcad $out/bin/agentcad --set AGENTCAD_PYTHON ${environment}/bin/python
-          '';
           passthru = { inherit native environment; };
-        };
+        } ''
+          for program in agentcad agentcad_mcp; do
+            makeWrapper ${native}/bin/$program $out/bin/$program --set AGENTCAD_PYTHON ${environment}/bin/python
+          done
+        '';
     in
     {
       packages = lib.genAttrs systems (system: { default = package nixpkgs.legacyPackages.${system}; });

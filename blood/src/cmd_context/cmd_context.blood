@@ -19,7 +19,7 @@ priv fn installed_fingerprint(text_: str) -> Option<view str> {
     .None
 }
 
-priv fn instructions_status(root: str, runtime: str) -> json.Json needs { std.sys.Fs } {
+priv fn instructions_status(root: str) -> json.Json needs { std.sys.Fs } {
     let files_: Vec<(str, json.Json)> = []
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let .Some(data) = (try files.read(paths.join(root, name))).ok() else { continue }
@@ -30,18 +30,18 @@ priv fn instructions_status(root: str, runtime: str) -> json.Json needs { std.sy
         if !text_.contains("<!-- agentcad:start -->") { continue }
         files_.push((
             name.clone(),
-            .Str(if seq.is(installed_fingerprint(text_), texts.fingerprint(runtime)) { "current" } else { "stale" }),
+            .Str(if seq.is(installed_fingerprint(text_), texts.fingerprint()) { "current" } else { "stale" }),
         ))
     }
     let state = if files_.is_empty() { "missing" } else if (seq.any(files_, { pair => text.is(pair.1.str(), "current") })) { "current" } else { "stale" }
     json.obj([("state", .Str(state.clone())), ("files", .Obj(files_))])
 }
 
-priv fn skill_status(root: str, runtime: str) -> json.Json needs { std.sys.Fs } {
+priv fn skill_status(root: str) -> json.Json needs { std.sys.Fs } {
     let path = paths.join(root, ".claude/skills/agentcad/SKILL.md")
     let state = match (try files.read(path)) {
         .Err(_) => "missing"
-        .Ok(data) => if text.is(text.utf8(data), texts.skill(runtime)) { "current" } else { "stale" }
+        .Ok(data) => if text.is(text.utf8(data), texts.skill()) { "current" } else { "stale" }
     }
     json.obj([("state", .Str(state.clone())), ("path", .Str(path.clone()))])
 }
@@ -205,9 +205,8 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys
     let manifest = changes_core.experimental.manifest(mut ctx, opted_in)?
     let root = ctx.layout.build_root.clone()
     let versions_ = if manifest.get("versions") is .Some(v) { v.items().to_vec() } else { [] }
-    let runtime = ((if manifest.get("runtime") is .Some(r) && r.truthy() { r.str() } else { Option<view str>.None }) ?? "build123d").to_owned()
-    let instructions = instructions_status(ctx.layout.project_root, runtime)
-    let skill = skill_status(ctx.layout.project_root, runtime)
+    let instructions = instructions_status(ctx.layout.project_root)
+    let skill = skill_status(ctx.layout.project_root)
     let option = if ctx.layout.configured() { " --build-dir ${shlex.quote(root.clone())}" } else { "" }
     let actions: Vec<str> = []
     if run_state(instructions) != "current" {
@@ -242,7 +241,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys
         ("recovery", recovery_summary(root, manifest)),
         (
             "agent_setup",
-            json.obj([("guide_fingerprint", .Str(texts.fingerprint(runtime))), ("instructions", instructions), ("skill", skill)]),
+            json.obj([("guide_fingerprint", .Str(texts.fingerprint())), ("instructions", instructions), ("skill", skill)]),
         ),
     ])
     let reviews_ = reviews.review_summary(root) catch { e => fail changes_core.experimental.stop(mut ctx, e, opted_in) }

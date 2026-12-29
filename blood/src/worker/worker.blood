@@ -52,7 +52,7 @@ priv fn exchange(file: i32, request: json.Json) -> Result<json.Json, str> needs 
 }
 
 priv fn fresh_process(program: str, request: json.Json) -> Result<json.Json, str> needs { host.C } {
-    let words = python.command(program, "from agentcad.script_worker import main; main()")
+    let words = python.command(program, "from agentcad import occt8; from agentcad.script_worker import main; main()")
     match host.capture(words, request.dumps()) {
         .Err(code) => .Err("Cannot start $program: ${files.message(code)} (os error $code)")
         .Ok((status, answer)) => match json.parse(text.lossy(answer)) {

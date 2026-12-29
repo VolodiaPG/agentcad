@@ -43,7 +43,7 @@ def flow(program, root):
     servers = {mode: fake.serve(mode, requests.append) for mode in ("ok", "echo", "http401", "http422", "http500", "redirect", "http402", "cut")}
     urls = {mode: "http://127.0.0.1:%d" % s.server_port for mode, s in servers.items()}
     state = home / ".config" / "agentcad" / "account.json"
-    base = {"HOME": str(home), "PATH": os.environ["PATH"], "BROWSER": "true", "PYTHONPATH": str(HERE.parent.parent / "src"),
+    base = {"HOME": str(home), "PATH": os.environ["PATH"], "BROWSER": "true",
             "AGENTCAD_ACCOUNT_URL": urls["ok"], "AGENTCAD_PYTHON": sys.executable}
 
     def run(*argv, **env):

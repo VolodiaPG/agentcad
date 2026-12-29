@@ -215,14 +215,23 @@ def life(first, second):
     return out
 
 
+# Python runs a module of this name at its start.
+BROKEN = """import sys
+class Broken:
+    @staticmethod
+    def find_spec(name, path=None, target=None):
+        if name == "build123d": raise SystemError("broken on purpose")
+sys.meta_path.insert(0, Broken)
+"""
+
+
 def broken():
     """A daemon that ends while it starts: both programs show its last words."""
     out = []
     for program in (PYTHON, [str(NATIVE)]):
         folder = Path(tempfile.gettempdir()).resolve() / f"acd-{os.getpid()}-broken"; folder.mkdir(mode=0o700); (folder / "home").mkdir()
-        bad = folder / "bad" / "build123d"; bad.mkdir(parents=True); (bad / "__init__.py").write_text("raise SystemError('broken on purpose')")
-        path = str(bad.parent) + os.pathsep + environment(folder, {})["PYTHONPATH"]
-        out.append((*call(program, folder, "start", {"PYTHONPATH": path}), left(folder)))
+        bad = folder / "bad"; bad.mkdir(); (bad / "sitecustomize.py").write_text(BROKEN)
+        out.append((*call(program, folder, "start", {"PYTHONPATH": str(bad)}), left(folder)))
         shutil.rmtree(folder)
     return out
 

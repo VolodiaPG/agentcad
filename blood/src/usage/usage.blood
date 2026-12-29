@@ -186,7 +186,7 @@ priv fn refusal(param: json.Json, fact: Option<view json.Json>, key: str, word: 
             let choices = list(param, "choices")
             if (seq.any(choices, { c => c == word })) { return .None }
             let shown: Vec<str> = [usage.py.repr(c) for c in choices]
-            .Some("${usage.py.repr(word)} is not one of ${text.join(shown, ", ")}.")
+            .Some("${usage.py.repr(word)} is not ${if shown.len() == 1 { "" } else { "one of " }}${text.join(shown, ", ")}.")
         }
         "path" => {
             if (try files.stat(word)) is .Ok(found) {
@@ -573,19 +573,7 @@ priv fn recover_run(spec: json.Json, argv: [str], move label: Option<str>, mut o
     }
     if (text.is(seq.as_view(invalid), "--runtime")
         && kind == "invalid_value") {
-        let build_dir: Option<str> = .None
-        for i in 0..kept.len() {
-            if kept[i] == "--build-dir" && i + 1 < kept.len() { build_dir = .Some(kept[i + 1].clone()) } else if text.strip_prefix(kept[i], "--build-dir=") is .Some(v) { build_dir = .Some(v.to_owned()) }
-        }
-        let configured: Option<str> = if (try project.layout.resolve(seq.as_view(build_dir), .None)) is .Ok(layout) && (try layout.read_manifest(false)) is .Ok(m) {
-            m.str_at("runtime").cloned()
-        } else { .None }
-        message.push(" --runtime names the CAD library, not the language; scripts are always Python. Omit it to use the project runtime.")
-        match (seq.as_view(configured)) {
-            .Some("build123d") => message.push(" This project uses build123d (--runtime build123d).")
-            .Some("cadquery") => message.push(" This project uses cadquery (--runtime cadquery).")
-            _ => message.push(" Unpinned projects detect source syntax, then default to build123d; supported runtimes are build123d and cadquery.")
-        }
+        message.push(" --runtime names the CAD library, not the language; scripts are always Python. Omit it. The only runtime is build123d.")
     } else if (kind == "unknown_option"
         && (if invalid is .Some(s) { seq.any(SCRIPT_SPELLINGS, { o => o == s }) } else { false })) { message.push(" The script path is the positional argument after `run`, not an option.") } else if kind == "usage_error" && message.starts_with("Got unexpected extra argument") { message.push(" `run` takes exactly one script path.") }
     let command: Vec<str> = ["agentcad", "run", script ?? "SCRIPT"]

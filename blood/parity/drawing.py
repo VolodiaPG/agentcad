@@ -13,7 +13,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parent.parent / "src"))
 PROGRAM = os.environ.get("AGENTCAD_PROBES", str(HERE.parent / "build" / "bin" / "probes"))
 from images import pixels
 from PIL import Image, ImageChops

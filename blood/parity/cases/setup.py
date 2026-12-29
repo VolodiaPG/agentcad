@@ -1,8 +1,6 @@
 from projects import (brep_input, broken, broken_cadquery, built, cad_inputs, cadquery, configured, configured_empty, empty, fresh,
                       guide_folder, in_the_way, latin1, latin1_only, noted, notes_only, only_claude, parent_project)
 
-NO_CADQUERY = ('CadQuery compatibility is not installed. Install it with `pip install "agentcad[cadquery]"` in the same environment as agentcad, '
-               "then run `agentcad daemon restart` if a daemon is running.")
 CASES = []
 for label, setup in (("empty", empty), ("fresh", fresh), ("cadquery", cadquery), ("configured", configured), ("noted", noted),
                      ("notes", notes_only), ("claude", only_claude), ("broken", broken), ("damaged", broken_cadquery),
@@ -31,9 +29,6 @@ CASES += [
     # Python also reads the encoding of the locale here.
     {"name": "init-latin1-locale", "setup": latin1_only, "argv": ["init"], "env": {"LC_ALL": "en_US.ISO8859-1"},
      "native": {"exit": 1, "status": "error", "reason": "instructions_encoding_error"}},
-    # The Python of the cases has CadQuery, and this one has not.
-    {"name": "init-cadquery-missing", "setup": empty, "argv": ["init", "--runtime", "cadquery"], "env": {"AGENTCAD_PYTHON": "/usr/bin/false"},
-     "native": {"exit": 1, "status": "error", "message": NO_CADQUERY}},
     {"name": "install-latin1", "setup": latin1, "argv": ["instructions", "install"]},
     {"name": "install-latin1-agents", "setup": latin1, "argv": ["instructions", "install", "--target", "agents"]},
     # Python stops with a traceback when a guide file cannot be written.

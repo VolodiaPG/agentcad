@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from projects import agentcad, retained
+from projects import agentcad, cadquery, retained
 
 REPO = Path(__file__).resolve().parents[3]
 FIXTURES = REPO / "tests" / "fixtures"
@@ -61,7 +61,7 @@ def ready(folder):
 
 
 def cq(folder):
-    agentcad(folder, "init", "--name", "demo", "--runtime", "cadquery", "--no-agent-setup")
+    cadquery(folder)
     inputs(folder)
 
 
@@ -87,7 +87,7 @@ def old_key(folder):
     """A key that was saved while inspection was not on by default."""
     ready(folder)
     subprocess.run([sys.executable, "-c", OLD], cwd=folder, check=True, capture_output=True, env={**os.environ, "AGENTCAD_DAEMON": "1", "BROWSER": "true",
-                   "HOME": str(folder.parent / "home"), "PYTHONPATH": str(REPO / "src")})
+                   "HOME": str(folder.parent / "home")})
 
 
 def old_damaged(folder):
@@ -156,8 +156,6 @@ CASES += [
          native={"exit": 2, "error_kind": "usage_error", "message": "Choose --inspection-background or --inspection-wait-timeout."}),
     case("no-file", ready, native={"exit": 2, "error_kind": "missing_parameter", "message": "Missing argument 'FILE'."}),
     case("no-option", ready, "x.step", "--nope", native={"exit": 2, "error_kind": "unknown_option", "invalid_option": "--nope"}),
-    # The Python of the cases has CadQuery, and this one has not.
-    case("cadquery-missing", bare, "closed_box.step", "--init", "--runtime", "cadquery", env={"AGENTCAD_PYTHON": "/usr/bin/false"}, native={"exit": 1, "status": "error"}),
     case("configured", configured, "closed_box.step", Q),
     case("configured-below", configured, "../closed_box.step", Q, cwd="sub"),
     case("configured-bad", configured, "../absent.step", cwd="sub"),

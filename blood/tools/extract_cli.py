@@ -3,7 +3,7 @@
 The native CLI parses arguments and prints help from this file, so both programs accept the same
 command lines. Run it again after a change to the Python CLI:
 
-    python blood/tools/extract_cli.py
+    PYTHON blood/tools/extract_cli.py     where PYTHON is the one that parity/reference.sh makes
 """
 import json
 import os

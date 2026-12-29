@@ -1,16 +1,17 @@
 #!/bin/bash
-# Makes the Python that all.sh compares with: reference.sh FOLDER
+# Makes the Python that all.sh compares with: reference.sh FOLDER. It needs uv.
 #
-#   PYTHON   a Python 3.12 (default: python3.12)
-#
-# It has the version of OpenCascade that the native program contains. The Python package itself asks for an older one, and
-# the two make slightly different triangles. occt8.py lets the package run on the newer one.
+# It holds build123d and a copy of the Python package, changed as reference.patch says. After a change to src/agentcad,
+# the patch or blood-python/uv.lock, run this again on the same folder.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
-"${PYTHON:-python3.12}" -m venv "$1"
-"$1/bin/pip" install --quiet --disable-pip-version-check --no-deps -r "$here/reference.txt"
-# The agentcad of this checkout. Its answers hold the version that pip notes.
-"$1/bin/pip" install --quiet --disable-pip-version-check --no-deps -e "$here/../.."
-site=$("$1/bin/python" -c 'import site; print(site.getsitepackages()[0])')
-cp "$here/occt8.py" "$site/agentcad_occt8.py"
-echo 'import agentcad_occt8' > "$site/agentcad_occt8.pth"
+repository=$(cd "$(dirname "$0")/../.." && pwd)
+mkdir -p "$1"
+folder=$(cd "$1" && pwd)
+UV_PROJECT_ENVIRONMENT=$folder uv sync --quiet --project "$repository/blood-python" --frozen --group reference --no-install-package agentcad
+copy=$(mktemp -d)
+trap 'rm -r "$copy"' EXIT
+tar cf - -C "$repository" --exclude __pycache__ pyproject.toml setup.py MANIFEST.in README.md src/agentcad blood/data | tar xf - -C "$copy"
+patch --silent -p1 -d "$copy" < "$repository/blood/parity/reference.patch"
+uv pip install --quiet --python "$folder/bin/python" --no-deps --reinstall "$copy"
+# The comparisons use OpenCascade directly too, by the names of version 7.
+echo 'import agentcad.occt8' > "$("$folder/bin/python" -c 'import site; print(site.getsitepackages()[0])')/agentcad_occt8.pth"

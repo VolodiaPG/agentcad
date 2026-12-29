@@ -1,6 +1,6 @@
-# The native program for Nix, for Macs with Apple silicon and x86_64 Linux. ../flake.nix adds the Python package to it.
+# The native program for Nix, for Macs with Apple silicon and x86_64 Linux. ../flake.nix adds the Python that runs the scripts.
 #
-#   bin/agentcad, bin/libagentcad_kernel.*   what build.sh makes
+#   bin/agentcad, bin/agentcad_mcp, bin/libagentcad_kernel.*   what build.sh makes
 #   pillow                                   the libraries that draw the labels. The kernel looks for them there.
 { lib, stdenv, fetchurl, cmake, ninja, perl, python3, curl, pillow
 , sigtool, apple-sdk_26 # only for macOS
@@ -84,13 +84,13 @@ stdenv.mkDerivation {
   buildPhase = ''
     export HOME=$TMPDIR # the compiler keeps its cache there
     mkdir build
-    PYTHONPATH=${pillow}/${python3.sitePackages} bash build.sh agentcad
+    PYTHONPATH=${pillow}/${python3.sitePackages} bash build.sh agentcad agentcad_mcp
   '';
   installPhase = ''
-    install -D -t $out/bin build/bin/agentcad build/bin/libagentcad_kernel.*
+    install -D -t $out/bin build/bin/agentcad build/bin/agentcad_mcp build/bin/libagentcad_kernel.*
     cp -r build/pillow $out/pillow
   '' + lib.optionalString (!isDarwin) ''
-    patchelf --add-rpath ${lib.getLib curl}/lib $out/bin/agentcad # the program loads libcurl when it needs it
+    patchelf --add-rpath ${lib.getLib curl}/lib $out/bin/agentcad $out/bin/agentcad_mcp # they load libcurl when they need it
   '';
   dontFixup = true; # on macOS both files are signed
   doInstallCheck = true;

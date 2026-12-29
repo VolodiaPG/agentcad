@@ -5,9 +5,8 @@ from agentcad.commands.docs import get_sections
 from projects import broken, broken_cadquery, cadquery, configured, configured_empty, empty, fresh, parent_project
 
 CASES = []
-for runtime, setup in (("build123d", fresh), ("cadquery", cadquery)):
-    for section in get_sections(runtime):
-        CASES.append({"name": f"{runtime}-{section}", "setup": setup, "argv": ["docs", section]})
+for section in get_sections("build123d"):
+    CASES.append({"name": f"section-{section}", "setup": fresh, "argv": ["docs", section]})
 CASES += [
     {"name": "empty", "setup": empty, "argv": ["docs"]},
     {"name": "fresh", "setup": fresh, "argv": ["docs"]},
@@ -18,7 +17,7 @@ CASES += [
     {"name": "parent", "setup": parent_project, "argv": ["docs", "preamble"], "cwd": "below"},
     {"name": "override", "setup": cadquery, "argv": ["docs", "--runtime", "build123d"]},
     {"name": "override-equals", "setup": fresh, "argv": ["docs", "--runtime=cadquery", "quickstart"]},
-    {"name": "no-cadquery-examples", "setup": cadquery, "argv": ["docs", "examples"]},
+    {"name": "no-cadquery", "setup": cadquery, "argv": ["docs", "cadquery"]},
     {"name": "unknown", "setup": empty, "argv": ["docs", "nope"]},
     {"name": "unknown-quote", "setup": cadquery, "argv": ["docs", "it's é"]},
     {"name": "empty-section", "setup": fresh, "argv": ["docs", ""]},

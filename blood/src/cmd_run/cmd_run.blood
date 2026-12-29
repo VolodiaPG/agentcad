@@ -378,16 +378,6 @@ priv fn build(mut ctx: project.Ctx, mut call: cmd_run.reply.Invocation, args: cm
     let script = call.script.clone()
     let output = call.label.clone()
     call.recovery = cmd_run.reply.retry_command(call, args, .Some(script), [], [("label", .Some(output.clone() ?? "LABEL"))])
-    if text.is(args.str("runtime"), "cadquery") && !python.has_cadquery() {
-        call.runtime = .Some("cadquery")
-        call.runtime_source = .Some("command")
-        fail refused(mut ctx, call, started_ns, json.obj([
-            ("command", .Str("run")),
-            ("status", .Str("error")),
-            ("message", .Str(python.NO_CADQUERY.clone())),
-            ("suggestion", .Str("Without the extra, port the script to build123d: `agentcad docs runtimes` shows the same shape written both ways.")),
-        ]))
-    }
     if !ctx.layout.configured() && !files.exists(ctx.layout.manifest_path()) { fail refused(mut ctx, call, started_ns, project.no_manifest("run")) }
     let manifest = ctx.manifest()?
     let change: Option<changes_core.retention.Change> = .None

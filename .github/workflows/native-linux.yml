@@ -3,7 +3,7 @@ name: Native program on Linux
 on:
   workflow_dispatch:
   pull_request:
-    paths: &paths [blood/**, src/agentcad/**, flake.nix, flake.lock, uv.lock, pyproject.toml, .github/workflows/native-linux.yml]
+    paths: &paths [blood/**, blood-python/**, src/agentcad/**, flake.nix, flake.lock, pyproject.toml, .github/workflows/native-linux.yml]
   push:
     paths: *paths
 
@@ -23,8 +23,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: blood/parity/reference.txt
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: blood-python/uv.lock
 
       - name: Install the tools and libraries of blood/README.md
         run: |
@@ -139,3 +142,5 @@ jobs:
           try run box.py --label first
           try render v1_first/output.step --view iso
           try export v1_first/output.step --format stl,glb
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}' |
+            "$package/bin/agentcad_mcp" | jq -e '.result.serverInfo.name == "agentcad"'

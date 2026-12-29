@@ -53,7 +53,7 @@ def environment(home, extra):
     # `true` stands for the browser. Without it, `import` and `diff --visual` open their page in a real one.
     env.update(HOME=str(home), AGENTCAD_DAEMON="1", AGENTCAD_PYTHON=sys.executable, COLUMNS="80", BROWSER="true",
                # Python draws in software, so only that gives equal pixels. images.py also checks the GPU's.
-               AGENTCAD_SOFTWARE_RENDERING="1", PYTHONPATH=str(HERE.parent.parent / "src"))
+               AGENTCAD_SOFTWARE_RENDERING="1")
     env.update(extra or {})
     return env
 

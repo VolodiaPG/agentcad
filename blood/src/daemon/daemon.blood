@@ -143,7 +143,6 @@ priv fn status_of(place: daemon.state.Place, preserve: bool) -> json.Json needs 
         ])
     }
     let out = json.obj([("running", .Bool(true)), ("pid", number(pid)), ("identity_verified", .Bool(owner.instance.is_some()))])
-    if pong.get("cadquery_available") is .Some(found) { out.set("cadquery_available", .Bool(found.truthy())) }
     if pong.some("version") is .Some(version) {
         let running = version.str() ?? ""
         let installed = texts.version()
@@ -342,7 +341,7 @@ priv fn start_owned(place: daemon.state.Place, program: str, lease: daemon.state
     if status.at("running").truthy() { return not_started(status, "Daemon already running") }
     daemon.state.remove(place.socket)?
     daemon.state.remove(place.pid)?
-    let words = python.command(program, "from agentcad.daemon import _main; _main()")
+    let words = python.command(program, "from agentcad import occt8; from agentcad.daemon import _main; _main()")
     for word in ["--socket", place.socket.clone(), "--pid", place.pid.clone(), "--lease-fd", "${lease.number()}"] { words.push(word.clone()) }
     let pipe: i32 = -1
     let pid = host.C.daemon_start(host.packed(words), words.len(), lease.number(), mut pipe)
@@ -372,7 +371,7 @@ priv fn start_owned(place: daemon.state.Place, program: str, lease: daemon.state
     let message = if ended {
         if words is .Some(line) { "Daemon failed to start: ${line}" } else { "Daemon failed to start" }
     } else {
-        let slow = "Daemon did not confirm a matching startup identity within ${START_MS / 1000}s — OCP/CadQuery cold import may be unusually slow on this machine. Try `agentcad daemon start` again (the import should be cached now), or increase the timeout."
+        let slow = "Daemon did not confirm a matching startup identity within ${START_MS / 1000}s — The first import of build123d may be unusually slow on this machine. Try `agentcad daemon start` again (the import should be cached now), or increase the timeout."
         if words is .Some(line) { "${slow} Subprocess stderr: ${line}" } else { slow }
     }
     daemon.state.remove(place.socket)?

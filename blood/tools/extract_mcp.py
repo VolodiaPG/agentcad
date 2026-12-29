@@ -1,6 +1,6 @@
 """Writes data/mcp.texts/server.json and image_viewer.html from the Python server. Run it when the server changes.
 
-    python blood/tools/extract_mcp.py
+    PYTHON blood/tools/extract_mcp.py     where PYTHON is the one that parity/reference.sh makes
 """
 import asyncio
 import json

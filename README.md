@@ -61,11 +61,13 @@ shown above. For a project-local guide, run `agentcad skill install` instead.
 
 ### Install with Nix
 
-`flake.nix` builds this checkout. `nix build` puts `bin/agentcad`, and a `bin/python` that has agentcad and build123d, in
-`./result`. It works on Macs with Apple silicon and on x86_64 Linux. `agentcad` is the
-[native program](blood/README.md) there. The first build compiles OpenCascade, which can take half an hour.
+`flake.nix` builds the [native program](blood/README.md) of this checkout. `nix build` puts `bin/agentcad` and its MCP
+server, `bin/agentcad_mcp`, in `./result`. It works on Macs with Apple silicon and on x86_64 Linux. The first build
+compiles OpenCascade, which can take half an hour.
 
-The Python packages come from `uv.lock`. After you change the dependencies in `pyproject.toml`, run `uv lock`.
+The native program runs only build123d scripts, with build123d 0.14, and does not support CadQuery. The Python packages
+for the scripts come from `blood-python/uv.lock`. After you change the dependencies in `blood-python/pyproject.toml` or in
+`pyproject.toml`, run `uv lock --project blood-python`.
 
 ### Keep generated files in a build directory
 

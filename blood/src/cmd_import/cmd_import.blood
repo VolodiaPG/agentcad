@@ -380,8 +380,7 @@ priv fn import(mut call: Call, move source: str) needs { compare.Watch, host.C, 
                 ),
             ])
         }
-        if text.is(runtime, "cadquery") && !python.has_cadquery() { fail call.fail_([("status", .Str("error")), ("message", .Str(python.NO_CADQUERY.clone()))]) }
-        cmd_setup.bootstrap(call.ctx.layout, runtime) catch { e => fail Fail.from_error(e) }
+        cmd_setup.bootstrap(call.ctx.layout) catch { e => fail Fail.from_error(e) }
     }
     let manifest = call.ctx.layout.read_manifest(false) catch { e => fail Fail.from_fault(e) }
     let versions_ = manifest.at("versions").items().to_vec()
@@ -669,9 +668,6 @@ priv fn finish(mut call: Call, mut life: build_core.Lifecycle, move built: Built
         put(mut life, .Some("outputs"), "geometry_manifest", .Str(finish_inside(dir_name, "geometry_manifest.json")))?
         put(mut life, .None, "geometry_manifest", geom_manifest.summary(layout.response_path(step), data))?
     }
-    let recorded = call.ctx.layout.read_manifest(false) catch { e => fail Fail.from_fault(e) }
-    let project_runtime = (recorded.at("runtime").str() ?? "").to_owned()
-    if project_runtime.is_empty() { project_runtime = "build123d" }
     let scaffold_path = paths.join(layout.project_root, "edit.py")
     let scaffold_written = false
     if !files.exists(scaffold_path) {
@@ -680,7 +676,6 @@ priv fn finish(mut call: Call, mut life: build_core.Lifecycle, move built: Built
             layout.response_path(built.version_dir),
             built.original,
             built.label,
-            project_runtime,
             seq.as_view(build_dir),
             manifest_ok,
         )

@@ -1,15 +1,7 @@
-// `agentcad --help`: the command list, then the guide for the project's runtime.
+// `agentcad --help`: the command list, then the guide.
 //
 // Every help text has the line length of Click without a terminal, 80 columns.
 namespace usage.help
 
-/// The runtime that the project pins, or `build123d`.
-pub fn project_runtime() -> str needs { std.sys.Fs } {
-    let default = "build123d"
-    let .Some(layout) = (try project.layout.resolve(.None, .None)).ok() else { return default }
-    let .Some(manifest) = (try layout.read_manifest(false)).ok() else { return default }
-    if manifest.text("runtime") == "cadquery" { "cadquery" } else { default }
-}
-
 /// The text of `agentcad --help`, without its final newline.
-pub fn top_help(spec: json.Json) -> str needs { std.sys.Fs } { "${spec.text("help")}\n\n${text.trim_end_matches(texts.epilog(project_runtime()), "\n")}" }
+pub fn top_help(spec: json.Json) -> str { "${spec.text("help")}\n\n${text.trim_end_matches(texts.epilog(), "\n")}" }

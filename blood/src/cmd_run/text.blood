@@ -5,7 +5,9 @@ pub const OUTPUT_DEPRECATION: str = "--output is deprecated because it names a v
 
 pub const NO_FORMATS: str = "No export formats specified. Supported: stl, glb, obj"
 
-pub const PORT_TO_BUILD123D: str = "Without the extra, port the script to build123d: `agentcad docs runtimes` shows the same shape written both ways."
+pub const CADQUERY: str = "The script uses CadQuery, and agentcad supports only build123d."
+
+pub const PORT_TO_BUILD123D: str = "Port the script to build123d: `agentcad docs runtimes` shows the same shape written both ways."
 
 /// `_PHASE_ARTIFACTS`
 pub fn phase_artifact(phase: str) -> Option<str> {
