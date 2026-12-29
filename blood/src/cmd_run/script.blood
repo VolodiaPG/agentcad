@@ -42,8 +42,12 @@ pub fn begin_change(mut change: changes_core.retention.Change, call: cmd_run.rep
     let label = call.label.clone() ?? "unlabeled"
     let model = call.model.clone()
     model.set("runtime", json.of(call.runtime.clone()))
-    if change.begin("run", label, source, name, model, .None)? {
-        if request is .Some(request) && change.attempt is .Some(attempt) { request.bind_attempt(attempt)? }
+    let origin: Option<(json.Json, json.Json, json.Json)> = match call.repair { .Some(repair) => .Some(repair.origin()?), .None => .None }
+    if change.begin("run", label, source, name, model, origin)? {
+        if change.attempt is .Some(attempt) {
+            if call.repair is .Some(repair) { repair.bind_attempt(attempt)? }
+            if request is .Some(request) { request.bind_attempt(attempt)? }
+        }
         if (try viewer.live.Home.for_layout(call.layout)) is .Ok(home) { let _ = change_geometry.enable(home, call.layout.build_root) }
     }
 }

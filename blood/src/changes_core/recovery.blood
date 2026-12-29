@@ -1,5 +1,5 @@
 // Recovery of saved work as staged successors: status, replay, refusals and the plan (change_recovery.py).
-// `restore` copies saved bytes into new staged work. `repair` runs a script, which is not ported.
+// `restore` copies saved bytes into new staged work here. `cmd_run.repair` runs the edited script of a repair.
 namespace changes_core.recovery
 
 priv fn error(reason: str, message: str) -> versioning.Error {
@@ -20,7 +20,10 @@ pub struct RecoveryRequest {
     store: changes_core.store.ChangeStore,
     request_id: str,
     directory: str,
+    /// The saved request with its plan, once one exists.
     record: Option<json.Json>,
+    /// The saved files that a restore copies.
+    snapshots: Vec<(str, Vec<u8>)>,
 }
 
 priv fn restored_response(move reference: json.Json) -> json.Json {
@@ -57,6 +60,7 @@ pub fn RecoveryRequest.new(move layout: project.layout.Layout, action: str, key:
         request_id,
         directory,
         record: .None,
+        snapshots: [],
     }
 }
 
@@ -97,8 +101,7 @@ priv fn RecoveryRequest.binding(recovery_request: RecoveryRequest) -> Option<str
 }
 
 priv fn RecoveryRequest.present(recovery_request: RecoveryRequest, move payload: json.Json) -> json.Json fails { versioning.Error } {
-    let record: view json.Json = match recovery_request.record { .Some(v) => v, .None => fail versioning.Error.value("no recovery request") }
-    let plan = versioning.need(record, "plan")?
+    let plan = recovery_request.plan_of()?
     let change = payload.at("change")
     let revision: Option<str> = if change.at("revision_id").str().cloned() is .Some(s) && !s.is_empty() { .Some(s) } else { .None }
     let has_geometry = change.at("geometry").truthy()
@@ -214,25 +217,34 @@ priv fn RecoveryRequest.in_progress(recovery_request: RecoveryRequest) -> change
     changes_core.requests.Reply { payload, code: 0 }
 }
 
-/// `run` up to the point where CAD executes: a reply for a key that is in use, or None for new work whose
-/// plan is good. It creates nothing for new work.
-pub fn RecoveryRequest.check(mut recovery_request: RecoveryRequest, revision: str, source: Option<view str>, label: str, params: Option<view str>) -> Option<changes_core.requests.Reply> needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+/// `run` up to the point where the work starts. The request, its plan and the files that it needs are saved when this
+/// returns the lock, which the work holds. A reply means that the key is in use already. `source` is the edited script of a
+/// repair.
+pub fn RecoveryRequest.begin(mut recovery_request: RecoveryRequest, revision: str, source: Option<view str>, label: str, params: Option<view str>) -> Result<host.Lock, changes_core.requests.Reply> needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
     versioning.validate_version_label(label)?
-    let semantic = recovery_request.semantic(revision, source, label, params)?
-    let fingerprint = changes_core.requests.digest(semantic)
-    if !files.exists(paths.join(recovery_request.directory, "request.json")) {
-        // Python holds the lock while it plans. Planning only reads, so nothing has to exist yet.
-        let refusal = (try recovery_request.plan(revision, source))
-        if refusal is .Err(e) {
-            std.sys.Fs.make_dir_all(recovery_request.directory) catch { e => fail versioning.Error.os(e, recovery_request.directory) }
-            let _lock = changes_core.requests.locked(paths.join(recovery_request.directory, "execution.lock"), changes_core.requests.WAIT_MS)?
-            defer host.Lock.release_some(move _lock)
-            if !files.exists(paths.join(recovery_request.directory, "request.json")) { fail e }
-        } else { return .None }
-    }
+    let (semantic, edited) = recovery_request.semantic(revision, source, label, params)?
+    std.sys.Fs.make_dir_all(recovery_request.directory) catch { e => fail versioning.Error.os(e, recovery_request.directory) }
     let lock = changes_core.requests.locked(paths.join(recovery_request.directory, "execution.lock"), changes_core.requests.WAIT_MS)?
-    let free = lock.is_some()
-    defer host.Lock.release_some(move lock)
+    let answer = try recovery_request.begun(semantic, edited, lock.is_some(), revision, source)
+    match move answer {
+        .Ok(.None) => match move lock {
+            .Some(held) => .Ok(move held)
+            .None => .Err(recovery_request.in_progress())
+        }
+        .Ok(.Some(reply)) => {
+            host.Lock.release_some(move lock)
+            .Err(reply)
+        }
+        .Err(e) => {
+            host.Lock.release_some(move lock)
+            fail e
+        }
+    }
+}
+
+/// The reply of a key that is in use, or None for new work, whose request is then saved.
+priv fn RecoveryRequest.begun(mut recovery_request: RecoveryRequest, move semantic: json.Json, move edited: Vec<u8>, free: bool, revision: str, source: Option<view str>) -> Option<changes_core.requests.Reply> needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let fingerprint = changes_core.requests.digest(semantic)
     if files.exists(paths.join(recovery_request.directory, "request.json")) {
         let record = recovery_request.read("request.json")?
         let same = text.is(versioning.need(record, "fingerprint")?.str(), fingerprint)
@@ -244,11 +256,56 @@ pub fn RecoveryRequest.check(mut recovery_request: RecoveryRequest, revision: st
             )
         }
     }
-    if !free { return .Some(recovery_request.in_progress()) }
-    .Some(recovery_request.replay()?)
+    if !free { return .None }
+    if recovery_request.record.is_some() { return .Some(recovery_request.replay()?) }
+    let plan = recovery_request.plan(revision, source, edited)?
+    let record = json.obj([
+        ("schema_version", .Int(1)),
+        ("request_id", .Str(recovery_request.request_id.clone())),
+        ("fingerprint", .Str(fingerprint)),
+        ("action", .Str(recovery_request.action.clone())),
+        ("semantic", semantic),
+        ("plan", plan.record.clone()),
+    ])
+    recovery_request.record = .Some(record.clone())
+    changes_core.store.write_bytes_once(recovery_request.source_copy()?, plan.source)?
+    for (name, data) in plan.snapshots { changes_core.store.write_bytes_once(paths.join(recovery_request.directory, name), data)? }
+    changes_core.requests.save(paths.join(recovery_request.directory, "request.json"), record)?
+    recovery_request.snapshots = plan.snapshots
+    .None
 }
 
-priv fn RecoveryRequest.semantic(recovery_request: RecoveryRequest, revision: str, source: Option<view str>, label: str, params: Option<view str>) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+/// The plan of a request that `begin` saved.
+pub fn RecoveryRequest.plan_of(recovery_request: RecoveryRequest) -> json.Json fails { versioning.Error } {
+    match recovery_request.record {
+        .Some(record) => versioning.need(record, "plan")?.to_owned()
+        .None => fail versioning.Error.value("no recovery request")
+    }
+}
+
+/// The saved copy of the source that new work uses.
+pub fn RecoveryRequest.source_copy(recovery_request: RecoveryRequest) -> str fails { versioning.Error } {
+    let name = versioning.need_str(recovery_request.plan_of()?, "source_name")?
+    let name = if paths.name(name) is .Some(n) { n.to_owned() } else { "" }
+    paths.join(paths.join(recovery_request.directory, "sources"), name)
+}
+
+/// What the new attempt records about its origin: the provenance, the selection it expects, and the checks to use.
+pub fn RecoveryRequest.origin(recovery_request: RecoveryRequest) -> (json.Json, json.Json, json.Json) fails { versioning.Error } {
+    let plan = recovery_request.plan_of()?
+    (
+        versioning.need(plan, "provenance")?.to_owned(),
+        versioning.need(plan, "selection")?.to_owned(),
+        versioning.need(plan, "policy")?.to_owned(),
+    )
+}
+
+pub fn RecoveryRequest.bind_attempt(recovery_request: RecoveryRequest, attempt: changes_core.store.Attempt) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    recovery_request.save("attempt.json", [("revision_id", .Str(attempt.revision_id.clone()))])?
+}
+
+priv fn RecoveryRequest.semantic(recovery_request: RecoveryRequest, revision: str, source: Option<view str>, label: str, params: Option<view str>) -> (json.Json, Vec<u8>) needs { std.sys.Fs } fails { versioning.Error } {
+    let edited: Vec<u8> = []
     let semantic = json.obj([
         ("action", .Str(recovery_request.action.clone())),
         ("revision", .Str(text.copy(revision))),
@@ -267,15 +324,15 @@ priv fn RecoveryRequest.semantic(recovery_request: RecoveryRequest, revision: st
                 "Repair requires an edited Python CAD script. Use restore to recover an imported CAD snapshot.",
             )
         }
-        let bytes = versioning.read_bytes(path)?
+        edited = versioning.read_bytes(path)?
         semantic.set("source_path", .Str(path.clone()))
-        semantic.set("source_sha256", .Str(versioning.sha256_hex(bytes)))
+        semantic.set("source_sha256", .Str(versioning.sha256_hex(edited)))
     }
-    semantic
+    (semantic, edited)
 }
 
-/// Freezes the source and the intended policy together. It only reads. `source` is the file of a repair.
-priv fn RecoveryRequest.plan(recovery_request: RecoveryRequest, revision: str, source: Option<view str>) -> Plan needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+/// Freezes the source and the intended policy together. It only reads. `edited` is what the file `source` of a repair holds.
+priv fn RecoveryRequest.plan(recovery_request: RecoveryRequest, revision: str, source: Option<view str>, move edited: Vec<u8>) -> Plan needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
     let history = changes_core.history.ChangeHistory.new(recovery_request.layout.build_root)
     let _lock = versioning.version_lock(recovery_request.store.root)?
     defer versioning.VersionLock.release(move _lock)
@@ -322,7 +379,7 @@ priv fn RecoveryRequest.plan(recovery_request: RecoveryRequest, revision: str, s
                 "This revision was imported. Restore its CAD snapshot, or run an edited Python script as a separate staged change.",
             )
         }
-        versioning.read_bytes(paths.resolve(source ?? ""))?
+        edited
     }
     let source_name = match source {
         .Some(path) if !restore => json.Json.Str(if paths.name(path) is .Some(n) { n.to_owned() } else { "" })
@@ -359,62 +416,38 @@ priv fn plan_snapshot(attempt: changes_core.store.Attempt, descriptor: json.Json
     data
 }
 
-/// New work of a key that `check` found free.
-pub fn RecoveryRequest.restore(mut recovery_request: RecoveryRequest, revision: str, label: str) -> changes_core.requests.Reply needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
-    let semantic = recovery_request.semantic(revision, .None, label, .None)?
-    let fingerprint = changes_core.requests.digest(semantic)
-    std.sys.Fs.make_dir_all(recovery_request.directory) catch { e => fail versioning.Error.os(e, recovery_request.directory) }
-    let lock = changes_core.requests.locked(paths.join(recovery_request.directory, "execution.lock"), changes_core.requests.WAIT_MS)?
-    defer host.Lock.release_some(move lock)
-    if files.exists(paths.join(recovery_request.directory, "request.json")) {
-        let record = recovery_request.read("request.json")?
-        let same = text.is(versioning.need(record, "fingerprint")?.str(), fingerprint)
-            && text.is(versioning.need(record, "action")?.str(), recovery_request.action)
-        recovery_request.record = .Some(record)
-        if !same {
-            fail conflict(
-                "This recovery key already names different inputs. Use --status for the original result, or a new key for new work.",
-            )
-        }
-    }
-    if lock.is_none() { return recovery_request.in_progress() }
-    if recovery_request.record.is_some() { return recovery_request.replay()? }
-    let plan = recovery_request.plan(revision, .None)?
-    let record = json.obj([
-        ("schema_version", .Int(1)),
-        ("request_id", .Str(recovery_request.request_id.clone())),
-        ("fingerprint", .Str(fingerprint)),
-        ("action", .Str(recovery_request.action.clone())),
-        ("semantic", semantic),
-        ("plan", plan.record.clone()),
-    ])
-    let name = versioning.need_str(plan.record, "source_name")?
-    let name = if paths.name(name) is .Some(n) { n.to_owned() } else { "" }
-    let snapshot = paths.join(paths.join(recovery_request.directory, "sources"), name)
-    changes_core.store.write_bytes_once(snapshot, plan.source)?
-    for (name, data) in plan.snapshots { changes_core.store.write_bytes_once(paths.join(recovery_request.directory, name), data)? }
-    changes_core.requests.save(paths.join(recovery_request.directory, "request.json"), record.clone())?
-    recovery_request.record = .Some(record)
+/// The work of a restore, after `begin`.
+pub fn RecoveryRequest.restore(recovery_request: RecoveryRequest, label: str) -> changes_core.requests.Reply needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
     let change = changes_core.retention.Change.new(recovery_request.layout.clone(), true)
     change.stage = true
-    match (try recovery_request.copied(mut change, plan, label, snapshot)) {
-        .Ok(reference) => recovery_request.complete(restored_response(reference), change)?
-        .Err(e) => {
-            if e.kind == versioning.Kind.Unported { fail e }
-            let payload = if e.kind == versioning.Kind.Project { project.layout.Fault.new(e.reason, e.message, e.suggestion).payload("changes") } else {
-                let reason: view str = if e.reason.is_empty() { "recovery_failed" } else { e.reason }
-                json.obj([("status", .Str("error")), ("reason", .Str(reason.to_owned())), ("message", .Str(e.message.clone()))])
-            }
-            if change.attempt is .Some(attempt) { payload.set("change", attempt.reference(true)?) }
-            let reply = recovery_request.complete(payload, change)?
-            reply.code = 1
-            reply
-        }
+    match (try recovery_request.copied(mut change, label)) {
+        .Ok(reference) => recovery_request.complete(recovery_request.reviewed(restored_response(reference), change))?
+        .Err(e) => recovery_request.failed(e, change)?
     }
 }
 
-priv fn RecoveryRequest.copied(recovery_request: RecoveryRequest, mut change: changes_core.retention.Change, plan: Plan, label: str, snapshot: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
-    let record = plan.record
+/// The answer of new work that an error ended.
+pub fn RecoveryRequest.failed(recovery_request: RecoveryRequest, move error: versioning.Error, change: changes_core.retention.Change) -> changes_core.requests.Reply needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
+    let payload = if error.kind == versioning.Kind.Project { project.layout.Fault.new(error.reason, error.message, error.suggestion).payload("changes") } else {
+        let reason: view str = if error.reason.is_empty() { "recovery_failed" } else { error.reason }
+        json.obj([("status", .Str("error")), ("reason", .Str(reason.to_owned())), ("message", .Str(error.message.clone()))])
+    }
+    if change.attempt is .Some(attempt) { payload.set("change", attempt.reference(true)?) }
+    let reply = recovery_request.complete(recovery_request.reviewed(payload, change))?
+    reply.code = 1
+    reply
+}
+
+/// The answer with the project viewer's fields.
+priv fn RecoveryRequest.reviewed(recovery_request: RecoveryRequest, move payload: json.Json, change: changes_core.retention.Change) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let full = json.obj([("command", .Str("changes"))])
+    full.update(payload)
+    if change.attempt is .Some(attempt) { full = change_geometry.finish_response(recovery_request.layout, recovery_request.layout.build_root, attempt.revision_id, false, full) }
+    full
+}
+
+priv fn RecoveryRequest.copied(recovery_request: RecoveryRequest, mut change: changes_core.retention.Change, label: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
+    let record = recovery_request.plan_of()?
     let response = versioning.need(record, "core")?.to_owned()
     for key in [
         "change",
@@ -441,7 +474,7 @@ priv fn RecoveryRequest.copied(recovery_request: RecoveryRequest, mut change: ch
         }
     }
     let model = versioning.need(record, "model")?
-    let geometry: Option<str> = if (seq.any(plan.snapshots, { pair => pair.0 == "geometry.step" })) { .Some(paths.join(recovery_request.directory, "geometry.step")) } else { .None }
+    let geometry: Option<str> = if (seq.any(recovery_request.snapshots, { pair => pair.0 == "geometry.step" })) { .Some(paths.join(recovery_request.directory, "geometry.step")) } else { .None }
     if geometry is .Some(geometry) {
         let profile: view str = model.at("validation_profile").str() ?? "deliverable"
         match change_geometry.validate_file(geometry, profile) {
@@ -456,16 +489,9 @@ priv fn RecoveryRequest.copied(recovery_request: RecoveryRequest, mut change: ch
             }
         }
     }
-    let extra = (
-        versioning.need(record, "provenance")?.to_owned(),
-        versioning.need(record, "selection")?.to_owned(),
-        versioning.need(record, "policy")?.to_owned(),
-    )
-    let source = versioning.read_bytes(snapshot)?
-    if change.begin(command, label, source, versioning.need_str(record, "source_name")?, model, .Some(extra))? {
-        if change.attempt is .Some(attempt) {
-            recovery_request.save("attempt.json", [("revision_id", .Str(attempt.revision_id.clone()))])?
-        }
+    let source = versioning.read_bytes(recovery_request.source_copy()?)?
+    if change.begin(command, label, source, versioning.need_str(record, "source_name")?, model, .Some(recovery_request.origin()?))? {
+        if change.attempt is .Some(attempt) { recovery_request.bind_attempt(attempt)? }
         // The viewer is optional, so a failure there doesn't stop the edit.
         if (try viewer.live.Home.for_layout(recovery_request.layout)) is .Ok(home) { let _ = change_geometry.enable(home, recovery_request.layout.build_root) }
     }
@@ -475,7 +501,7 @@ priv fn RecoveryRequest.copied(recovery_request: RecoveryRequest, mut change: ch
     for item in versioning.need(record, "artifacts")?.items() {
         let file = versioning.need_str(item, "file")?
         let target = paths.join(attempt.directory, file)
-        match seq.find(plan.snapshots, { pair => pair.0 == file }) {
+        match seq.find(recovery_request.snapshots, { pair => pair.0 == file }) {
             .Some(pair) => changes_core.store.write_bytes_once(target, pair.1)?
             .None => fail versioning.Error.key(file)
         }
@@ -484,11 +510,9 @@ priv fn RecoveryRequest.copied(recovery_request: RecoveryRequest, mut change: ch
     attempt.finish(response, .Some((artifacts, versioning.need(record, "unavailable_artifacts")?.items().to_vec())))?
 }
 
-priv fn RecoveryRequest.complete(recovery_request: RecoveryRequest, move payload: json.Json, change: changes_core.retention.Change) -> changes_core.requests.Reply needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
-    let full = json.obj([("command", .Str("changes"))])
-    full.update(payload)
-    if change.attempt is .Some(attempt) { full = change_geometry.finish_response(recovery_request.layout, recovery_request.layout.build_root, attempt.revision_id, false, full) }
-    let result = recovery_request.present(full)?
+/// Saves the answer that a later call with this key repeats.
+pub fn RecoveryRequest.complete(recovery_request: RecoveryRequest, move payload: json.Json) -> changes_core.requests.Reply needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let result = recovery_request.present(payload)?
     let code: i64 = if (match result.at("status").str() { .Some("success") | .Some("staged") => true, _ => false }) { 0 } else { 1 }
     recovery_request.save("response.json", [("payload", result.clone()), ("exit_code", .Int(code))])?
     changes_core.requests.Reply { payload: result, code }

@@ -14,9 +14,12 @@ pub struct Invocation {
     stage: bool,
     experimental: bool,
     dry_run: bool,
+    open_view: bool,
     warm: bool,
     /// The command of a failed run without a STEP: this invocation with a label.
     recovery: str,
+    /// The request of `changes repair` that this run belongs to.
+    repair: Option<changes_core.recovery.RecoveryRequest>,
     /// The script as read, once it is, with its file name.
     source: Option<(Vec<u8>, str)>,
     /// What a retained attempt records about the model.
@@ -151,15 +154,25 @@ pub fn contract(move payload: json.Json, call: Invocation) -> json.Json needs { 
     payload
 }
 
-/// The finishing steps of `cli.py` and `format_response`: the retained change, the opt-in's decoration, the saved
-/// reply of a retry key, the paths, and `via`.
-pub fn finish(move payload: json.Json, call: Invocation, move change: Option<changes_core.retention.Change>, request: Option<view changes_core.requests.RunRequest>, open_view: bool) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+/// The finishing steps of `cli.py` and `format_response`: the retained change, the answer of a repair, the opt-in's
+/// decoration, the saved reply of a retry key, the paths, and `via`.
+pub fn finish(move payload: json.Json, call: Invocation, move change: Option<changes_core.retention.Change>, request: Option<view changes_core.requests.RunRequest>) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     if change.take() is .Some(change) {
         // A response without an attempt yet gets one, so that the failure is retained too.
         if call.source is .Some((source, name)) { let _ = try cmd_run.script.begin_change(mut change, call, source, name, request) }
         payload = change.attach(payload)
         if change.attempt is .Some(attempt) {
-            payload = change_geometry.finish_response(call.layout, attempt.store.root, attempt.revision_id, open_view, payload)
+            payload = change_geometry.finish_response(call.layout, attempt.store.root, attempt.revision_id, call.open_view, payload)
+        }
+    }
+    if call.repair is .Some(repair) {
+        match (try repair.complete(payload.clone())) {
+            .Ok(reply) => { payload = reply.payload }
+            .Err(e) => {
+                let warnings = payload.at("warnings").items().to_vec()
+                warnings.push(.Str("The answer of this repair is not saved, so --status can't show it: ${e.message}"))
+                payload.set("warnings", .Arr(warnings))
+            }
         }
     }
     if call.experimental { payload = changes_core.experimental.present(payload) }

@@ -18,5 +18,5 @@ CASES = [
     {"name": "guarded", "setup": retained, "argv": ["recover", "v1_first"]},
     {"name": "guarded-flag", "setup": retained, "argv": ["recover", "v1_first", "--experimental-changes"]},
     # Loading the STEP file needs the geometry area.
-    {"name": "lost", "setup": lost, "argv": ["recover", "v3_lost"], "defer": True},
+    {"name": "lost", "setup": lost, "argv": ["recover", "v3_lost"]},
 ]

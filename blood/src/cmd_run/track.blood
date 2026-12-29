@@ -13,6 +13,8 @@ pub struct Tracker {
     reservation: Option<str>,
     /// The runtime and its source, once chosen: the watchdog's copy of the invocation is older.
     runtime: Option<(str, str)>,
+    /// The retained attempt and the retry key's request, once the attempt exists. A run that ends here still closes them.
+    retained: Option<(changes_core.retention.Change, Option<changes_core.requests.RunRequest>)>,
     /// The previews that another process draws, until they are noted here.
     drawing: Option<Drawing>,
 }
@@ -27,6 +29,7 @@ pub fn Tracker.empty() -> Tracker {
         lifecycle: build_core.Lifecycle.new("", .Null),
         reservation: .None,
         runtime: .None,
+        retained: .None,
         drawing: .None,
     }
 }
@@ -256,8 +259,12 @@ pub fn watch(shared: std.sync.Mutex<Tracker>, call: cmd_run.reply.Invocation, li
                 (timeout, 1i32)
             }
         }
-        let shown = cmd_run.reply.finish(cmd_run.reply.contract(payload, known), known, .None, .None, false)
-        match (try project.Ctx.new("run", known.argv, .None)) {
+        let (change, request): (Option<changes_core.retention.Change>, Option<changes_core.requests.RunRequest>) = match tracker.retained.take() {
+            .Some((change, request)) => (.Some(change), request)
+            .None => (.None, .None)
+        }
+        let shown = cmd_run.reply.finish(cmd_run.reply.contract(payload, known), known, change, seq.as_view(request))
+        match (try project.Ctx.new(if known.repair.is_some() { "changes" } else { "run" }, known.argv, .None)) {
             .Ok(ctx) => {
                 ctx.layout = known.layout.clone()
                 ctx.quiet = known.dry_run

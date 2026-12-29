@@ -26,7 +26,7 @@ CASES = [
     {"name": "compare-policy", "setup": retained, "argv": ["changes", "compare", "{staged}", "{deferred}", X]},
     {"name": "compare-failed", "setup": retained, "argv": ["changes", "compare", "accepted", "{failed}", X]},
     {"name": "plain-show", "setup": plain_stage, "argv": ["changes", "show", "{staged}", X]},
-    {"name": "key-required", "setup": retained, "argv": ["changes", "restore", "{first}", "--label", "x", X], "defer": True},
+    {"name": "key-required", "setup": retained, "argv": ["changes", "restore", "{first}", "--label", "x", X]},
     {"name": "bad-key", "setup": retained, "argv": ["changes", "restore", "{first}", "--label", "x", "--idempotency-key", "-k", X]},
     {"name": "inputs", "setup": retained, "argv": ["changes", "repair", "{first}", "--label", "x", "--idempotency-key", "k", X]},
     {"name": "status-extra", "setup": retained, "argv": ["changes", "restore", "{first}", "--status", "--idempotency-key", "k", X]},

@@ -364,7 +364,8 @@ pub fn execute(mut run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracke
     ])
     if run.change.take() is .Some(change) {
         let begun = try cmd_run.script.begin_change(mut change, run.call, bytes, name, seq.as_view(run.request))
-        run.change = .Some(change)
+        run.change = .Some(change.clone())
+        cmd_run.track.with_tracker(shared, { mut tracker => tracker.retained = .Some((change.clone(), run.request.clone())) })
         if begun is .Err(e) { fail cmd_run.Fail.from_error(e) }
     }
     cmd_run.track.finish(shared, "validation", started)?

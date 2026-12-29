@@ -1,5 +1,4 @@
-// `agentcad changes list|show|compare|restore|repair` (commands/changes.py). The script run of a repair is not
-// ported.
+// `agentcad changes list|show|compare|restore|repair` (commands/changes.py).
 namespace cmd_changes
 
 priv fn enabled(ctx: project.Ctx) -> bool { seq.any(ctx.argv, { a => a == changes_core.experimental.FLAG }) }
@@ -127,7 +126,7 @@ priv fn finish(mut ctx: project.Ctx, move reply: changes_core.requests.Reply) ne
     if reply.code == 0 {} else { fail .Exit(reply.code.to_i32()) }
 }
 
-priv fn recover(mut ctx: project.Ctx, args: cmdline.Args, action: str) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+priv fn recover(mut ctx: project.Ctx, args: cmdline.Args, action: str) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } {
     let status = args.flag("request_status")
     options(mut ctx, !status)?
     load_manifest(mut ctx)?
@@ -152,21 +151,26 @@ priv fn recover(mut ctx: project.Ctx, args: cmdline.Args, action: str) needs { h
         ))
     }
     let request = changes_core.recovery.RecoveryRequest.new(ctx.layout.clone(), action, key) catch { e => fail stop(mut ctx, e) }
-    let found: Result<Option<changes_core.requests.Reply>, versioning.Error> = if status { (try request.status()).map { move r => .Some(r) } } else { (try request.check(revision ?? "", source, label ?? "", params)) }
-    match move found {
-        .Ok(.Some(reply)) => finish(mut ctx, reply)?
-        .Ok(.None) => {
-            // A repair runs the edited script.
-            if action != "restore" { fail project.Stop.Defer }
-            match (try request.restore(revision ?? "", label ?? "")) {
-                .Ok(reply) => finish(mut ctx, reply)?
-                .Err(e) => fail stop(mut ctx, e)
+    if status {
+        let reply = request.status() catch { e => fail stop(mut ctx, e) }
+        return finish(mut ctx, reply)?
+    }
+    let begun = request.begin(revision ?? "", source, label ?? "", params) catch { e => fail stop(mut ctx, e) }
+    match move begun {
+        .Ok(lock) => {
+            // No other process may use the key while this one works.
+            defer host.Lock.release(move lock)
+            if action == "repair" {
+                cmd_run.repair(mut ctx, request, label ?? "", params)?
+            } else {
+                let reply = request.restore(label ?? "") catch { e => fail stop(mut ctx, e) }
+                finish(mut ctx, reply)?
             }
         }
-        .Err(e) => fail stop(mut ctx, e)
+        .Err(reply) => finish(mut ctx, reply)?
     }
 }
 
-pub fn restore(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } { recover(mut ctx, args, "restore")? }
+pub fn restore(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } { recover(mut ctx, args, "restore")? }
 
-pub fn repair(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } { recover(mut ctx, args, "repair")? }
+pub fn repair(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } { recover(mut ctx, args, "repair")? }

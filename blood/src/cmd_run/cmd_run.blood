@@ -59,20 +59,21 @@ priv fn candidates() -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Prints a response of this command and notes it for the session log.
-priv fn emit(mut ctx: project.Ctx, move payload: json.Json, call: cmd_run.reply.Invocation, move change: Option<changes_core.retention.Change>, request: Option<view changes_core.requests.RunRequest>, open_view: bool) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
-    let shown = cmd_run.reply.finish(cmd_run.reply.contract(payload, call), call, change, request, open_view)
+priv fn emit(mut ctx: project.Ctx, move payload: json.Json, call: cmd_run.reply.Invocation, move change: Option<changes_core.retention.Change>, request: Option<view changes_core.requests.RunRequest>) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let shown = cmd_run.reply.finish(cmd_run.reply.contract(payload, call), call, change, request)
     ctx.emit(shown.clone())
     shown
 }
 
 /// A project error that leaves the command, as the CLI group words it for `run`.
 priv fn refuse(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, move failure: project.layout.Fault, move change: Option<changes_core.retention.Change>) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    if call.repair is .Some(request) { return unrepaired(mut ctx, request, versioning.Error.from_fault(failure), change) }
     let payload = failure.payload("run")
     failure.next_actions = .None
     payload.set("label", json.of(call.label.clone()))
     payload.set("artifact_created", .Bool(false))
     payload.set("outputs", json.obj([("step", json.Json.Null)]))
-    let shown = cmd_run.reply.finish(payload, call, change, .None, false)
+    let shown = cmd_run.reply.finish(payload, call, change, .None)
     ctx.quiet = true
     ctx.emit(shown)
     .Exit(1)
@@ -80,12 +81,26 @@ priv fn refuse(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, move failur
 
 priv fn fault(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, move error: versioning.Error, move change: Option<changes_core.retention.Change>) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     if error.kind == versioning.Kind.Unported { return project.Stop.Defer }
+    if call.repair is .Some(request) { return unrepaired(mut ctx, request, error, change) }
     if error.kind != versioning.Kind.Project { return changes_core.experimental.stop(mut ctx, error, call.experimental) }
     refuse(mut ctx, call, project.layout.Fault.new(error.reason, error.message, error.suggestion), change)
 }
 
+/// The answer of a repair that an error ended.
+priv fn unrepaired(mut ctx: project.Ctx, request: changes_core.recovery.RecoveryRequest, move error: versioning.Error, move change: Option<changes_core.retention.Change>) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let change = change ?? changes_core.retention.Change.new(ctx.layout.clone(), true)
+    match (try request.failed(error, change)) {
+        .Ok(reply) => {
+            changes_core.experimental.emit(mut ctx, reply.payload, true)
+            .Exit(1)
+        }
+        .Err(e) => changes_core.experimental.stop(mut ctx, e, true)
+    }
+}
+
 /// The viewer's note about a run that didn't produce a new snapshot (`cli.py`).
 priv fn note_viewer(call: cmd_run.reply.Invocation, result: json.Json, started_ns: i64) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if call.repair.is_some() { return }
     let .Some(home) = (try viewer.live.Home.for_layout(call.layout)).ok() else { return }
     let root = call.layout.build_root.clone()
     if !call.experimental { let _ = viewer.live.use_standard(home, root) }
@@ -105,7 +120,7 @@ priv fn note_viewer(call: cmd_run.reply.Invocation, result: json.Json, started_n
 
 /// Prints the response of a run that didn't start.
 priv fn refused(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, started_ns: i64, move payload: json.Json) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
-    let shown = emit(mut ctx, payload, call, .None, .None, false)
+    let shown = emit(mut ctx, payload, call, .None, .None)
     note_viewer(call, shown, started_ns)
     .Exit(1)
 }
@@ -116,6 +131,35 @@ priv fn misused(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, started_ns
     note_viewer(call, json.obj([("status", .Str("error"))]), started_ns)
     project.say(usage.raised(cmdline.spec(), ctx.argv, kind, text.copy(message), option).dumps())
     .Exit(usage.EXIT)
+}
+
+/// What the values of a command line say about the run.
+priv fn invocation(ctx: project.Ctx, args: cmdline.Args) -> cmd_run.reply.Invocation {
+    let label = args.str("label").cloned()
+    let legacy = args.str("legacy_output").cloned()
+    cmd_run.reply.Invocation {
+        layout: ctx.layout.clone(),
+        argv: ctx.argv.clone(),
+        script: (args.str("script") ?? "").to_owned(),
+        label: if label is .Some(l) && !l.is_empty() { label.clone() } else { legacy.clone() },
+        legacy_output: legacy.is_some(),
+        runtime: .None,
+        runtime_source: .None,
+        script_output: "",
+        stage: args.flag("stage"),
+        experimental: args.flag("experimental_changes"),
+        dry_run: args.flag("dry_run"),
+        open_view: args.flag("open_view"),
+        warm: false,
+        recovery: "",
+        repair: .None,
+        source: .None,
+        model: json.obj([
+            ("runtime", json.Json.Null),
+            ("params", json.of(args.str("params").cloned())),
+            ("validation_profile", .Str((args.str("validation_profile") ?? "deliverable").to_owned())),
+        ]),
+    }
 }
 
 pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } {
@@ -130,27 +174,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
     let legacy = args.str("legacy_output").cloned()
     let output: Option<str> = if label is .Some(l) && !l.is_empty() { .Some(l.clone()) } else { legacy.clone() }
     let cad_file = if script is .Some(s) { geom_step.detect.is_recognized_cad_extension(s) } else { false }
-    let call = cmd_run.reply.Invocation {
-        layout: ctx.layout.clone(),
-        argv: ctx.argv.clone(),
-        script: script.clone() ?? "",
-        label: output.clone(),
-        legacy_output: legacy.is_some(),
-        runtime: .None,
-        runtime_source: .None,
-        script_output: "",
-        stage: args.flag("stage"),
-        experimental,
-        dry_run,
-        warm: false,
-        recovery: "",
-        source: .None,
-        model: json.obj([
-            ("runtime", json.Json.Null),
-            ("params", json.of(args.str("params").cloned())),
-            ("validation_profile", .Str((args.str("validation_profile") ?? "deliverable").to_owned())),
-        ]),
-    }
+    let call = invocation(ctx, args)
     ctx.quiet = dry_run || status_only
     // project_options and change_options, which run before the command.
     let needs_flag = args.flag("stage") || args.str("checks_file").is_some() || args.flag("defer_checks") || status_only
@@ -225,7 +249,6 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
                     call,
                     .None,
                     .None,
-                    false,
                 )
                 ctx.emit(shown)
                 if reply.code == 0 {} else { fail .Exit(reply.code.to_i32()) }
@@ -251,7 +274,6 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
             fail refuse(mut ctx, call, failure, .None)
         }
     }
-    call.recovery = cmd_run.reply.retry_command(call, args, .Some(script), [], [("label", .Some(output.clone() ?? "LABEL"))])
     if args.str("export") is .Some(export) {
         let formats = cmd_run.script.export_formats(export)
         let invalid: Vec<str> = [f.clone() for f in formats if !(f == "stl" || f == "glb" || f == "obj")]
@@ -321,6 +343,42 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
         given.set("label", json.of(output.clone()))
         return cmd_import.run(mut ctx, given)?
     }
+    build(mut ctx, mut call, args, requirements, old.is_some(), total, started_ns)?
+}
+
+/// The run of `changes repair`, whose request is saved: the copy of the edited script becomes staged work with the settings
+/// of the revision that it repairs.
+pub fn repair(mut ctx: project.Ctx, move request: changes_core.recovery.RecoveryRequest, label: str, params: Option<view str>) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } {
+    let total = std.sys.Clock.now()
+    let started_ns = clock.now_ns()
+    let source = request.source_copy() catch { e => fail changes_core.experimental.stop(mut ctx, e, true) }
+    let plan = request.plan_of() catch { e => fail changes_core.experimental.stop(mut ctx, e, true) }
+    let model = plan.at("model")
+    let args = cmdline.defaults("run", source)
+    let values: Vec<(str, json.Json)> = [
+        ("label", .Str(text.copy(label))),
+        ("params", if params is .Some(given) { .Str(given.to_owned()) } else { model.at("params").to_owned() }),
+        ("runtime", model.at("runtime").to_owned()),
+        ("validation_profile", model.get("validation_profile").cloned() ?? .Str("deliverable")),
+        ("preview", .Bool(false)),
+        ("auto_diff", .Bool(false)),
+        ("open_view", .Bool(false)),
+        ("no_daemon", .Bool(true)),
+        ("stage", .Bool(true)),
+        ("experimental_changes", .Bool(true)),
+    ]
+    for (name, value) in move values { args.set(name, value) }
+    let call = invocation(ctx, args)
+    call.repair = .Some(request)
+    build(mut ctx, mut call, args, .Null, false, total, started_ns)?
+}
+
+/// Runs a script that exists, with options that are good. `uninspected` means that an old release saved the retry key with
+/// its inspection off.
+priv fn build(mut ctx: project.Ctx, mut call: cmd_run.reply.Invocation, args: cmdline.Args, requirements: json.Json, uninspected: bool, total: u64, started_ns: i64) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } {
+    let script = call.script.clone()
+    let output = call.label.clone()
+    call.recovery = cmd_run.reply.retry_command(call, args, .Some(script), [], [("label", .Some(output.clone() ?? "LABEL"))])
     if text.is(args.str("runtime"), "cadquery") && !python.has_cadquery() {
         call.runtime = .Some("cadquery")
         call.runtime_source = .Some("command")
@@ -334,7 +392,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
     if !ctx.layout.configured() && !files.exists(ctx.layout.manifest_path()) { fail refused(mut ctx, call, started_ns, project.no_manifest("run")) }
     let manifest = ctx.manifest()?
     let change: Option<changes_core.retention.Change> = .None
-    if experimental && !dry_run {
+    if call.experimental && !call.dry_run {
         let retained = changes_core.retention.Change.new(ctx.layout.clone(), true)
         retained.requirements = requirements.clone()
         retained.defer_checks = args.flag("defer_checks")
@@ -342,9 +400,9 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
         change = .Some(retained)
     }
     let run = Run { call: call.clone(), total, change, request: .None, manifest }
-    if key is .Some(key) {
+    if args.str("idempotency_key").cloned() is .Some(key) {
         let semantic = cmd_run.script.semantic(args, output, requirements)
-        if old.is_some() { semantic.set("experimental_inspect", .Bool(false)) }
+        if uninspected { semantic.set("experimental_inspect", .Bool(false)) }
         let wanted = changes_core.requests.RunRequest.new(ctx.layout.clone(), key, .Some((script.clone(), semantic))) catch { e => fail fault(mut ctx, call, e, .None) }
         let claim = wanted.begin() catch { e => fail fault(mut ctx, call, e, .None) }
         match move claim.lock() {
@@ -355,7 +413,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
                 watched(mut ctx, mut run, args, started_ns)?
             }
             .Err(reply) => {
-                ctx.emit(cmd_run.reply.finish(reply.payload, call, .None, .None, false))
+                ctx.emit(cmd_run.reply.finish(reply.payload, call, .None, .None))
                 if reply.code != 0 { fail .Exit(reply.code.to_i32()) }
             }
         }
@@ -407,8 +465,10 @@ priv fn finish(mut ctx: project.Ctx, mut run: Run, shared: std.sync.Mutex<cmd_ru
     }
     // The watchdog waits for the tracker, so it can't print a second response.
     cmd_run.track.with_tracker(shared, { mut _tracker =>
-        let shown = emit(mut ctx, payload.clone(), run.call, run.change.take(), seq.as_view(run.request), args.flag("open_view"))
-        if !dry_run { note_viewer(run.call, shown, started_ns) }
+        // The working viewer shows a retained attempt, so it needs no note.
+        let retained = if run.change is .Some(change) { change.attempt.is_some() } else { false }
+        let shown = emit(mut ctx, payload.clone(), run.call, run.change.take(), seq.as_view(run.request))
+        if !dry_run && !retained { note_viewer(run.call, shown, started_ns) }
         // Ends here, so that no kernel teardown delays the exit. The system lets go of the retry key's lock.
         ctx.log()
         host.leave<()>(status)
