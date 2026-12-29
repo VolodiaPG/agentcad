@@ -86,21 +86,24 @@ static void load() {
 }
 }  // namespace ft
 
-// `ImageFont.truetype("DejaVuSans.ttf")`: the name itself, then the folders of fonts.
-static std::string find_dejavu(const std::string& folder, int depth) {
-  struct stat info;
-  std::string found;
+// `ImageFont.truetype("DejaVuSans.ttf")`: the name itself, then the folders of fonts. Like `os.walk`, this looks at the
+// files of a folder before the folders in it, and doesn't follow links to folders.
+static std::string find_dejavu(const std::string& folder) {
   DIR* dir = opendir(folder.c_str());
-  if (!dir) return found;
+  if (!dir) return std::string();
+  std::vector<std::string> below;
+  bool here = false;
   while (dirent* entry = readdir(dir)) {
     std::string name = entry->d_name, path = folder + "/" + name;
-    if (name == "." || name == ".." || stat(path.c_str(), &info) != 0) continue;
-    if (S_ISDIR(info.st_mode)) { if (depth < 6) found = find_dejavu(path, depth + 1); }
-    else if (name == "DejaVuSans.ttf") found = path;
-    if (!found.empty()) break;
+    struct stat info;
+    if (name == "." || name == ".." || lstat(path.c_str(), &info) != 0) continue;
+    if (S_ISDIR(info.st_mode)) below.push_back(path);
+    else if (name == "DejaVuSans.ttf") here = true;
   }
   closedir(dir);
-  return found;
+  if (here) return folder + "/DejaVuSans.ttf";
+  for (auto& path : below) { std::string found = find_dejavu(path); if (!found.empty()) return found; }
+  return std::string();
 }
 
 static const std::string& dejavu() {
@@ -110,9 +113,9 @@ static const std::string& dejavu() {
     std::vector<std::string> folders;
     const char* home = getenv("HOME");
 #ifdef __APPLE__
-    if (home) folders.push_back(std::string(home) + "/Library/Fonts");
     folders.push_back("/Library/Fonts");
     folders.push_back("/System/Library/Fonts");
+    if (home) folders.push_back(std::string(home) + "/Library/Fonts");
 #else
     const char *own = getenv("XDG_DATA_HOME"), *shared = getenv("XDG_DATA_DIRS");
     if (own && *own) folders.push_back(std::string(own) + "/fonts");
@@ -120,7 +123,7 @@ static const std::string& dejavu() {
     std::istringstream rest(shared && *shared ? shared : "/usr/local/share:/usr/share");
     for (std::string folder; std::getline(rest, folder, ':');) folders.push_back(folder + "/fonts");
 #endif
-    for (auto& folder : folders) { std::string found = find_dejavu(folder, 0); if (!found.empty()) return found; }
+    for (auto& folder : folders) { std::string found = find_dejavu(folder); if (!found.empty()) return found; }
     return std::string();
   }();
   return path;
