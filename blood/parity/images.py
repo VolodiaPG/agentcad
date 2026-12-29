@@ -58,7 +58,7 @@ def main():
         home = temp / "home"; home.mkdir()
         masters = {}
         for case in compare.load(options.file):
-            if not any(k in case["name"] for k in options.k.split(",")): continue
+            if not any(k in case["name"] for k in options.k.split(",")) or "native" in case: continue
             setup = case.get("setup")
             if setup not in masters:
                 master = temp / f"master{len(masters)}"; work = temp / "project"
@@ -88,11 +88,11 @@ def main():
                         shutil.copy(temp / "python" / name, options.keep / f"{stem}_python.png")
                         shutil.copy(temp / "project" / name, options.keep / f"{stem}_native.png")
                 if all(r[0] for r in results.values()): break
-            on_gpu = dict(native, env={**native["env"], "AGENTCAD_SOFTWARE_RENDERING": ""})
+            on_gpu = dict(case, env={**(case.get("env") or {}), "AGENTCAD_SOFTWARE_RENDERING": ""})
             compare.execute([str(compare.NATIVE)], on_gpu, master, temp / "project", values, home)
             for name in sorted(wanted | made(master, temp / "project")):
                 shown = temp / "project" / name
-                found = pixels(temp / "python" / name, shown, NEARLY) if name in wanted and shown.is_file() else (False, "made by only one of them")
+                found = pixels(temp / "python" / name, shown, case.get("nearly", NEARLY)) if name in wanted and shown.is_file() else (False, "made by only one of them")
                 results[f"{name} (GPU)"] = (*found, 1)
                 if not found[0] and options.keep and shown.is_file():
                     options.keep.mkdir(parents=True, exist_ok=True)

@@ -86,7 +86,7 @@ The comparisons keep the answers equal to Python's. The native program differs o
 
 | Topic | The native program |
 |---|---|
-| `geometry_manifest.json` | It notes the version of its own OpenCascade, such as "8.0.1", because the numbers of faces and edges come from there. It accepts a file that Python wrote with the same version, but Python refuses one that this program wrote |
+| `geometry_manifest.json` | It notes the version of its own OpenCascade, such as "8.0.1", because the numbers of faces and edges come from there. It accepts a file that Python wrote with the same version, but Python refuses one that this program wrote. A file from another version is refused, because OpenCascade 7.8.1 and 8.0.1 number the faces of a few STEP files differently. Import such a STEP file again |
 | `import` | A wrong option or a missing argument ends with status 2, as in all other commands |
 | Numbers on the command line | They have to be finite, fit in 64 bits, and be written with ASCII digits |
 | Files with text | Guides and requirements have to be UTF-8, whatever the locale is |

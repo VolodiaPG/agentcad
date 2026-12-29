@@ -12,6 +12,7 @@ A case file is a Python file in cases/ that defines CASES, a list of dicts:
     before  command lines that the same program runs in the project first, such as a call that this case repeats
     ignore  JSON keys whose values may differ, on top of IGNORED (say why in a comment)
     close   relative tolerance for floats (default 1e-9)
+    nearly  the shares of pixels that images.py lets differ on the GPU (say why in a comment)
     python_fails  True if the Python command crashes here (say why in a comment): native only has to answer in JSON
     python_noise  True if Python prints something else before its JSON (say what in a comment): only the JSON is compared
     native  exit status (`exit`) and answer keys of the native program, where it answers differently from Python on purpose

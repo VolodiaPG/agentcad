@@ -156,7 +156,10 @@ CASES = [
     case("image", V, "--image"), case("image-face", V, "--id", "face_v1_2", "--image"), case("image-isolate", A, "--id", "part_v3_2", "--image", "--isolate"),
     case("image-occurrence", A, "--id", "occurrence_v3_1", "--image"), case("image-no-manifest", "loose.step", "--image"),
     case("image-quota", V, "--image", setup=quota), case("image-bad-config", V, "--image", setup=bad_config),
-    case("report", A, "--report"), case("report-plate", V, "--report"), case("report-no-images", A, "--report", "--no-images"),
+    case("report", A, "--report"), case("report-no-images", A, "--report", "--no-images"),
+    # Its images show single edges, on the border between two pixels: the GPU draws them one pixel beside, and in full
+    # where the software renderer loses most of one.
+    case("report-plate", V, "--report", nearly=(0.005, 0.0025)),
     case("report-two-images", A, "--report", "--max-images", "2"), case("report-small", A, "--report", "--text-budget", "700"),
     case("report-too-small", A, "--report", "--text-budget", "5"), case("report-full", A, "--report", "--full-response"),
     case("report-response-budget", A, "--report", "--response-budget", "600"), case("report-context", A, "--report", "--context-window", "20000"),
