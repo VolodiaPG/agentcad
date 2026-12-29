@@ -1,0 +1,391 @@
+// `agentcad run` (commands/run.py). The script runs in Python (worker), everything around it here.
+namespace cmd_run
+
+/// Why the pipeline stopped before its success response.
+pub enum Fail {
+    /// A response that ends the run with status 1, or 0.
+    Respond(json.Json, i32),
+    /// An exception: a committed core stays successful, anything else is an internal error.
+    Raise(str),
+    /// A project or history error.
+    Error(versioning.Error),
+    /// Nothing was done: the Python command runs instead.
+    Defer,
+}
+
+pub fn Fail.from_string(move m: str) -> Fail { .Raise(m) }
+
+pub fn Fail.from_error(move e: versioning.Error) -> Fail {
+    match e.kind {
+        .Project | .Unported => .Error(e)
+        .Os => .Raise("OSError: ${e.message}")
+        .Key => .Raise("KeyError: ${e.message}")
+        _ => .Raise("ValueError: ${e.message}")
+    }
+}
+
+pub fn Fail.from_fault(move f: project.layout.Fault) -> Fail { .Error(versioning.Error.from_fault(f)) }
+
+/// One run that reached its script.
+pub struct Run {
+    call: cmd_run.reply.Invocation,
+    total: u64,
+    change: Option<changes_core.retention.Change>,
+    request: Option<changes_core.requests.RunRequest>,
+    manifest: json.Json,
+}
+
+pub fn Run.heartbeat(run: Run, message: str) needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[agentcad] ${message} (+${std.text.fmt_f64_fixed_ties_even((std.sys.Clock.now() - run.total).to_f64() / 1.0e9, 1)}s)")
+}
+
+priv fn candidates() -> Vec<str> needs { std.sys.Fs } {
+    let names = match (try std.sys.Fs.list(paths.cwd())) {
+        .Ok(entries) => {
+            let out: Vec<str> = []
+            for e in entries {
+                if files.is_file(paths.join(paths.cwd(), e.name)) {
+                    let n = e.name.clone()
+                    if n.ends_with(".py") { out.push(e.name.clone()) }
+                }
+            }
+            out
+        }
+        .Err(_) => []
+    }
+    names.sort()
+    names.truncate(5)
+    names
+}
+
+/// Prints a response of this command and notes it for the session log.
+priv fn emit(mut ctx: project.Ctx, move payload: json.Json, call: cmd_run.reply.Invocation, move change: Option<changes_core.retention.Change>, request: Option<view changes_core.requests.RunRequest>, open_view: bool) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let shown = cmd_run.reply.finish(cmd_run.reply.contract(payload, call), call, change, request, open_view)
+    ctx.emit(shown.clone())
+    shown
+}
+
+/// A project error that leaves the command, as the CLI group words it for `run`.
+priv fn refuse(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, move failure: project.layout.Fault, move change: Option<changes_core.retention.Change>) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let payload = failure.payload("run")
+    failure.next_actions = .None
+    payload.set("label", json.of(call.label.clone()))
+    payload.set("artifact_created", .Bool(false))
+    payload.set("outputs", json.obj([("step", json.Json.Null)]))
+    let shown = cmd_run.reply.finish(payload, call, change, .None, false)
+    ctx.quiet = true
+    ctx.emit(shown)
+    .Exit(1)
+}
+
+priv fn fault(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, move error: versioning.Error, move change: Option<changes_core.retention.Change>) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    if error.kind == versioning.Kind.Unported { return project.Stop.Defer }
+    if error.kind != versioning.Kind.Project { return changes_core.experimental.stop(mut ctx, error, call.experimental) }
+    refuse(mut ctx, call, project.layout.Fault.new(error.reason, error.message, error.suggestion), change)
+}
+
+/// The viewer's note about a run that didn't produce a new snapshot (`cli.py`).
+priv fn note_viewer(call: cmd_run.reply.Invocation, result: json.Json, started_ns: i64) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(home) = (try viewer.live.Home.for_layout(call.layout)).ok() else { return }
+    let root = call.layout.build_root.clone()
+    if !call.experimental { let _ = viewer.live.use_standard(home, root) }
+    if call.warm { return }
+    let status: view str = result.str_at("status") ?? ""
+    let blocked = match status { "checks_failed" | "checks_pending" | "checks_unavailable" | "not_promoted" | "staged" => true, _ => false }
+    let failed = blocked
+        || (match status { "error" | "failed" | "validation_error" | "invalid_geometry" | "timeout" => true, _ => false })
+    let unavailable = status == "success" && (if result.get("version") is .Some(v) { v.truthy() } else { false })
+        && !(if result.get("viewer") is .Some(v) { v.truthy() } else { false }) && !(if result.get("sketch_only") is .Some(v) { v.truthy() } else { false })
+    if failed || unavailable {
+        let attempt: view str = if blocked { status } else if failed { "failed" } else { "preview_unavailable" }
+        let label: view str = if result.str_at("label") is .Some(l) && !l.is_empty() { l } else { "unlabeled" }
+        let _ = viewer.live.record_failure(home, root, label, attempt, started_ns)
+    }
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } {
+    let total = std.sys.Clock.now()
+    let started_ns = clock.now_ns()
+    let experimental = args.flag("experimental_changes")
+    let dry_run = args.flag("dry_run")
+    let status_only = args.flag("request_status")
+    let script = args.str("script").cloned()
+    let key = args.str("idempotency_key").cloned()
+    let label = args.str("label").cloned()
+    let legacy = args.str("legacy_output").cloned()
+    let output: Option<str> = if label is .Some(l) && !l.is_empty() { .Some(l.clone()) } else { legacy.clone() }
+    let cad_file = if script is .Some(s) { geom_step.detect.is_recognized_cad_extension(s) } else { false }
+    // A CAD file is for `import`, and Click words a missing or doubled argument.
+    if !status_only
+        && (script.is_none() || cad_file || (label.is_some() && legacy.is_some()) || (output.is_none() && !dry_run)) { fail project.Stop.Defer }
+    let call = cmd_run.reply.Invocation {
+        layout: ctx.layout.clone(),
+        argv: ctx.argv.clone(),
+        script: script.clone() ?? "",
+        label: output.clone(),
+        legacy_output: legacy.is_some(),
+        runtime: .None,
+        runtime_source: .None,
+        script_output: "",
+        stage: args.flag("stage"),
+        experimental,
+        dry_run,
+        warm: false,
+        recovery: "",
+        source: .None,
+        model: json.obj([
+            ("runtime", json.Json.Null),
+            ("params", json.of(args.str("params").cloned())),
+            ("validation_profile", .Str((args.str("validation_profile") ?? "deliverable").to_owned())),
+        ]),
+    }
+    ctx.quiet = dry_run || status_only
+    // project_options and change_options, which run before the command.
+    let needs_flag = args.flag("stage") || args.str("checks_file").is_some() || args.flag("defer_checks") || status_only
+        || (key.is_some() && !cad_file)
+    if needs_flag && !experimental {
+        fail fault(
+            mut ctx,
+            call,
+            changes_core.experimental.required(changes_core.experimental.DEFAULT_REQUIRED),
+            .None,
+        )
+    }
+    if !dry_run && !status_only {
+        if (try changes_core.experimental.guard_history(ctx.layout.build_root, experimental)) is .Err(e) { fail fault(mut ctx, call, e, .None) }
+    }
+    let writes = !dry_run && !status_only
+    if ctx.layout.configured() {
+        if (try ctx.layout.read_manifest(false)) is .Err(f) { fail refuse(mut ctx, call, f, .None) }
+    }
+    if writes {
+        if (try ctx.layout.preflight()) is .Err(f) { fail refuse(mut ctx, call, f, .None) }
+    }
+    let requirements = changes_core.retention.requirements(args.str("checks_file"), args.flag("defer_checks"), args.flag("stage"), dry_run) catch { e => fail fault(mut ctx, call, e, .None) }
+    if status_only {
+        let key = key ?? ""
+        if key.is_empty() {
+            fail fault(mut ctx, call, versioning.Error.project(
+                "run_key_required",
+                "Run status requires --idempotency-key.",
+                "Read a saved run with agentcad run --idempotency-key KEY --status.",
+            ), .None)
+        }
+        let allowed: [str; 6] = [
+            "request_status",
+            "idempotency_key",
+            "build_dir",
+            "no_daemon",
+            "experimental_inspect",
+            "experimental_changes",
+        ]
+        let others: [str; 15] = [
+            "script",
+            "label",
+            "legacy_output",
+            "render",
+            "export",
+            "preview",
+            "auto_diff",
+            "open_view",
+            "params",
+            "dry_run",
+            "runtime",
+            "validation_profile",
+            "stage",
+            "checks_file",
+            "defer_checks",
+        ]
+        if (seq.any(others, { n => !text.among(n, allowed) && args.given(n) }) || script.is_some()) {
+            fail fault(mut ctx, call, versioning.Error.project(
+                "run_status_options",
+                "Status accepts only a key and optional build directory.",
+                "Omit SCRIPT and build options when reading a saved run.",
+            ), .None)
+        }
+        let reply: Result<changes_core.requests.Reply, versioning.Error> = match (try changes_core.requests.RunRequest.new(ctx.layout.clone(), key, .None)) { .Ok(r) => (try r.lookup()), .Err(e) => .Err(e) }
+        return match move reply {
+            .Ok(reply) => {
+                let shown = cmd_run.reply.finish(
+                    reply.payload,
+                    call,
+                    .None,
+                    .None,
+                    false,
+                )
+                ctx.emit(shown)
+                if reply.code == 0 {} else { fail .Exit(reply.code.to_i32()) }
+            }
+            .Err(e) => fail fault(mut ctx, call, e, .None)
+        }
+    }
+    let script = script ?? ""
+    if key.is_some() && dry_run {
+        fail fault(mut ctx, call, versioning.Error.project(
+            "run_key_needs_retention",
+            "Retry keys require a retained run, not --dry-run.",
+            "Remove --dry-run to save the attempt, or omit the key for a dry run.",
+        ), .None)
+    }
+    if output is .Some(name) {
+        if (try versioning.validate_version_label(name)) is .Err(e) {
+            let next = cmd_run.reply.retry_command(call, args, .None, [], [("label", .Some("first"))])
+            let failure = project.layout.Fault.new(e.reason, e.message, e.suggestion)
+            failure.next_actions = .Some([next])
+            fail refuse(mut ctx, call, failure, .None)
+        }
+    }
+    call.recovery = cmd_run.reply.retry_command(call, args, .Some(script), [], [("label", .Some(output.clone() ?? "LABEL"))])
+    if args.str("export") is .Some(export) {
+        let formats = cmd_run.script.export_formats(export)
+        let invalid: Vec<str> = [f.clone() for f in formats if !(f == "stl" || f == "glb" || f == "obj")]
+        if formats.is_empty() || !invalid.is_empty() {
+            let (message, next): (str, str) = if formats.is_empty() {
+                (
+                    cmd_run.text.NO_FORMATS.clone(),
+                    cmd_run.reply.retry_command(call, args, .None, ["--export"], []),
+                )
+            } else {
+                let kept: Vec<str> = [f.clone() for f in formats if !text.among(f, invalid)]
+                (
+                    "Unsupported format(s): ${text.join(invalid, ", ")}. Supported: stl, glb, obj. STEP is always produced by a successful run; read outputs.step. --export is only for mesh formats.",
+                    cmd_run.reply.retry_command(
+                        call,
+                        args,
+                        .None,
+                        [],
+                        [("export", if kept.is_empty() { .None } else { .Some(text.join(kept, ",")) })],
+                    ),
+                )
+            }
+            let payload = json.obj([
+                ("command", .Str("run")),
+                ("status", .Str("error")),
+                ("message", .Str(message)),
+                ("next_actions", json.arr([next])),
+            ])
+            let shown = emit(
+                mut ctx,
+                payload,
+                call,
+                .None,
+                .None,
+                false,
+            )
+            note_viewer(call, shown, started_ns)
+            fail .Exit(1)
+        }
+    }
+    // `_validate_run_input`
+    let path = script.clone()
+    if !(files.is_file(path) && path.clone().lower().ends_with(".py") && paths.extension(path).is_some()) {
+        let (kind, message) = if !files.exists(path) { ("script_not_found", "Script file '${script}' not found.") } else if !files.is_file(path) { ("invalid_script_path", "Script path '${script}' is not a file.") } else {
+            (
+                "invalid_script_type",
+                "Expected a Python CAD script (.py), got '${script}'. Shell scripts cannot be executed by agentcad run.",
+            )
+        }
+        let found = candidates()
+        let actions: Vec<str> = if found.is_empty() {
+            message.push(" No Python scripts in this directory; write one first.")
+            ["agentcad docs quickstart"]
+        } else {
+            message.push(" Python scripts here: ${text.join(found, ", ")}.")
+            [cmd_run.reply.retry_command(call, args, .Some(n), [], []) for n in seq.first_n(found, 3)]
+        }
+        let payload = json.obj([
+            ("command", .Str("run")),
+            ("status", .Str("error")),
+            ("error_kind", .Str(kind)),
+            ("message", .Str(message)),
+            ("next_actions", json.arr(actions)),
+        ])
+        let shown = emit(
+            mut ctx,
+            payload,
+            call,
+            .None,
+            .None,
+            false,
+        )
+        note_viewer(call, shown, started_ns)
+        fail .Exit(1)
+    }
+    let manifest = ctx.manifest()?
+    let change: Option<changes_core.retention.Change> = .None
+    if experimental && !dry_run {
+        let retained = changes_core.retention.Change.new(ctx.layout.clone(), true)
+        retained.requirements = requirements.clone()
+        retained.defer_checks = args.flag("defer_checks")
+        retained.stage = args.flag("stage")
+        change = .Some(retained)
+    }
+    let run = Run { call: call.clone(), total, change, request: .None, manifest }
+    if key is .Some(key) {
+        let semantic = cmd_run.script.semantic(args, output, requirements)
+        let wanted = changes_core.requests.RunRequest.new(ctx.layout.clone(), key, .Some((script.clone(), semantic))) catch { e => fail fault(mut ctx, call, e, .None) }
+        let claim = wanted.begin() catch { e => fail fault(mut ctx, call, e, .None) }
+        match move claim.lock() {
+            .Ok(lock) => {
+                // No other process may use the key while this one runs.
+                defer host.Lock.release(move lock)
+                run.request = .Some(wanted)
+                watched(mut ctx, mut run, args, started_ns)?
+            }
+            .Err(reply) => {
+                ctx.emit(cmd_run.reply.finish(reply.payload, call, .None, .None, false))
+                if reply.code != 0 { fail .Exit(reply.code.to_i32()) }
+            }
+        }
+        return
+    }
+    watched(mut ctx, mut run, args, started_ns)?
+}
+
+/// Builds beside the watchdog, which ends the process when the time is over.
+priv fn watched(mut ctx: project.Ctx, mut run: Run, args: cmdline.Args, started_ns: i64) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } {
+    let shared = std.sync.Mutex.new(cmd_run.track.Tracker.empty())
+    defer cmd_run.track.drop_tracker(move shared)
+    let ended = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ended)
+    let call = run.call.clone()
+    scope {
+        let watchdog = fork { cmd_run.track.watch(shared, call, cmd_run.track.timeout_seconds(), ended) }
+        let done = try finish(mut ctx, mut run, shared, args, started_ns)
+        ended.notify_all()
+        std.tasks.Task.join_ok(move watchdog)
+        done?
+    }
+}
+
+/// Runs the build and answers. It only returns when the command needs an answer from elsewhere.
+priv fn finish(mut ctx: project.Ctx, mut run: Run, shared: std.sync.Mutex<cmd_run.track.Tracker>, args: cmdline.Args, started_ns: i64) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let dry_run = run.call.dry_run
+    let (payload, status): (json.Json, i32) = match move (try cmd_run.build.execute(mut run, shared, args)) {
+        .Ok(payload) => (payload, 0)
+        .Err(.Respond(payload, status)) => (payload, status)
+        .Err(.Defer) => fail project.Stop.Defer
+        .Err(.Error(e)) => {
+            cmd_run.track.discard_reservation(shared)
+            if run.request.is_none() || e.kind != versioning.Kind.Project { fail fault(mut ctx, run.call, e, run.change.take()) }
+            (project.layout.Fault.new(e.reason, e.message, e.suggestion).payload("run"), 1)
+        }
+        .Err(.Raise(message)) => {
+            match cmd_run.track.with_tracker(shared, { mut tracker => tracker.recover(message, .None, run.call) }) {
+                .Some(response) => (response, 0)
+                .None => {
+                    cmd_run.track.discard_reservation(shared)
+                    (json.obj([("command", .Str("run")), ("status", .Str("error")), ("message", .Str("Internal error: ${message}"))]), 1)
+                }
+            }
+        }
+    }
+    // The watchdog waits for the tracker, so it can't print a second response.
+    cmd_run.track.with_tracker(shared, { mut _tracker =>
+        let shown = emit(mut ctx, payload.clone(), run.call, run.change.take(), seq.as_view(run.request), args.flag("open_view"))
+        if !dry_run { note_viewer(run.call, shown, started_ns) }
+        // Ends here, so that no kernel teardown delays the exit. The system lets go of the retry key's lock.
+        ctx.log()
+        host.leave<()>(status)
+    })
+}

@@ -1,0 +1,145 @@
+// An image that lives in the kernel. Sizes and pixels are Pillow's.
+namespace render.canvas
+
+priv fn color(c: [i64; 3]) -> json.Json { json.arr([c[0], c[1], c[2]]) }
+
+pub struct Canvas {
+    id: i64,
+    width: i64,
+    height: i64,
+}
+
+priv fn Canvas.made(move answer: json.Json, width: i64, height: i64) -> Result<Canvas, str> { .Ok(Canvas { id: render.handle(answer, "image")?, width, height }) }
+
+pub fn Canvas.new(width: i64, height: i64, fill: [i64; 3]) -> Result<Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Canvas.made(render.ask("view_new", [("w", .Int(width)), ("h", .Int(height)), ("color", color(fill))])?, width, height)
+}
+
+pub fn Canvas.gray(width: i64, height: i64, value: i64) -> Result<Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Canvas.made(render.ask("view_new", [("w", .Int(width)), ("h", .Int(height)), ("color", .Int(value))])?, width, height)
+}
+
+pub fn Canvas.pixel(canvas: Canvas, x: i64, y: i64) -> Result<Vec<i64>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = render.ask("view_pixel_color", [("image", .Int(canvas.id)), ("x", .Int(x)), ("y", .Int(y))])?
+    .Ok(if answer.get("color") is .Some(c) { [found for v in c.items() if v.int() is .Some(found)] } else { [] })
+}
+
+pub fn Canvas.paste(canvas: Canvas, source: Canvas, x: i64, y: i64) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.ask("view_paste", [("dst", .Int(canvas.id)), ("src", .Int(source.id)), ("x", .Int(x)), ("y", .Int(y))]).map { move _ => () }
+}
+
+pub fn Canvas.paste_masked(canvas: Canvas, source: Canvas, mask: Canvas) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.ask("view_paste", [("dst", .Int(canvas.id)), ("src", .Int(source.id)), ("mask", .Int(mask.id))]).map { move _ => () }
+}
+
+pub fn Canvas.fill_masked(canvas: Canvas, fill: [i64; 3], mask: Canvas) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.ask("view_paste", [("dst", .Int(canvas.id)), ("color", color(fill)), ("mask", .Int(mask.id))]).map { move _ => () }
+}
+
+/// `image.resize((width, height), Image.Resampling.LANCZOS)`
+pub fn Canvas.resized(canvas: Canvas, width: i64, height: i64) -> Result<Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Canvas.made(
+        render.ask("view_resize", [("image", .Int(canvas.id)), ("w", .Int(width)), ("h", .Int(height))])?,
+        width,
+        height,
+    )
+}
+
+pub fn Canvas.copied(canvas: Canvas) -> Result<Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { canvas.resized(canvas.width, canvas.height) }
+
+pub fn Canvas.text(canvas: Canvas, x: i64, y: i64, text_: str, size: i64, fill: [i64; 3]) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.ask("view_text", [
+        ("image", .Int(canvas.id)),
+        ("x", .Int(x)),
+        ("y", .Int(y)),
+        ("text", .Str(text.copy(text_))),
+        ("size", .Int(size)),
+        ("color", color(fill)),
+    ]).map { move _ => () }
+}
+
+pub fn Canvas.line(canvas: Canvas, from: (i64, i64), to: (i64, i64), fill: [i64; 3], width: i64) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.ask("view_line", [
+        ("image", .Int(canvas.id)),
+        ("from", json.arr([from.0, from.1])),
+        ("to", json.arr([to.0, to.1])),
+        ("color", color(fill)),
+        ("width", .Int(width)),
+    ]).map { move _ => () }
+}
+
+/// `draw.rectangle`: both corners are inside.
+pub fn Canvas.rectangle(canvas: Canvas, corners: [i64; 4], fill: Option<[i64; 3]>, outline: Option<[i64; 3]>) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let request = json.obj([("image", .Int(canvas.id)), ("box", json.arr(corners))])
+    if fill is .Some(c) { request.set("fill", color(c)) }
+    if outline is .Some(c) { request.set("outline", color(c)) }
+    kernel.call("view_rect", request).map { move _ => () }
+}
+
+/// A filled circle of radius 3.
+pub fn Canvas.dot(canvas: Canvas, x: i64, y: i64, fill: [i64; 3]) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.ask("view_dot", [("image", .Int(canvas.id)), ("x", .Int(x)), ("y", .Int(y)), ("color", color(fill))]).map { move _ => () }
+}
+
+/// `draw.rounded_rectangle`, for the radii and outline widths of a `LabelStyle`.
+pub fn Canvas.rounded(canvas: Canvas, corners: [i64; 4], radius: i64, width: i64, fill: [i64; 3], outline: [i64; 3]) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.ask("view_rounded", [
+        ("image", .Int(canvas.id)),
+        ("box", json.arr(corners)),
+        ("radius", .Int(radius)),
+        ("width", .Int(width)),
+        ("fill", color(fill)),
+        ("outline", color(outline)),
+    ]).map { move _ => () }
+}
+
+pub fn Canvas.object_mask(canvas: Canvas, background: [i64; 3], threshold: i64) -> Result<Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Canvas.made(render.ask(
+        "view_object_mask",
+        [("image", .Int(canvas.id)), ("background", color(background)), ("threshold", .Int(threshold))],
+    )?, canvas.width, canvas.height)
+}
+
+pub fn Canvas.threshold(canvas: Canvas, above: i64) -> Result<Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Canvas.made(
+        render.ask("view_threshold", [("image", .Int(canvas.id)), ("threshold", .Int(above))])?,
+        canvas.width,
+        canvas.height,
+    )
+}
+
+/// ImageChops: "multiply", "subtract" or "lighter".
+pub fn Canvas.chop(canvas: Canvas, other: Canvas, kind: str) -> Result<Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Canvas.made(
+        render.ask("view_chop", [("a", .Int(canvas.id)), ("b", .Int(other.id)), ("kind", .Str(text.copy(kind)))])?,
+        canvas.width,
+        canvas.height,
+    )
+}
+
+pub fn Canvas.edge_mask(canvas: Canvas, object: Canvas) -> Result<Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Canvas.made(
+        render.ask("view_edge_mask", [("image", .Int(canvas.id)), ("mask", .Int(object.id))])?,
+        canvas.width,
+        canvas.height,
+    )
+}
+
+/// The number of pixels that are 255.
+pub fn Canvas.count(canvas: Canvas) -> Result<i64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { render.handle(render.ask("view_count", [("image", .Int(canvas.id))])?, "count") }
+
+pub fn Canvas.save(canvas: Canvas, path: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.ask("view_save", [("image", .Int(canvas.id)), ("path", .Str(text.copy(path)))]).map { move _ => () }
+}
+
+/// `draw.textbbox((0, 0), text)`: left, top, right, bottom.
+pub fn textbbox(text_: str, size: i64) -> Result<[i64; 4], str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = render.ask("view_textbbox", [("text", .Str(text.copy(text_))), ("size", .Int(size))])?
+    let v = if answer.get("box") is .Some(b) { [found for x in b.items() if x.int() is .Some(found)] } else { [] }
+    if v.len() == 4 { .Ok([v[0], v[1], v[2], v[3]]) } else { .Err("the geometry kernel gave no text box") }
+}
+
+/// Gives the memory back. Only a process that draws many pictures needs it, because the kernel keeps each one.
+pub fn Canvas.free(canvas: Canvas) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { let _ = render.ask("view_free", [("image", .Int(canvas.id))]) }
+
+pub fn free_all(images: [Canvas]) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { for image in images { image.free() } }

@@ -1,0 +1,292 @@
+// inspection_artifacts.py: saved evidence in bounded chunks. No geometry work.
+namespace inspection.artifacts
+
+pub const DEFAULT_CHUNK_BYTES: i64 = 3072
+
+pub const MAX_CHUNK_BYTES: i64 = 49152
+
+priv const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024
+
+pub fn unavailable(message: str) -> inspection.Failure {
+    inspection.Failure.of("ArtifactUnavailable", text.copy(message), "inspection_artifact_unavailable")
+}
+
+/// `_regular`: checks the path as written, links included.
+pub fn regular(path: str, boundary: str) -> str needs { std.sys.Fs } fails { inspection.Failure } {
+    let (path, boundary) = (inspection.util.absolute(path), inspection.util.absolute(boundary))
+    if !paths.is_relative_to(path, boundary) { fail unavailable("Use a returned artifact from this baseline and build root.") }
+    let candidate = text.copy(path)
+    loop {
+        if inspection.util.is_link(candidate) { fail unavailable("Inspection artifact reads cannot follow symlinks.") }
+        if candidate == boundary { break }
+        match paths.parent(candidate) { .Some(up) => candidate = up.to_owned(), .None => break }
+    }
+    if !files.is_file(path) {
+        fail unavailable("Artifact is missing, expired or evicted. Request fresh evidence; old bytes are not regenerated.")
+    }
+    path
+}
+
+priv fn read_object(path: str) -> (json.Json, str) needs { std.sys.Fs } fails { inspection.Failure } {
+    let raw = files.read(path) catch { e => fail inspection.util.io(e, path) }
+    if raw.len() > MAX_JSON_BYTES { fail unavailable("Inspection JSON exceeds the 32 MiB retrieval validation limit.") }
+    let content = match move usage.py.utf8(raw) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+    let value = match move json.parse(content) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+    if !value.is_obj() { fail unavailable("Inspection artifact is not a JSON object.") }
+    (value, geom_base.sha256(raw))
+}
+
+/// (digest, size, chunk) of one read of the file.
+priv fn read_chunk(path: str, offset: i64, length: i64) -> (str, i64, Vec<u8>) needs { std.sys.Fs } fails { inspection.Failure } {
+    let before = read_chunk_stamp(path)?
+    let data = files.read(path) catch { e => fail inspection.util.io(e, path) }
+    if read_chunk_stamp(path)? != before {
+        fail unavailable("Artifact changed during the read; restore its original bytes before retrying.")
+    }
+    let size = data.len().to_i64()
+    if size == 0 || offset >= size {
+        fail unavailable("artifact_offset must be smaller than the nonempty artifact's byte count.")
+    }
+    let chunk = data[offset.to_u64()..std.num.min(size, std.i64.saturating_add(offset, length)).to_u64()].to_vec()
+    (geom_base.sha256(data), size, chunk)
+}
+
+priv fn read_chunk_stamp(path: str) -> (u64, i64) needs { std.sys.Fs } fails { inspection.Failure } {
+    match (try files.stat(path)) { .Ok(m) => (m.len, m.modified.ns), .Err(e) => fail inspection.util.io(e, path) }
+}
+
+/// `_manifest`: the checked manifest of a baseline and the SHA-256 of its file.
+pub fn manifest(step: str) -> (json.Json, str) needs { std.sys.Fs } fails { inspection.Failure } {
+    let path = regular(geom_manifest.sibling(step, geom_manifest.MANIFEST_NAME), inspection.util.parent(step))?
+    let (saved, file_sha) = read_object(path)?
+    let checksum = match saved.remove("manifest_id") { .Some(v) => v, .None => fail inspection.Failure.new("KeyError", "'manifest_id'") }
+    let baseline = manifest_need(saved, "baseline")?
+    if !seq.is(manifest_need(saved, "schema_version")?.num(), geom_manifest.SCHEMA_VERSION.to_f64())
+        || !text.is(checksum.str(), geom_manifest.digest(saved)) || !text.is(manifest_need(baseline, "file")?.str(), geom_step.name(step)) {
+        fail unavailable("Geometry manifest integrity or baseline binding failed; restore the original manifest.")
+    }
+    saved.set("manifest_id", checksum)
+    let data = files.read(step) catch { e => fail inspection.util.io(e, step) }
+    // Reading zero bytes of an empty file is refused, as in Python.
+    if data.is_empty() {
+        fail unavailable("artifact_offset must be smaller than the nonempty artifact's byte count.")
+    }
+    if !text.is(manifest_need(baseline, "sha256")?.str(), geom_base.sha256(data)) {
+        fail unavailable("Baseline changed; restore the original geometry before retrieving its artifacts.")
+    }
+    (saved, file_sha)
+}
+
+priv fn manifest_need(row: json.Json, key: str) -> json.Json fails { inspection.Failure } {
+    match row.get(key).cloned() { .Some(v) => v, .None => fail inspection.Failure.new("KeyError", "'${key}'") }
+}
+
+priv fn binding(data: Option<view json.Json>, saved: json.Json) fails { inspection.Failure } {
+    let fits = if data is .Some(d) {
+        d.is_obj() && d.get("manifest_id") == saved.get("manifest_id")
+            && d.get("baseline_sha256") == saved.at("baseline").get("sha256")
+    } else { false }
+    if fits {} else { fail unavailable("Artifact belongs to another geometry manifest or baseline.") }
+}
+
+priv fn checked_report(path: str, saved: json.Json) -> (json.Json, str) needs { std.sys.Fs } fails { inspection.Failure } {
+    let (data, file_sha) = read_object(path)?
+    let checksum = match data.remove("sha256") { .Some(v) => v, .None => fail inspection.Failure.new("KeyError", "'sha256'") }
+    binding(.Some(data), saved)?
+    let revision = {
+        let out = ""
+        let count: u64 = 0
+        for item in data.text("analysis_revision").chars() {
+            if count == 16 { break }
+            count += 1
+            out.push_scalar(item)
+        }
+        out
+    }
+    if !text.is(checksum.str(), geom_manifest.digest(data)) || geom_step.name(path) != "report_${revision}.json" { fail unavailable("Inspection report integrity check failed.") }
+    (data, file_sha)
+}
+
+priv fn check_derived(path: str, saved: json.Json, mut cache: inspection.cache.Lease) -> str needs { std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let name = geom_step.name(path)
+    if name.starts_with("report_") { return checked_report(path, saved)?.1 }
+    if name.starts_with("bundle_") {
+        let (data, file_sha) = read_object(path)?
+        if name != "bundle_${geom_manifest.digest(data)[..16]}.json" { fail unavailable("Inspection bundle integrity check failed.") }
+        if data.has("manifest_id") { binding(.Some(data), saved)? } else {
+            // Older catalogues did not carry their own baseline binding.
+            let revision = {
+                let out = ""
+                let count: u64 = 0
+                for item in data.text("analysis_revision").chars() {
+                    if count == 16 { break }
+                    count += 1
+                    out.push_scalar(item)
+                }
+                out
+            }
+            let report = regular(inspection.util.join(inspection.util.parent(path), "report_${revision}.json"), inspection.util.parent(path))?
+            cache.validate([report.clone()], .None)?
+            if checked_report(report, saved)?.0.get("analysis_revision") != data.get("analysis_revision") { fail unavailable("Inspection bundle analysis binding failed.") }
+        }
+        return file_sha
+    }
+    let suffix = geom_step.suffix(path)
+    let metadata = regular("${path[..path.len() - suffix.len()]}.json", inspection.util.parent(path))?
+    cache.validate([metadata.clone()], .None)?
+    let (data, file_sha) = read_object(metadata)?
+    let checksum = match data.remove("metadata_sha256") { .Some(v) => v, .None => fail inspection.Failure.new("KeyError", "'metadata_sha256'") }
+    let request = match data.get("request").cloned() { .Some(v) => v, .None => fail inspection.Failure.new("KeyError", "'request'") }
+    binding(.Some(request), saved)?
+    let stem = geom_step.name(path)[..geom_step.name(path).len() - suffix.len()]
+    if !text.is(checksum.str(), geom_manifest.digest(data))
+        || !stem.ends_with("_${geom_manifest.digest(request)[..16]}") { fail unavailable("Inspection image evidence integrity check failed.") }
+    if suffix == ".png" { data.text("png_sha256").to_owned() } else { file_sha }
+}
+
+/// The arguments of `read_artifact`.
+pub struct Read {
+    file: str,
+    artifact: str,
+    offset: i64,
+    length: i64,
+    expected_sha256: Option<str>,
+    expected_expires_at: Option<str>,
+}
+
+/// The checks of `read_artifact` that come before any file is read.
+pub fn check_request(read: Read) fails { inspection.Failure } {
+    if read.offset < 0 || read.length < 1 || read.length > MAX_CHUNK_BYTES {
+        fail unavailable("Use nonnegative artifact_offset and artifact_bytes from 1 to ${MAX_CHUNK_BYTES}.")
+    }
+    if read.expected_sha256 is .Some(sha) {
+        if !inspection.util.is_hex(sha, 64) { fail unavailable("artifact_sha256 must be the returned 64-character SHA-256.") }
+    }
+    if read.offset != 0 && read.expected_sha256.is_none() {
+        fail unavailable("Continuation requires artifact_sha256 from the first chunk; never combine unpinned reads.")
+    }
+    if read.expected_expires_at is .Some(expiry) {
+        if (!(if inspection.util.from_iso(expiry) is .Some(t) { t.1 } else { false })) { fail unavailable("artifact_expires_at must be the expiry returned by the first chunk.") }
+    }
+    let a = read.artifact
+    if (a.is_empty() || a.contains("\u{0}") || a.contains("\\")
+        || seq.any(std.text.split_views(a, "/"), { p => p == ".." })) {
+        fail unavailable("Use manifest, baseline, or an exact returned inspection artifact reference.")
+    }
+}
+
+priv fn derived_name(name: str) -> bool { inspection.cache.is_group(name) }
+
+/// `read_artifact` for everything but search snapshots. `output_root` is `derived_dir` of the file.
+pub fn read_artifact(layout: project.layout.Layout, read: Read, output_root: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let source = inspection.util.absolute(read.file)
+    // A link must not expose some other file as the baseline or a companion of it.
+    let _ = regular(source, inspection.util.parent(source))?
+    let step = inspection.util.resolve(source)
+    let (saved, manifest_sha) = manifest(step)?
+    let root = inspection.util.join(inspection.util.absolute(output_root), "inspection")
+    let path = if read.artifact == "manifest" || read.artifact == geom_manifest.MANIFEST_NAME { geom_manifest.sibling(step, geom_manifest.MANIFEST_NAME) } else if read.artifact == "baseline" { step.clone() } else if geom_step.name(read.artifact) == read.artifact { inspection.util.join(root, read.artifact) } else { inspection.util.absolute(read.artifact) }
+    let path = inspection.util.absolute(path)
+    let durable = path == step || path == geom_manifest.sibling(step, geom_manifest.MANIFEST_NAME)
+    // A standalone input can already have a cache beside it.
+    let parent = inspection.util.parent(path)
+    if !durable && ((parent != root && parent != inspection.util.join(inspection.util.parent(step), "inspection"))
+        || !derived_name(geom_step.name(path))) {
+        fail unavailable(
+            "Only this baseline, geometry_manifest.json, and returned inspection reports/bundles/images are retrievable.",
+        )
+    }
+    let owner = ""
+    if durable { let _ = regular(path, inspection.util.parent(step))? } else {
+        owner = inspection.util.parent(inspection.util.parent(path))
+        let _ = regular(path, inspection.util.absolute(owner))?
+    }
+    let baseline_sha = saved.at("baseline").text("sha256").to_owned()
+    let target = Target { step, path, saved, baseline_sha }
+    if durable {
+        let required = if target.path == target.step { target.baseline_sha.clone() } else { manifest_sha }
+        return answer(layout, read, target, json.obj([("state", .Str("durable"))]), required)?
+    }
+    let held = inspection.cache.Lease.open(layout, .Some(owner), [target.path.clone()])?
+    defer inspection.cache.Lease.close(move held)
+    held.validate([target.path.clone()], seq.as_view(read.expected_expires_at))?
+    let required = check_derived(target.path, target.saved, mut held)?
+    let retention = held.reference()?
+    answer(layout, read, target, retention, required)?
+}
+
+/// A checked file of one baseline.
+priv struct Target {
+    step: str,
+    path: str,
+    saved: json.Json,
+    baseline_sha: str,
+}
+
+/// The chunk that was asked for, and how to get the next one.
+priv fn answer(layout: project.layout.Layout, read: Read, target: Target, move retention: json.Json, required: str) -> json.Json needs { std.sys.Fs } fails { inspection.Failure } {
+    let (step, path) = (target.step.clone(), target.path.clone())
+    let expected_expiry = seq.as_view(read.expected_expires_at)
+    let expires = retention.str_at("expires_at").cloned()
+    if expected_expiry.is_some() && seq.as_view(expires) != expected_expiry {
+        fail unavailable("Artifact retention changed since the first chunk. Start a new read; old evidence is not substituted.")
+    }
+    if read.offset != 0 && expires.is_some() && expected_expiry.is_none() {
+        fail unavailable(
+            "Continuation of retained evidence requires artifact_expires_at; copy next.cli or next.mcp from the first chunk.",
+        )
+    }
+    let (digest, total, chunk) = read_chunk(path, read.offset, read.length)?
+    if digest != required { fail unavailable("Artifact bytes do not match their saved evidence hash.") }
+    if (if read.expected_sha256 is .Some(s) { s != digest } else { false }) {
+        fail unavailable("Artifact changed since the first chunk; restore the original bytes. No replacement was returned.")
+    }
+    let next_offset = read.offset + chunk.len().to_i64()
+    let complete = next_offset == total
+    let build = layout.build_root.clone()
+    let args = json.obj([
+        ("file", .Str(step.clone())),
+        ("cwd", .Str(layout.project_root.clone())),
+        ("build_dir", .Str(build.clone())),
+        ("artifact", .Str(path.clone())),
+        ("artifact_sha256", .Str(digest.clone())),
+        ("artifact_offset", .Int(next_offset)),
+        ("artifact_bytes", .Int(read.length)),
+    ])
+    let command: Vec<str> = [
+        "agentcad", "inspect", step.clone(), "--artifact", path.clone(), "--artifact-sha256", digest.clone(), "--artifact-offset", "$next_offset",
+        "--artifact-bytes", "${read.length}", "--build-dir", build.clone(),
+    ]
+    if expires is .Some(expires) {
+        args.set("artifact_expires_at", .Str(expires.clone()))
+        command.push("--artifact-expires-at")
+        command.push(expires.clone())
+    }
+    let mime = if path == step { "model/step" } else if geom_step.suffix(path) == ".png" { "image/png" } else { "application/json" }
+    let next = if complete { json.Json.Null } else {
+        json.obj([("cli", .Str(shlex.join(command))), ("mcp", json.obj([("tool", .Str("inspect")), ("arguments", args)]))])
+    }
+    json.obj([
+        ("command", .Str("inspect")),
+        ("status", .Str("success")),
+        ("manifest_id", target.saved.at("manifest_id").to_owned()),
+        ("version", target.saved.at("version").to_owned()),
+        ("baseline_sha256", .Str(target.baseline_sha.clone())),
+        (
+            "artifact",
+            json.obj([
+                ("reference", .Str(path.clone())),
+                ("sha256", .Str(digest.clone())),
+                ("total_bytes", .Int(total)),
+                ("mime_type", .Str(mime.clone())),
+                ("encoding", .Str("base64")),
+                ("offset", .Int(read.offset)),
+                ("returned_bytes", .Int(chunk.len().to_i64())),
+                ("data", .Str(viewer.proc.base64(chunk))),
+                ("complete", .Bool(complete)),
+                ("retention", retention),
+            ]),
+        ),
+        ("next", next),
+    ])
+}

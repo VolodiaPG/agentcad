@@ -1,0 +1,99 @@
+// file_detect.py: what a file is, by extension and first bytes, before the kernel sees it.
+namespace geom_step.detect
+
+/// The format an extension stands for, such as `.stp` for `step`.
+pub fn format_of_extension(ext: str) -> Option<view str> {
+    .Some(match ext {
+        ".step" | ".stp" => "step"
+        ".brep" => "brep"
+        ".stl" => "stl"
+        ".iges" | ".igs" => "iges"
+        ".3mf" => "3mf"
+        ".obj" => "obj"
+        ".dxf" => "dxf"
+        ".svg" => "svg"
+        ".glb" => "glb"
+        ".gltf" => "gltf"
+        ".ply" => "ply"
+        _ => return .None
+    })
+}
+
+/// `is_recognized_cad_extension`.
+pub fn is_recognized_cad_extension(path: str) -> bool { format_of_extension(geom_step.suffix(path).lower()).is_some() }
+
+priv fn category(format: str) -> str {
+    match format {
+        "step" | "brep" => "tier0_brep"
+        "stl" => "tier1_mesh"
+        "glb" | "gltf" | "ply" => "display_format"
+        _ => "tier2_recognized"
+    }
+}
+
+priv fn found(kind: str, format: Option<view str>, ext: str, size: u64) -> json.Json {
+    json.obj([
+        ("category", .Str(text.copy(kind))),
+        ("format", json.of(format.cloned())),
+        ("extension", .Str(text.copy(ext))),
+        ("size_bytes", .Int(size.to_i64())),
+    ])
+}
+
+/// `detect_file_type`: a classification with `category`, `format`, `extension` and `size_bytes`. It never fails.
+pub fn detect(path: str) -> json.Json needs { std.sys.Fs } {
+    let shown = geom_step.posix(path)
+    let p = shown
+    let ext = geom_step.suffix(path).lower()
+    if !files.exists(p) {
+        if ((try std.sys.Fs.stat(p)).map { move m => (m.kind == .Symlink) }.unwrap_or(false)) {
+            return detect_with(found("not_a_file", .None, ext, 0), "reason", "broken_symlink")
+        }
+        return found("missing", .None, ext, 0)
+    }
+    if files.is_dir(p) {
+        return detect_with(found("not_a_file", .None, "", 0), "reason", "directory")
+    }
+    let size = match (try files.stat(p)) {
+        .Ok(m) => m.len
+        .Err(e) => return detect_with(found("not_a_file", .None, ext, 0), "reason", os_error(e, shown))
+    }
+    if size == 0 { return found("empty", format_of_extension(ext), ext, 0) }
+    let head = match (try files.read_head(p, 512)) {
+        .Ok(head) => head
+        .Err(e) => return detect_with(found("not_a_file", .None, ext, size), "reason", os_error(e, shown))
+    }
+    let magic = detect_magic(head)
+    let .Some(expected) = format_of_extension(ext) else { return found("unknown_format", magic, ext, size) }
+    if magic is .Some(actual) {
+        if actual != expected && !(expected == "3mf" && actual == "zip") { return detect_with(found("malformed", magic, ext, size), "expected_format", expected) }
+    }
+    found(category(expected), .Some(expected), ext, size)
+}
+
+priv fn detect_with(move report: json.Json, key: str, value: str) -> json.Json {
+    report.set(key, .Str(text.copy(value)))
+    report
+}
+
+/// `str(OSError)`.
+priv fn os_error(e: std.sys.IoError, path: str) -> str {
+    let code = files.code(e) ?? 0
+    let text_ = files.reason(e)
+    let why = (text.first_part(text_, " (os error") ?? "").to_owned()
+    "[Errno ${code}] ${why}: ${geom_base.py_repr(.Str(text.copy(path)))}"
+}
+
+priv fn detect_magic(head: [u8]) -> Option<view str> {
+    if seq.starts_with(head, text.bytes("ISO-10303-21")) { return .Some("step") }
+    if seq.starts_with(head, text.bytes("DBRep_DrawableShape")) { return .Some("brep") }
+    if seq.starts_with(head, text.bytes("glTF")) { return .Some("glb") }
+    if seq.starts_with(head, text.bytes("PK\u{3}\u{4}")) { return .Some("zip") }
+    if seq.starts_with(head, text.bytes("ply\n")) || seq.starts_with(head, text.bytes("ply\r\n"))
+        || seq.starts_with(head, text.bytes("ply ")) { return .Some("ply") }
+    let text_ = text.lossy(head).trim_start_view().lower()
+    if text_.starts_with("<!doctype html") || text_.starts_with("<html") { return .Some("html") }
+    if text_.starts_with("<?xml") || text_.starts_with("<svg") { return .Some("svg") }
+    if text_.starts_with("solid ") { return .Some("stl") }
+    .None
+}

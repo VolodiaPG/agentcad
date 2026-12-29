@@ -1,0 +1,750 @@
+// Immutable source, core geometry and diagnostics of every attempt (change_store.py).
+namespace changes_core.store
+
+priv const ATTEMPTS: str = ".agentcad/changes/attempts"
+
+priv const WORKING: str = ".agentcad/changes/working.json"
+
+/// `_safe_json`: unusual numbers are kept as text.
+priv fn safe(value: json.Json) -> json.Json {
+    match value {
+        .Obj(items) => .Obj([(k.clone(), safe(v)) for (k, v) in items])
+        .Arr(items) => .Arr([safe(v) for v in items])
+        .Float(v) => if v.is_finite() { .Float(v) } else { .Str(versioning.py_repr(value)) }
+        other => other.clone()
+    }
+}
+
+/// `_sealed(kind, **fields)`: the digest is appended, and the order of the fields is kept.
+pub fn sealed(kind: str, move fields: Vec<(str, json.Json)>) -> json.Json fails { versioning.Error } {
+    let record = json.obj([("schema_version", .Int(1)), ("kind", .Str(text.copy(kind)))])
+    record.update(json.obj(fields))
+    let record = safe(record)
+    let digest = changes_core.contract.digest(record)?
+    record.set("content_sha256", .Str(digest))
+    record
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).map { move m => (m.kind == .Symlink) }.unwrap_or(false) }
+
+pub fn write_bytes_once(path: str, data: [u8]) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    if versioning.publish_new(path, data)? { return }
+    if !is_link(path) && versioning.read_bytes(path)? == data { return }
+    fail versioning.Error.store("Retained artifact cannot be overwritten: ${text.copy(path)}")
+}
+
+priv fn write_json_once(path: str, record: json.Json) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    if versioning.publish_new(path, versioning.json_bytes(record))? { return }
+    if !is_link(path) && json.same(versioning.read_json(path)?, record) { return }
+    fail versioning.Error.store("Retained record cannot be overwritten: ${text.copy(path)}")
+}
+
+/// `Path.suffix`.
+pub fn suffix(name: str) -> str {
+    let last: view str = text.last_part(name, "/") ?? ""
+    match text.rfind(last, ".") {
+        .Some(at) => if at > 0 && at + 1 < last.len() { last[at..].clone() } else { "" }
+        .None => ""
+    }
+}
+
+pub struct ChangeStore {
+    root: str,
+}
+
+/// The keyword arguments of `ChangeStore.begin`. Json::Null stands for None.
+pub struct Begin {
+    command: str,
+    label: str,
+    source: Vec<u8>,
+    source_name: str,
+    model: json.Json,
+    legacy_baseline: json.Json,
+    staged: bool,
+    requirements: json.Json,
+    defer_checks: bool,
+    recovery: json.Json,
+    expected_selection: json.Json,
+    recovery_policy: json.Json,
+}
+
+pub fn ChangeStore.new(build_root: str) -> ChangeStore needs { std.sys.Fs } {
+    ChangeStore {
+        root: paths.resolve(build_root),
+    }
+}
+
+/// A path inside the build directory that no link leads out of it.
+pub fn ChangeStore.path(change_store: ChangeStore, relative: str) -> str needs { std.sys.Fs } fails { versioning.Error } {
+    let path = paths.join(change_store.root, relative)
+    let resolved = paths.resolve(path)
+    if !paths.is_relative_to(resolved, change_store.root) {
+        fail versioning.Error.store(
+            "Change history path escapes the selected build root: ${resolved.clone()} (root: ${change_store.root.clone()}).",
+        )
+    }
+    let item: Option<str> = .Some(path.clone())
+    while item is .Some(current) {
+        if current == change_store.root { break }
+        if is_link(current) {
+            fail versioning.Error.store("Change history must not follow symlinks: ${current.clone()}")
+        }
+        item = paths.parent(current).cloned()
+    }
+    path
+}
+
+/// The working selection.
+pub fn ChangeStore.state(change_store: ChangeStore) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let path = change_store.path(WORKING)?
+    if !files.exists(path) {
+        return json.obj([("schema_version", .Int(1)), ("revision_id", json.Json.Null), ("selection_generation", .Int(0))])
+    }
+    change_store.read_state(path) catch { e => fail if e.caught() { versioning.Error.store("Cannot read change working selection: ${e.message}") } else { e } }
+}
+
+priv fn ChangeStore.read_state(change_store: ChangeStore, path: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let state = versioning.read_json(path)?
+    if !state.is_obj() { fail versioning.Error.value("working selection must be an object") }
+    let schema = versioning.need(state, "schema_version")?
+    let good = json.same(schema, .Int(1))
+        && (if versioning.need(state, "selection_generation")?.int() is .Some(g) { g >= 0 } else { false }) && {
+        let revision = versioning.need(state, "revision_id")?
+        revision.is_null() || (if revision.str() is .Some(r) { changes_core.checks.is_revision(r) } else { false })
+    }
+    if !good { fail versioning.Error.value("invalid working selection") }
+    state
+}
+
+pub fn ChangeStore.working_revision_id(change_store: ChangeStore) -> json.Json needs { std.sys.Fs } fails { versioning.Error } { change_store.state()?.at("revision_id").to_owned() }
+
+pub fn ChangeStore.attempt(change_store: ChangeStore, revision: str) -> Attempt needs { std.sys.Fs } fails { versioning.Error } {
+    if !changes_core.checks.is_revision(revision) { fail versioning.Error.store("Use a returned retained-change revision ID.") }
+    let directory = change_store.path("${ATTEMPTS}/${revision}")?
+    Attempt { store: change_store.clone(), revision_id: text.copy(revision), directory }
+}
+
+pub fn ChangeStore.begin(change_store: ChangeStore, move args: Begin) -> Attempt needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    if !files.is_file(paths.join(change_store.root, "agentcad.json")) {
+        fail versioning.Error.store("Initialize the selected build history before retaining changes.")
+    }
+    if !(args.command == "run" || args.command == "import") {
+        fail versioning.Error.store("An attempt needs a run/import command and exact source bytes.")
+    }
+    if !args.model.is_obj() {
+        fail versioning.Error.store("An attempt needs an explicit promotion mode and model settings.")
+    }
+    let _ = change_store.path(".agentcad/changes")?
+    let revision = "r_${versioning.uuid4_hex()?}"
+    let attempt = change_store.attempt(revision)?
+    let _lock = versioning.version_lock(change_store.root)?
+    defer versioning.VersionLock.release(move _lock)
+    let state = change_store.state()?
+    if !args.expected_selection.is_null() && !json.same(state, args.expected_selection) {
+        let error = versioning.Error.store("Recovery selection changed; inspect the newer work and use a new request key.")
+        error.reason = "recovery_selection_changed"
+        fail error
+    }
+    let previous = json.Json.Null
+    if state.at("revision_id").str().cloned() is .Some(parent) {
+        if !parent.is_empty() {
+            previous = change_store.attempt(parent)?.read("request.json", "attempt_request")?.taken("check_policy")
+        }
+    }
+    if !args.recovery.is_null() {
+        if !text.is(versioning.need(args.recovery, "source_sha256")?.str(), versioning.sha256_hex(args.source)) { fail versioning.Error.store("Recovery source differs from the pinned request bytes.") }
+        if !previous.is_null() && !json.same(previous, args.recovery_policy) {
+            fail versioning.Error.store("Recovery requirements changed; inspect the selected work before retrying.")
+        }
+        previous = args.recovery_policy.clone()
+    }
+    let profile = args.model.get("validation_profile").cloned() ?? .Str("deliverable")
+    let policy = changes_core.checks.compile_policy(args.requirements, .Some(previous), true, profile)? ?? json.Json.Null
+    if args.defer_checks && policy.is_null() {
+        fail versioning.Error.store("--defer-checks requires declared or inherited requirements.")
+    }
+    let inputs: Vec<json.Json> = []
+    let errors: Vec<(str, json.Json)> = []
+    for spec in policy.at("checks").items() {
+        if !text.is(spec.at("settings").at("kind").str(), "preserve_cylinders") { continue }
+        let id = versioning.need_str(spec, "check_id")?
+        match (try change_store.capture_baseline(attempt, spec, id)) {
+            .Ok(artifact) => inputs.push(artifact)
+            .Err(e) => if e.caught() { errors.push((id, .Str(e.message))) } else { fail e }
+        }
+    }
+    let source_path = paths.join(attempt.directory, "source${suffix(args.source_name).lower()}")
+    write_bytes_once(source_path, args.source)?
+    let promotions = changes_core.promotion.PromotionStore.new(change_store.root)
+    let automatic = if args.defer_checks && !args.staged { promotions.automatic_seed(revision)? } else { json.Json.Null }
+    let generation = match (if versioning.need(state, "selection_generation")?.int() is .Some(g) { num.checked_add(g, 1) } else { Option<i64>.None }) { .Some(v) => v, .None => fail versioning.Error.value("invalid working selection") }
+    let fields: Vec<(str, json.Json)> = [
+        ("revision_id", json.Json.Str(revision.clone())),
+        ("parent_revision_id", state.at("revision_id").to_owned()),
+        ("selection_generation", .Int(generation)),
+        ("started_ns", .Int(clock.now_ns())),
+        ("command", .Str(args.command.clone())),
+        ("label", .Str(args.label.clone())),
+        ("model", args.model.clone()),
+        ("legacy_baseline", args.legacy_baseline.clone()),
+        ("promotion_mode", .Str((if args.staged { "staged" } else { "automatic" }))),
+        ("source", attempt.artifact(source_path, "source", args.source_name)?),
+        ("check_policy", policy),
+        ("check_inputs", .Arr(inputs)),
+        ("baseline_errors", .Obj(errors)),
+        ("defer_checks", .Bool(args.defer_checks)),
+    ]
+    if !args.recovery.is_null() { fields.push(("recovery", args.recovery.clone())) }
+    if automatic.truthy() { fields.push(("automatic_promotion", automatic)) }
+    let request = sealed("attempt_request", fields)?
+    write_json_once(paths.join(attempt.directory, "request.json"), request)?
+    let selection = change_store.path(WORKING)?
+    let had = files.exists(selection)
+    versioning.atomic_write_json(selection, json.obj([
+        ("schema_version", .Int(1)),
+        ("revision_id", .Str(revision.clone())),
+        ("selection_generation", .Int(generation)),
+    ]))?
+    if (try promotions.cancel_superseded()) is .Err(error) {
+        // A begin that did not finish must not leave its attempt as the selected work.
+        if had { versioning.atomic_write_json(selection, state)? } else { let _ = try std.sys.Fs.remove(selection) }
+        fail error
+    }
+    attempt
+}
+
+priv fn ChangeStore.capture_baseline(change_store: ChangeStore, attempt: Attempt, spec: json.Json, id: str) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let baseline_id = versioning.need_str(versioning.need(spec, "settings")?, "baseline_revision_id")?
+    let baseline = change_store.read(baseline_id)?
+    let inputs = versioning.need(versioning.need(baseline, "candidate")?, "inputs")?
+    let artifact: view json.Json = match (seq.find(inputs.items(), { a => text.is(a.at("role").str(), "geometry") })) { .Some(v) => v, .None => fail versioning.Error.value("") }
+    let data = versioning.read_bytes(change_store.attempt(baseline_id)?.verify(artifact)?)?
+    if !text.is(artifact.at("sha256").str(), versioning.sha256_hex(data)) { fail versioning.Error.store("Preservation baseline changed during capture.") }
+    let relative = paths.relative_to(attempt.directory, change_store.root) ?? ""
+    let path = change_store.path("${relative}/baselines/${id}.step")?
+    write_bytes_once(path, data)?
+    attempt.artifact(path, "input", "baseline:${id}")?
+}
+
+/// Every verified record of one attempt.
+pub fn ChangeStore.read(change_store: ChangeStore, revision: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    change_store.read_unchecked(revision) catch { e => fail if e.kind != versioning.Kind.Store && e.caught() { versioning.Error.store("Cannot read retained change ${revision}: ${e.message}") } else { e } }
+}
+
+priv fn ChangeStore.read_unchecked(change_store: ChangeStore, revision: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let attempt = change_store.attempt(revision)?
+    let request = attempt.read("request.json", "attempt_request")?
+    if !text.is(versioning.need(request, "revision_id")?.str(), revision) { fail versioning.Error.store("Retained request identifies a different attempt.") }
+    let _ = attempt.verify(versioning.need(request, "source")?)?
+    for artifact in request.at("check_inputs").items() { let _ = attempt.verify(artifact)? }
+    if request.at("check_policy").truthy() { changes_core.contract.check(request.at("check_policy"), .Some("target_policy"))? }
+    let core = if files.exists(paths.join(attempt.directory, "core.json")) { attempt.read("core.json", "attempt_core")? } else { json.Json.Null }
+    let (candidate, receipt, policy) = (json.Json.Null, json.Json.Null, json.Json.Null)
+    if !core.is_null() {
+        candidate = attempt.read_shared("candidate.json", "candidate")?
+        receipt = attempt.read_shared("receipt.json", "change_receipt")?
+        policy = attempt.read_shared("policy.json", "target_policy")?
+        for (name, record) in [
+            ("candidate_sha256", seq.lent(candidate)),
+            ("receipt_sha256", seq.lent(receipt)),
+            ("policy_sha256", seq.lent(policy)),
+        ] {
+            if !json.same(versioning.need(core, name)?, versioning.need(record, "content_sha256")?) { fail versioning.Error.store("Core record references different retained evidence.") }
+        }
+        let inputs = versioning.need(candidate, "inputs")?.items()
+        if (!text.is(versioning.need(candidate, "revision_id")?.str(), revision) || !json.same(
+            versioning.need(candidate, "parent_revision_id")?,
+            versioning.need(request, "parent_revision_id")?,
+        ) || !json.same(versioning.need(candidate, "model")?, versioning.need(request, "model")?) || !json.same(versioning.need(candidate, "promotion_mode")?, versioning.need(request, "promotion_mode")?) || !seq.any(inputs, { a => json.same(a, request.at("source")) }) || seq.any(request.at("check_inputs").items(), { a => !seq.any(inputs, { b => json.same(a, b) }) })) { fail versioning.Error.store("Candidate does not match its retained attempt.") }
+        if request.at("check_policy").truthy() && !json.same(policy, request.at("check_policy")) { fail versioning.Error.store("Core policy does not match the original request policy.") }
+        let pinned = receipt.at("candidate")
+        let target = versioning.need_str(policy, "target_id")?
+        if !json.same(pinned.at("content_sha256"), candidate.at("content_sha256"))
+            || !json.same(pinned.at("model_fingerprint"), candidate.at("model_fingerprint")) || !text.is(receipt.at("target_id").str(), target) || !json.same(receipt.at("policy").at("sha256"), policy.at("content_sha256")) || !json.same(candidate.at("target_policies").at(target), receipt.at("policy")) {
+            fail versioning.Error.store("Retained receipt, policy, and candidate do not share the same scope.")
+        }
+        for item in inputs { let _ = attempt.verify(item)? }
+    }
+    let outcome = if files.exists(paths.join(attempt.directory, "outcome.json")) { attempt.read("outcome.json", "attempt_outcome")? } else { json.Json.Null }
+    if !outcome.is_null() && (core.is_null()
+        || !json.same(versioning.need(outcome, "core_sha256")?, versioning.need(core, "content_sha256")?)) { fail versioning.Error.store("Outcome is not bound to this attempt's core snapshot.") }
+    if !outcome.is_null() {
+        for item in versioning.need(outcome, "artifacts")?.items() { let _ = attempt.verify(item)? }
+    }
+    json.obj([
+        ("status", .Str((if outcome.is_null() { "in_progress" } else { "completed" }))),
+        ("request", request),
+        ("candidate", candidate),
+        ("receipt", receipt),
+        ("policy", policy),
+        ("outcome", outcome),
+    ])
+}
+
+/// The names of the attempt directories.
+pub fn ChangeStore.attempt_names(change_store: ChangeStore) -> Vec<(str, str)> needs { std.sys.Fs } fails { versioning.Error } {
+    let directory = change_store.path(ATTEMPTS)?
+    if !files.exists(directory) { return [] }
+    [pair for pair in move versioning.entries(directory)? if changes_core.checks.is_revision(pair.0)]
+}
+
+pub fn ChangeStore.list_attempts(change_store: ChangeStore) -> Vec<json.Json> needs { std.sys.Fs } fails { versioning.Error } {
+    let requests: Vec<json.Json> = []
+    for (name, path) in move change_store.attempt_names()? {
+        if files.exists(paths.join(path, "request.json")) { requests.push(change_store.read(name)?.at("request").to_owned()) }
+    }
+    requests.sort_by_key { r => r.at("selection_generation").int() ?? 0 }
+    requests
+}
+
+/// The latest check receipt and its lifecycle.
+pub fn ChangeStore.read_checks(change_store: ChangeStore, revision: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let saved = change_store.read(revision)?
+    let attempt = change_store.attempt(revision)?
+    let terminal = paths.join(attempt.directory, "checks_complete.json")
+    let receipt = saved.at("receipt").to_owned()
+    let pending = receipt.is_null() || seq.any(receipt.at("checks").items(), { r => text.is(r.at("state").str(), "pending") })
+    let lifecycle = if pending { "pending" } else { "completed" }
+    let path: Option<str> = if receipt.is_null() { .None } else { .Some(paths.join(attempt.directory, "receipt.json")) }
+    if files.exists(terminal) {
+        receipt = attempt.read_shared("checks_complete.json", "change_receipt")?
+        if saved.at("receipt").is_null()
+            || !json.same(read_checks_core(receipt), read_checks_core(saved.at("receipt"))) { fail versioning.Error.store("Completed checks changed original core evidence.") }
+        lifecycle = "completed"
+        path = .Some(terminal)
+    } else if files.exists(paths.join(attempt.directory, "checks_running.json")) {
+        let running = attempt.read("checks_running.json", "checks_running")?
+        if !json.same(
+            versioning.need(running, "candidate_sha256")?,
+            versioning.need(saved.at("candidate"), "content_sha256")?,
+        ) { fail versioning.Error.store("Running checks identify another candidate.") }
+        lifecycle = "running"
+    }
+    if !receipt.is_null() {
+        let rebuilt = changes_core.contract.make_change_receipt(
+            saved.at("candidate"),
+            saved.at("policy"),
+            receipt.at("checks").items(),
+            json.Json.Null,
+        )?
+        if !json.same(rebuilt, receipt) {
+            fail versioning.Error.store("Check receipt does not match its pinned candidate and policy.")
+        }
+    }
+    json.obj([
+        ("revision_id", .Str(text.copy(revision))),
+        ("lifecycle", .Str(lifecycle.clone())),
+        ("receipt", receipt),
+        (
+            "receipt_path",
+            json.of(if path is .Some(p) { .Some(p.clone()) } else { .None }),
+        ),
+    ])
+}
+
+priv fn read_checks_core(r: json.Json) -> json.Json {
+    .Arr(
+        [c.clone() for c in r.at("checks").items() if match c.at("check_id").str() { .Some("execution") | .Some("written_geometry") => true, _ => false }],
+    )
+}
+
+/// `complete_checks`. It needs `measure`, and fails before any write without it.
+pub fn ChangeStore.complete_checks(change_store: ChangeStore, revision: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let checked = change_store.complete_saved_checks(revision)?
+    checked.update(changes_core.promotion.PromotionStore.new(change_store.root).complete_automatic(revision)?)
+    checked
+}
+
+priv fn ChangeStore.complete_saved_checks(change_store: ChangeStore, revision: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let observed = change_store.read_checks(revision)?
+    if text.is(observed.at("lifecycle").str(), "completed") { return observed }
+    let attempt = change_store.attempt(revision)?
+    // A lock for each attempt, so that different revisions can evaluate at the same time.
+    let _lock = versioning.version_lock(attempt.directory)?
+    defer versioning.VersionLock.release(move _lock)
+    let current = change_store.read_checks(revision)?
+    if text.is(current.at("lifecycle").str(), "completed") { return current }
+    let saved = change_store.read(revision)?
+    let candidate = saved.at("candidate")
+    if candidate.is_null() {
+        fail versioning.Error.store("The build has not published its core snapshot; wait before completing checks.")
+    }
+    write_json_once(
+        paths.join(attempt.directory, "checks_running.json"),
+        sealed("checks_running", [("candidate_sha256", candidate.at("content_sha256").to_owned())])?,
+    )?
+    let core = attempt.read("core.json", "attempt_core")?
+    let response = versioning.need(core, "response")?
+    let results = {
+        let out: Vec<json.Json> = []
+        for c in saved.at("receipt").at("checks").items() {
+            if match c.at("check_id").str() { .Some("execution") | .Some("written_geometry") => true, _ => false } { out.push(c.clone()) }
+        }
+        out
+    }
+    results.append_move(attempt.evaluate(candidate, saved.at("policy"), response)?)
+    let receipt = changes_core.contract.make_change_receipt(candidate, saved.at("policy"), results, json.Json.Null)?
+    write_json_once(paths.join(attempt.directory, "checks_complete.json"), receipt)?
+    change_store.read_checks(revision)?
+}
+
+pub struct Attempt {
+    store: ChangeStore,
+    revision_id: str,
+    directory: str,
+}
+
+/// `value.get("validation")...get("is_valid", value.get("metrics")...get("is_valid"))`.
+priv fn verdict(response: json.Json) -> json.Json {
+    match response.at("validation").get("is_valid") {
+        .Some(v) => v.to_owned()
+        .None => response.at("metrics").at("is_valid").to_owned()
+    }
+}
+
+/// The declared output paths of a response, in the order of a Python dict.
+priv fn declare(mut declared: Vec<(str, str)>, value: json.Json, name: str) {
+    match value {
+        .Str(s) => {
+            for i in 0..declared.len() {
+                if declared[i].0 == name {
+                    declared[i].1 = s.clone()
+                    return
+                }
+            }
+            declared.push((text.copy(name), s.clone()))
+        }
+        .Obj(items) => for (k, v) in items { declare(mut declared, v, "${name}.${k}") }
+        .Arr(items) => for i in 0..items.len() { declare(mut declared, items[i], "${name}.${i}") }
+        _ => {}
+    }
+}
+
+priv fn Attempt.relative(attempt: Attempt) -> str { paths.relative_to(attempt.directory, attempt.store.root) ?? "" }
+
+priv fn Attempt.inside(attempt: Attempt, name: str) -> str needs { std.sys.Fs } fails { versioning.Error } { attempt.store.path("${attempt.relative()}/${name}")? }
+
+pub fn Attempt.read(attempt: Attempt, name: str, kind: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } { attempt.load(name, kind, false)? }
+
+pub fn Attempt.read_shared(attempt: Attempt, name: str, kind: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } { attempt.load(name, kind, true)? }
+
+priv fn Attempt.load(attempt: Attempt, name: str, kind: str, shared: bool) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let path = attempt.inside(name)?
+    attempt.verified(path, kind, shared) catch { e => fail if e.caught() { versioning.Error.store("Cannot read retained ${name}: ${e.message}") } else { e } }
+}
+
+priv fn Attempt.verified(attempt: Attempt, path: str, kind: str, shared: bool) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let data = versioning.read_json(path)?
+    if !data.is_obj() { fail versioning.Error.value("record must be an object") }
+    if shared { return changes_core.contract.validate(data, .Some(kind))? }
+    if !text.is(data.at("kind").str(), kind) || !json.same(data.at("schema_version"), .Int(1))
+        || !text.is(data.at("content_sha256").str(), changes_core.contract.body_digest(data)?) { fail versioning.Error.value("record integrity check failed") }
+    data
+}
+
+pub fn Attempt.artifact(this: Attempt, path: str, role: str, name: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let data = versioning.read_bytes(path)?
+    let relative = match paths.relative_to(path, this.store.root) { .Some(v) => v, .None => fail versioning.Error.value("Retained input points outside its attempt snapshot.") }
+    json.obj([
+        ("name", .Str(text.copy(name))),
+        ("role", .Str(text.copy(role))),
+        ("path", .Str(relative)),
+        ("sha256", .Str(versioning.sha256_hex(data))),
+        ("size_bytes", .Int(data.len().to_i64())),
+    ])
+}
+
+pub fn Attempt.verify(this: Attempt, artifact: json.Json) -> str needs { std.sys.Fs } fails { versioning.Error } {
+    let path = this.store.path(versioning.need_str(artifact, "path")?)?
+    if !paths.within(path, this.directory) { fail versioning.Error.store("Retained input points outside its attempt snapshot.") }
+    let role = versioning.need_str(artifact, "role")?
+    let name = versioning.need_str(artifact, "name")?
+    if !json.same(this.artifact(path, role, name)?, artifact) { fail versioning.Error.store("Retained artifact bytes no longer match: ${path.clone()}") }
+    path
+}
+
+pub fn Attempt.source_path(attempt: Attempt) -> str needs { std.sys.Fs } fails { versioning.Error } {
+    attempt.verify(versioning.need(attempt.read("request.json", "attempt_request")?, "source")?)?
+}
+
+pub fn Attempt.capture_geometry(attempt: Attempt, path: str) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let target = attempt.inside("geometry/output.step")?
+    write_bytes_once(target, versioning.read_bytes(path)?)?
+}
+
+/// Seals the core evidence before the version and the current model are committed.
+pub fn Attempt.prepare(attempt: Attempt, response: json.Json, geometry: Option<view str>) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let request = attempt.read("request.json", "attempt_request")?
+    if files.exists(paths.join(attempt.directory, "core.json")) {
+        let saved = attempt.store.read(attempt.revision_id)?
+        if geometry is .Some(geometry) {
+            let expected = versioning.need(versioning.need(versioning.need(saved, "candidate")?, "deliverables")?, "cad")?
+            let kept = match seq.first(expected.items()) {
+                .Some(first) => text.is(first.at("sha256").str(), versioning.sha256_hex(versioning.read_bytes(geometry)?))
+                .None => false
+            }
+            if !kept { fail versioning.Error.store("A prepared geometry snapshot cannot be replaced.") }
+        }
+        changes_core.promotion.PromotionStore.new(attempt.store.root).ensure_automatic(attempt.revision_id)?
+        return attempt.reference(false)?
+    }
+    let inputs: Vec<json.Json> = [versioning.need(request, "source")?.to_owned()]
+    inputs.append_move(request.at("check_inputs").items().to_vec())
+    for artifact in inputs { let _ = attempt.verify(artifact)? }
+    let target = attempt.inside("geometry/output.step")?
+    if geometry is .Some(geometry) { attempt.capture_geometry(geometry)? }
+    if files.exists(target) { inputs.push(attempt.artifact(target, "geometry", "output.step")?) }
+    let model = versioning.need(request, "model")?
+    let profile = model.get("validation_profile").cloned() ?? .Str("deliverable")
+    let declared = request.at("check_policy")
+    let policy: json.Json = if declared.truthy() { declared.to_owned() } else {
+        let settings = json.obj([("validation_profile", profile.clone())])
+        let specs = {
+            let out: Vec<json.Json> = []
+            for name in ["execution", "written_geometry"] {
+                out.push(json.obj([
+                    ("check_id", .Str(name.clone())),
+                    ("definition_version", .Int(1)),
+                    ("settings", settings.clone()),
+                    ("require_completion", .Bool(true)),
+                    ("blocks_on_failure", .Bool(true)),
+                ]))
+            }
+            out
+        }
+        changes_core.contract.make_policy(
+            "cad",
+            "legacy-core-retention-${versioning.py_str(profile)}",
+            1,
+            specs,
+            .None,
+        )?
+    }
+    let source_name = inputs[0].at("name").to_owned()
+    let candidate = changes_core.contract.make_candidate(
+        attempt.revision_id,
+        versioning.need(request, "parent_revision_id")?.to_owned(),
+        inputs,
+        model,
+        policy,
+        versioning.need(request, "label")?.to_owned(),
+        versioning.need(request, "promotion_mode")?.to_owned(),
+        json.obj([("command", versioning.need(request, "command")?.to_owned()), ("source_name", source_name)]),
+    )?
+    let status = response.at("status")
+    let execution = if (match status.str() { .Some("success") | .Some("invalid_geometry") => true, _ => false }) { "pass" } else { "fail" }
+    let valid = verdict(response)
+    let state = if seq.is(valid.bool(), false) { "fail" } else if !files.exists(target) || valid.is_null() { "unavailable" } else { "pass" }
+    let core_path = paths.relative_to(paths.join(attempt.directory, "core.json"), attempt.store.root) ?? ""
+    let evidence: Vec<json.Json> = [json.obj([("artifact", .Str(core_path))])]
+    let results: Vec<json.Json> = [
+        changes_core.contract.make_check_result(candidate, policy, "execution", execution, status.to_owned(), evidence.clone(), [])?,
+        changes_core.contract.make_check_result(candidate, policy, "written_geometry", state, valid, evidence, [])?,
+    ]
+    if declared.truthy() {
+        if request.at("defer_checks").truthy() && execution == "pass" && state == "pass" {
+            for spec in versioning.need(policy, "checks")?.items() {
+                let id = versioning.need_str(spec, "check_id")?
+                if id == "execution" || id == "written_geometry" { continue }
+                results.push(changes_core.contract.make_check_result(
+                    candidate,
+                    policy,
+                    id,
+                    "pending",
+                    json.obj([("reason", .Str("Deferred; complete this revision with check-spec --complete."))]),
+                    [],
+                    [json.obj([("action", .Str("complete_checks")), ("revision_id", .Str(attempt.revision_id.clone()))])],
+                )?)
+            }
+        } else { results.append_move(attempt.evaluate(candidate, policy, response)?) }
+    }
+    let receipt = changes_core.contract.make_change_receipt(candidate, policy, results, json.Json.Null)?
+    for (name, record) in [
+        ("policy.json", seq.lent(policy)),
+        ("candidate.json", seq.lent(candidate)),
+        ("receipt.json", seq.lent(receipt)),
+    ] { write_json_once(attempt.inside(name)?, record)? }
+    write_json_once(attempt.inside("core.json")?, sealed("attempt_core", [
+        ("candidate_sha256", candidate.at("content_sha256").to_owned()),
+        ("receipt_sha256", receipt.at("content_sha256").to_owned()),
+        ("policy_sha256", policy.at("content_sha256").to_owned()),
+        ("response", response.clone()),
+    ])?)?
+    changes_core.promotion.PromotionStore.new(attempt.store.root).ensure_automatic(attempt.revision_id)?
+    attempt.reference(false)?
+}
+
+priv fn Attempt.evaluate(attempt: Attempt, candidate: json.Json, policy: json.Json, response: json.Json) -> Vec<json.Json> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let request = attempt.read("request.json", "attempt_request")?
+    let measurement: Option<json.Json> = .None
+    let baselines: Vec<(str, json.Json)> = []
+    let reason: Option<str> = .Some("Written geometry is not valid or available.")
+    if seq.is(verdict(response).bool(), true) {
+        let geometry = seq.find(versioning.need(candidate, "inputs")?.items(), { a => text.is(a.at("role").str(), "geometry") })
+        let found: Result<json.Json, str> = match geometry {
+            .Some(artifact) => match ((try attempt.verify(artifact)).map_err { move e => e.message }) { .Ok(path) => change_geometry.measure(path, changes_core.checks.probe_boxes(policy)), .Err(e) => .Err(e) }
+            .None => .Err("")
+        }
+        match move found {
+            .Ok(m) => {
+                measurement = .Some(m)
+                reason = .None
+            }
+            .Err(e) => { reason = .Some("Geometry measurement unavailable: ${e}") }
+        }
+    }
+    for artifact in request.at("check_inputs").items() {
+        let name = versioning.need_str(artifact, "name")?
+        // A baseline that can't be measured makes its own check unavailable.
+        if (try attempt.verify(artifact)) is .Ok(path) {
+            if change_geometry.measure(path, []) is .Ok(m) { baselines.push(((text.strip_prefix(name, "baseline:") ?? name).to_owned(), m)) }
+        }
+    }
+    changes_core.checks.evaluate(
+        candidate,
+        policy,
+        seq.as_view(measurement),
+        baselines,
+        seq.as_view(reason),
+    )?
+}
+
+pub fn Attempt.finish(attempt: Attempt, response: json.Json, move restored: Option<(Vec<json.Json>, Vec<json.Json>)>) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    if files.exists(paths.join(attempt.directory, "outcome.json")) {
+        let saved = attempt.store.read(attempt.revision_id)?
+        if !json.same(saved.at("outcome").at("response"), safe(response)) {
+            fail versioning.Error.store("A completed outcome cannot be replaced with another response.")
+        }
+        return attempt.reference(false)?
+    }
+    let _ = attempt.prepare(response, .None)?
+    let core = attempt.read("core.json", "attempt_core")?
+    let (artifacts, unavailable): (Vec<json.Json>, Vec<json.Json>) = match move restored {
+        .None => attempt.capture_artifacts(response)?
+        .Some((artifacts, unavailable)) => {
+            for artifact in artifacts { let _ = attempt.verify(artifact)? }
+            (artifacts, unavailable)
+        }
+    }
+    write_json_once(attempt.inside("outcome.json")?, sealed("attempt_outcome", [
+        ("core_sha256", core.at("content_sha256").to_owned()),
+        ("response", response.clone()),
+        ("artifacts", .Arr(artifacts)),
+        ("unavailable_artifacts", .Arr(unavailable)),
+    ])?)?
+    attempt.reference(false)?
+}
+
+/// Copies the declared derived outputs, not arbitrary files.
+priv fn Attempt.capture_artifacts(attempt: Attempt, response: json.Json) -> (Vec<json.Json>, Vec<json.Json>) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let declared: Vec<(str, str)> = []
+    let outputs = response.at("outputs")
+    for (name, value) in outputs.entries() {
+        if !(name == "step" || name == "source" || name == "script") { declare(mut declared, value, "outputs.${name}") }
+    }
+    for name in ["preview", "viewer", "viewer_glb", "renders"] { declare(mut declared, response.at(name), name) }
+    for group in ["parts", "groups"] {
+        let i: u64 = 0
+        for item in response.at(group).items() {
+            if item.is_obj() { declare(mut declared, item.at("preview"), "${group}.${i}.preview") }
+            i += 1
+        }
+    }
+    let comparison = response.at("diff")
+    if comparison.is_obj() {
+        for name in ["side_by_side", "overlay", "volume_glb", "volume_png"] { declare(mut declared, comparison.at(name), "diff.${name}") }
+    }
+    let artifacts: Vec<json.Json> = []
+    let unavailable: Vec<json.Json> = []
+    let sheet = response.at("inspection_image")
+    if sheet.is_obj() { declare(mut declared, sheet.at("metadata"), "inspection_image.metadata") }
+    if outputs.at("inspection_bundle").str() is .Some(bundle_) {
+        let read: Result<json.Json, versioning.Error> = match (try attempt.store.path(bundle_)) { .Ok(p) => (try versioning.read_json(p)), .Err(e) => .Err(e) }
+        let catalogue: Result<(), versioning.Error> = match read { .Ok(value) => (try declare_media(mut declared, value)), .Err(e) => .Err(e) }
+        if catalogue is .Err(e) {
+            unavailable.push(json.obj([("name", .Str("inspection.media")), ("path", .Str(bundle_.to_owned())), ("reason", .Str(e.message))]))
+        }
+    }
+    for (name, value) in declared {
+        let copied: Result<json.Json, versioning.Error> = match (try attempt.store.path(value)) { .Ok(source) => (try copy_output(value, attempt, name, source)), .Err(e) => .Err(e) }
+        match move copied {
+            .Ok(a) => artifacts.push(a)
+            .Err(e) => if e.kind is .Os | .Store {
+                unavailable.push(json.obj([("name", .Str(name.clone())), ("path", .Str(value.clone())), ("reason", .Str(e.message))]))
+            } else { fail e }
+        }
+    }
+    (artifacts, unavailable)
+}
+
+priv fn declare_media(mut declared: Vec<(str, str)>, move catalogue: json.Json) fails { versioning.Error } {
+    let i: u64 = 0
+    for row in versioning.need(catalogue, "media")?.items() {
+        let png = versioning.need_str(row, "png")?
+        declare(mut declared, .Str(png.clone()), "inspection.media.${i}.png")
+        let stem = png[..png.len() - suffix(png).len()]
+        declare(mut declared, .Str("${stem}.json"), "inspection.media.${i}.metadata")
+        i += 1
+    }
+}
+
+priv fn copy_output(value: str, attempt: Attempt, name: str, move source: str) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    if !files.is_file(source) { fail versioning.Error.store("Declared output is unavailable.") }
+    let token = versioning.sha256_hex(text.bytes(value))
+    let target = attempt.inside("artifacts/${token[..20]}${suffix(source.clone())}")?
+    write_bytes_once(target, versioning.read_bytes(source)?)?
+    attempt.artifact(target, "input", name)?
+}
+
+/// Describes an attempt. `original` pins the checks to the core receipt.
+pub fn Attempt.reference(attempt: Attempt, original: bool) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let saved = attempt.store.read(attempt.revision_id)?
+    let request = versioning.need(saved, "request")?
+    let candidate = saved.at("candidate")
+    let geometry = seq.first(candidate.at("deliverables").at("cad").items())
+    let reference = json.obj([
+        ("revision_id", .Str(attempt.revision_id.clone())),
+        ("parent_revision_id", versioning.need(request, "parent_revision_id")?.to_owned()),
+        ("selection_generation", versioning.need(request, "selection_generation")?.to_owned()),
+        ("status", saved.at("status").to_owned()),
+        ("request", .Str(paths.join(attempt.directory, "request.json").clone())),
+        ("source", .Str(attempt.source_path()?.clone())),
+        (
+            "geometry",
+            match geometry {
+                .Some(g) => .Str(paths.join(attempt.store.root, versioning.need_str(g, "path")?).clone())
+                .None => json.Json.Null
+            },
+        ),
+        ("candidate", reference_inside(attempt, "candidate.json", candidate)),
+        ("receipt", reference_inside(attempt, "receipt.json", saved.at("receipt"))),
+        ("diagnostics", reference_inside(attempt, "outcome.json", saved.at("outcome"))),
+    ])
+    let receipt = saved.at("receipt")
+    if (request.at("check_policy").truthy() || text.is(request.at("promotion_mode").str(), "staged"))
+        && receipt.truthy() {
+        let checked = if original {
+            let pending = seq.any(receipt.at("checks").items(), { r => text.is(r.at("state").str(), "pending") })
+            json.obj([
+                ("receipt", receipt.to_owned()),
+                ("receipt_path", reference.at("receipt").to_owned()),
+                ("lifecycle", .Str((if pending { "pending" } else { "completed" }))),
+            ])
+        } else { attempt.store.read_checks(attempt.revision_id)? }
+        let receipt = checked.at("receipt")
+        reference.set("validation_checks", json.obj([
+            ("lifecycle", checked.at("lifecycle").to_owned()),
+            ("receipt", checked.at("receipt_path").to_owned()),
+            ("validation_state", receipt.at("validation_state").to_owned()),
+            ("promotion_ready", receipt.at("promotion_ready").to_owned()),
+            ("checks", receipt.at("checks").to_owned()),
+            ("blockers", receipt.at("blockers").to_owned()),
+            ("warnings", receipt.at("warnings").to_owned()),
+        ]))
+    }
+    reference
+}
+
+priv fn reference_inside(attempt: Attempt, name: str, present: json.Json) -> json.Json {
+    if present.truthy() { .Str(paths.join(attempt.directory, name).clone()) } else { json.Json.Null }
+}

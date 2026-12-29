@@ -1,0 +1,1026 @@
+// `agentcad import` (commands/import_cmd.py), and the steps that its responses take in cli.py before they are
+// printed.
+namespace cmd_import
+
+/// A Python exception that would leave `_import_impl`, with the name of its type.
+priv struct Raised {
+    name: str,
+    error: versioning.Error,
+}
+
+priv enum Fail {
+    /// The response is out.
+    Done(project.Stop),
+    Raised(Raised),
+}
+
+pub fn Fail.from_error(move error: versioning.Error) -> Fail {
+    let name = match error.kind {
+        .Os => "OSError"
+        .Key => "KeyError"
+        .Project => "ProjectError"
+        .Store => "ChangeStoreError"
+        _ => "ValueError"
+    }
+    .Raised(Raised { name, error })
+}
+
+pub fn Fail.from_fault(move fault: project.layout.Fault) -> Fail { Fail.from_error(versioning.Error.from_fault(fault)) }
+
+priv fn runtime_error(move message: str) -> Fail { .Raised(Raised { name: "RuntimeError", error: versioning.Error.value(message) }) }
+
+priv struct Call {
+    ctx: project.Ctx,
+    args: cmdline.Args,
+    change: changes_core.retention.Change,
+    /// Set while this call owns the lock of its retry key.
+    request: Option<changes_core.requests.ImportRequest>,
+    /// The budgets of `delivery_options`, or None with --full-response.
+    policy: Option<json.Json>,
+    on: bool,
+    /// The response is a project error.
+    project_error: bool,
+    open_view: bool,
+    started_ns: i64,
+}
+
+/// What `click.echo` does to a response of this command, then the status it exits with.
+priv fn Call.emit(mut call: Call, move payload: json.Json, code: i32) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } { call.publish(payload, code, false) }
+
+priv fn Call.publish(mut call: Call, move payload: json.Json, code: i32, replay: bool) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let layout = call.ctx.layout.clone()
+    if !replay {
+        payload = call.change.attach(payload)
+        if call.on is true && call.change.attempt is .Some(attempt) {
+            payload = change_geometry.finish_response(layout, attempt.store.root, attempt.revision_id, call.open_view, payload)
+        }
+    }
+    if call.on { payload = changes_core.experimental.present(payload) }
+    if replay is false && call.request is .Some(request) { payload = request.finish_response(payload, code.to_i64()) }
+    let shown = inspection.presentation.format_response(payload, layout)
+    // Lifecycle decisions use the complete outcome, not what delivery keeps of it.
+    if !replay && !call.project_error && !(call.on && call.change.attempt.is_some()) { live_build(layout, shown, call.on, call.started_ns) }
+    if call.policy is .Some(policy) {
+        let file: view str = call.args.str("file") ?? ""
+        shown = inspection.apply_delivery(shown, layout, inspection.Delivery {
+            policy: policy.clone(),
+            source: paths.resolve(file).clone(),
+            argument: file.to_owned(),
+            exit_code: code,
+        })
+    }
+    project.say(shown.dumps())
+    log(call.ctx, shown)
+    .Exit(code)
+}
+
+priv fn Call.fail_(mut call: Call, move fields: Vec<(str, json.Json)>) -> Fail needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let payload = response(fields)
+    .Done(call.emit(payload, 1))
+}
+
+/// An error that left `_import_impl`, as cli.py answers it.
+priv fn Call.raised(mut call: Call, move raised: Raised) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let error = raised.error
+    let payload = if error.kind == versioning.Kind.Project {
+        // Python leaves no session log line for these.
+        call.ctx.quiet = true
+        call.project_error = true
+        project.layout.Fault.new(error.reason, error.message, error.suggestion).payload("import")
+    } else {
+        response([("status", .Str("error")), ("message", .Str("Internal error: ${raised.name}: ${error.message}"))])
+    }
+    call.emit(payload, 1)
+}
+
+/// `_pin_source`: the retained copy of the source, when this call keeps changes.
+priv fn Call.pin(mut call: Call, move path: str, label: Option<view str>, name: str) -> str needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let suffix = geom_step.suffix(path.clone()).lower()
+    if !files.is_file(call.ctx.layout.manifest_path())
+        || !(suffix == ".step" || suffix == ".stp" || suffix == ".brep") || !files.is_file(path) { return path }
+    let .Some(source) = (try files.read(path)).ok() else { return path }
+    let chosen = if label is .Some(l) && !l.is_empty() { l.to_owned() } else { stem(call.args.str("file") ?? "") }
+    let chosen = cmd_import.label.safe(if chosen.is_empty() { "import" } else { chosen })
+    let model = json.obj([
+        ("command", .Str("import")),
+        ("validation_profile", .Str((call.args.str("validation_profile") ?? "deliverable").to_owned())),
+        (
+            "runtime",
+            json.of(if call.args.str("runtime") is .Some(r) { .Some(r.to_owned()) } else { .None }),
+        ),
+    ])
+    if (call.change.begin("import", chosen, source, name, model, .None) catch { e => fail Fail.from_error(e) }) {
+        if call.change.attempt is .Some(attempt) {
+            if call.request is .Some(request) { request.bind_attempt(attempt) catch { e => fail Fail.from_error(e) } }
+        }
+        // Optional viewer availability can't prevent a retained edit.
+        if (try viewer.live.Home.for_layout(call.ctx.layout)) is .Ok(home) { let _ = change_geometry.enable(home, call.ctx.layout.build_root) }
+    }
+    match call.change.attempt {
+        .Some(a) => a.source_path() catch { e => fail Fail.from_error(e) }
+        .None => path
+    }
+}
+
+priv fn response(move fields: Vec<(str, json.Json)>) -> json.Json {
+    let payload = json.obj([("command", .Str("import"))])
+    payload.update(json.obj(fields))
+    payload
+}
+
+/// `_record_live_build`: what the live viewer shows about an import that left no new page.
+priv fn live_build(layout: project.layout.Layout, result: json.Json, on: bool, started_ns: i64) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(home) = (try viewer.live.Home.for_layout(layout)).ok() else { return }
+    // Viewer availability can't change a CAD result.
+    if !on { let _ = viewer.live.use_standard(home, layout.build_root) }
+    let status: view str = result.at("status").str() ?? ""
+    let blocked = match status { "checks_failed" | "checks_pending" | "checks_unavailable" | "not_promoted" | "staged" => true, _ => false }
+    let failed = blocked
+        || (match status { "error" | "failed" | "validation_error" | "invalid_geometry" | "timeout" => true, _ => false })
+    let unavailable = status == "success" && result.at("version").truthy() && !result.at("viewer").truthy()
+    if !(failed || unavailable) { return }
+    let label = if result.at("label").truthy() { versioning.py_str(result.at("label")) } else { "unlabeled" }
+    let attempt: view str = if blocked { status } else if failed { "failed" } else { "preview_unavailable" }
+    let _ = viewer.live.record_failure(home, layout.build_root, label, attempt, started_ns)
+}
+
+/// `Ctx::log`, which only sees what `Ctx::emit` printed.
+priv fn log(ctx: project.Ctx, move result: json.Json) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if (ctx.quiet || (if std.sys.Env.var("AGENTCAD_NO_LOG") is .Some(v) { !v.is_empty() } else { false })) { return }
+    let args = if seq.tail(ctx.argv, 1) is .Some(a) { a.to_vec() } else { [] }
+    let line = json.obj([
+        ("timestamp", .Str(clock.utc_iso())),
+        ("command", .Str(ctx.command.clone())),
+        ("args", json.obj([("argv", json.arr(args))])),
+        ("result", result),
+    ])
+    let folder = paths.join(ctx.layout.build_root, ".agentcad")
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return }
+    let _ = try files.append(paths.join(folder, "session.jsonl"), text.bytes("${line.dumps()}\n"))
+}
+
+/// `Path(file).stem`.
+priv fn stem(file: str) -> str {
+    let name = geom_step.name(file)
+    let suffix = geom_step.suffix(file)
+    name[..name.len() - suffix.len()].clone()
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let started_ns = clock.now_ns()
+    let file = (args.str("file") ?? "").to_owned()
+    let on = args.flag("experimental_changes")
+    let init = args.flag("init_flag")
+    let key = args.str("idempotency_key")
+    // Python words usage errors, and answers a key of an older release that ran without inspection.
+    let background = args.flag("inspection_background")
+    let wait = args.num("inspection_wait_timeout")
+    if ((background && wait.is_some()) || (if wait is .Some(w) { !w.is_finite() } else { false })) { fail project.Stop.Defer }
+    if key is .Some(key) { if legacy_retry(ctx, key) { fail project.Stop.Defer } }
+    let runtime = args.str("runtime")
+    if init && !files.exists(ctx.layout.manifest_path()) {
+        if text.is(runtime, "cadquery") && !has_cadquery() { fail project.Stop.Defer }
+        if agent_setup.needs_python(ctx.layout.project_root) { fail project.Stop.Defer }
+    }
+    let (stage, defer_checks) = (args.flag("stage"), args.flag("defer_checks"))
+    let checks = args.str("checks_file")
+    if !on && (stage || defer_checks || checks.is_some()) {
+        fail changes_core.experimental.stop(
+            mut ctx,
+            changes_core.experimental.required(changes_core.experimental.DEFAULT_REQUIRED),
+            false,
+        )
+    }
+    if (try changes_core.experimental.guard_history(ctx.layout.build_root, on)) is .Err(e) { fail changes_core.experimental.stop(mut ctx, e, on) }
+    let manifest_there = files.exists(ctx.layout.manifest_path())
+    if ctx.layout.configured() && (!init || manifest_there) {
+        if (try ctx.layout.read_manifest(false)) is .Err(f) { fail changes_core.experimental.fault(mut ctx, f, on) }
+    }
+    if (try ctx.layout.preflight()) is .Err(f) { fail changes_core.experimental.fault(mut ctx, f, on) }
+    let full = args.flag("full_response")
+    let values = json.obj(
+        [(name.clone(), args.get(name).to_owned()) for name in ["context_window", "response_budget", "response_text_budget", "image_budget", "vision_profile"]],
+    )
+    let budgets: Option<json.Json> = match inspection.policy_values(values) {
+        .Ok(found) => found
+        .Err(why) => fail changes_core.experimental.stop(
+            mut ctx,
+            versioning.Error.project("invalid_delivery_budget", why, "Use agentcad docs editing for inspection budget controls."),
+            on,
+        )
+    }
+    if full && budgets.is_some() { fail project.Stop.Defer }
+    let policy: Option<json.Json> = if full { .None } else { .Some(budgets ?? .Obj([])) }
+    let change = changes_core.retention.Change.new(ctx.layout.clone(), on)
+    change.stage = stage
+    change.defer_checks = defer_checks
+    let open_view = args.flag("open_view")
+    let call = Call {
+        ctx: ctx.clone(),
+        args: args.clone(),
+        change,
+        request: .None,
+        policy,
+        on,
+        project_error: false,
+        open_view,
+        started_ns,
+    }
+    match (try changes_core.retention.requirements(checks, defer_checks, stage, false)) {
+        .Ok(found) => { call.change.requirements = found }
+        .Err(error) => fail call.raised(Raised { name: "ProjectError", error })
+    }
+    let key = match key {
+        .Some(k) => k.to_owned()
+        .None => return outcome(mut call, file.clone()) catch { fail_ => fail match move fail_ { .Done(stop) => stop, .Raised(r) => call.raised(r) } }
+    }
+    let label = match args.str("label") { .Some(l) => l.to_owned(), .None => stem(file) }
+    let semantic = json.obj([
+        ("label", .Str(cmd_import.label.safe(label))),
+        (
+            "runtime",
+            json.of(if runtime is .Some(r) { .Some(r.to_owned()) } else { .None }),
+        ),
+        ("validation_profile", .Str((args.str("validation_profile") ?? "deliverable").to_owned())),
+        ("open_view", .Bool(open_view)),
+        ("auto_diff", .Bool(args.flag("auto_diff"))),
+        ("inspection_image", .Bool(args.flag("inspection_image"))),
+        ("show_report", .Bool(args.flag("show_report"))),
+        ("max_images", .Int(args.int("max_images") ?? 9)),
+        ("text_budget", .Int(args.int("text_budget") ?? 2000)),
+    ])
+    if checks.is_some() { semantic.set("requirements", call.change.requirements.clone()) }
+    if defer_checks { semantic.set("defer_checks", .Bool(true)) }
+    if stage { semantic.set("stage", .Bool(true)) }
+    let request = changes_core.requests.ImportRequest.new(call.ctx.layout.clone(), key, file, semantic, on) catch { error => fail call.raised(Raised { name: "ProjectError", error }) }
+    let claim = request.begin() catch { error => fail call.raised(Raised { name: "ProjectError", error }) }
+    let lock = match move claim.lock() {
+        .Ok(lock) => lock
+        .Err(reply) => {
+            let code = reply.code.to_i32()
+            let stop = call.publish(reply.payload, code, true)
+            if code == 0 { return }
+            fail stop
+        }
+    }
+    defer host.Lock.release(move lock)
+    let source = request.source_path.clone()
+    call.request = .Some(request)
+    outcome(mut call, source) catch { stopped =>
+        fail match move stopped {
+            .Done(stop) => stop
+            .Raised(r) => if r.error.kind == versioning.Kind.Project { call.raised(r) } else { interrupted(mut call, r) }
+        }
+    }
+}
+
+/// A response with status 0 ends the command without an error.
+priv fn outcome(mut call: Call, move source: str) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    import(mut call, source) catch { stopped => {
+        if stopped is .Done(.Exit(0)) { return }
+        fail stopped
+    } }
+}
+
+/// `ImportRequest._run` after an unexpected error: the committed version, else "interrupted".
+priv fn interrupted(mut call: Call, move raised: Raised) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let .Some(request) = call.request.take() else { return call.raised(raised) }
+    let found = (try request.recover())
+    call.request = .Some(request)
+    let payload = match move found {
+        .Ok(p) => p
+        .Err(error) => return call.raised(Raised { name: "ProjectError", error })
+    }
+    let warnings = payload.at("warnings").items().to_vec()
+    warnings.push(.Str("Import stopped: ${raised.name}: ${raised.error.message}"))
+    payload.set("warnings", .Arr(warnings))
+    let code: i32 = if (match payload.at("status").str() { .Some("success") | .Some("staged") => true, _ => false }) { 0 } else { 1 }
+    call.emit(payload, code)
+}
+
+/// Whether this key was saved by a release that ran without inspection, or its record can't be read.
+priv fn legacy_retry(ctx: project.Ctx, key: str) -> bool needs { std.sys.Fs } {
+    if !changes_core.requests.valid_key(key) { return false }
+    let id = "import_${versioning.sha256_hex(text.bytes(key))}"
+    let .Some(path) = (try ctx.layout.artifact_path(".agentcad/import_requests/${id}/request.json")).ok() else { return false }
+    if !files.exists(path) { return false }
+    match (try changes_core.requests.read(path, id)) {
+        .Ok(record) => match record.get("semantic") {
+            .Some(semantic) => semantic.is_obj() && seq.is(semantic.bool_at("experimental_inspect"), false) || !semantic.is_obj()
+            .None => true
+        }
+        .Err(_) => true
+    }
+}
+
+/// Whether CadQuery is in the site-packages of the interpreter that goes with this program.
+priv fn has_cadquery() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let python_ = match std.sys.Env.var("AGENTCAD_PYTHON") {
+        .Some(p) => p.clone()
+        .None => match (try std.sys.Process.self_path()) {
+            .Ok(here) => paths.beside(paths.resolve(here), "python")
+            .Err(_) => return false
+        }
+    }
+    let lib = paths.beside(paths.parent(python_) ?? "", "lib")
+    seq.any(["python3.10", "python3.11", "python3.12"], { v => files.is_file(paths.join(paths.join(lib, v), "site-packages/cadquery/__init__.py")) })
+}
+
+/// `_bootstrap_manifest`.
+priv fn bootstrap(mut call: Call, runtime: Option<view str>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let layout = call.ctx.layout
+    let root = layout.project_root.clone()
+    let runtime: view str = runtime ?? "build123d"
+    let manifest = json.obj([
+        ("name", .Str(if paths.name(root) is .Some(n) { n.to_owned() } else { "" })),
+        ("version", .Str(texts.version())),
+        ("created", .Str(clock.utc_iso())),
+        ("runtime", .Str(runtime.to_owned())),
+        ("versions", .Arr([])),
+    ])
+    if layout.configured() { manifest.set("project_root", .Str(root.clone())) }
+    {
+        let _lock = versioning.version_lock(layout.build_root) catch { e => fail Fail.from_error(e) }
+        defer versioning.VersionLock.release(move _lock)
+        if !files.exists(layout.manifest_path()) {
+            versioning.atomic_write_json(layout.manifest_path(), manifest) catch { e => fail Fail.from_error(e) }
+        }
+    }
+    match (try agent_setup.install_all(root, runtime)) {
+        .Ok(_) => {}
+        .Err(.Fault(fault)) => fail Fail.from_fault(fault)
+        .Err(_) => fail runtime_error("Could not install the agent guide.")
+    }
+}
+
+/// `_export_step`: an assembly keeps its document; other shapes go into a compound.
+priv fn export_step(document: Option<view geom_step.assembly.Assembly>, shape: geom_base.Shape, path: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match document {
+        .Some(assembly) => geom_step.assembly.write(assembly, path)
+        .None => {
+            let compound = (geom_base.ask("import_compound", shape, [])?.int_at("shape") ?? 0)
+            geom_step.write_step(geom_base.Shape { at0: compound }, path)
+        }
+    }
+}
+
+/// The STEP file as `output.step` and every later reader of it see it.
+priv fn measured(path: str, shape: geom_base.Shape, profile: str) -> (json.Json, json.Json) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    match geom_build.validated_metrics(shape, profile, .Some(text.copy(path))) { .Ok(v) => v, .Err(e) => fail runtime_error(e) }
+}
+
+priv fn file_hash(path: str) -> str needs { std.sys.Fs } fails { Fail } { versioning.sha256_hex(versioning.read_bytes(path) catch { e => fail Fail.from_error(e) }) }
+
+/// `shutil.copy2`. The error is `str(OSError)`.
+priv fn copied(from: str, to: str) -> Result<(), str> needs { std.sys.Fs } {
+    (try files.copy(from, to)).map { move _ => () }.map_err { move e => geom_manifest.os_text(e, text.copy(from)) }
+}
+
+priv fn import(mut call: Call, move source: str) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let args = call.args
+    let file = (args.str("file") ?? "").to_owned()
+    let runtime = args.str("runtime")
+    let init = args.flag("init_flag")
+    let profile = (args.str("validation_profile") ?? "deliverable").to_owned()
+    let auto_diff = args.flag("auto_diff")
+    let manifest_path = call.ctx.layout.manifest_path()
+    if runtime is .Some(runtime) {
+        if files.exists(manifest_path) {
+            fail call.fail_([
+                ("status", .Str("error")),
+                (
+                    "message",
+                    .Str("--runtime only applies when --init creates a new agentcad.json; the manifest already exists."),
+                ),
+                (
+                    "suggestion",
+                    .Str("Run `agentcad import ${file}` to use the project's recorded runtime, or use `agentcad import --init --runtime ${runtime} ${file}` in a fresh directory. To override the engine for one script, use `agentcad run --runtime ${runtime} <script>`."),
+                ),
+            ])
+        }
+        if !init {
+            fail call.fail_([
+                ("status", .Str("error")),
+                ("message", .Str("--runtime requires --init to create agentcad.json.")),
+                (
+                    "suggestion",
+                    .Str("Use `agentcad import --init --runtime ${runtime} ${file}` to bootstrap the project and import in one command."),
+                ),
+            ])
+        }
+    }
+    let original = geom_step.name(file)
+    let given = args.str("label")
+    let path = call.pin(source, given, original)?
+    let detection = geom_step.detect.detect(path.clone())
+    if !text.is(detection.at("category").str(), "tier0_brep") {
+        let payload = cmd_import.refusals.not_tier0(file, detection)
+        fail .Done(call.emit(payload, 1))
+    }
+    if !files.exists(manifest_path) {
+        if !init {
+            fail call.fail_([
+                ("status", .Str("error")),
+                ("message", .Str("agentcad.json not found in current directory.")),
+                (
+                    "suggestion",
+                    .Str("Run `agentcad init` first, or use `agentcad import --init ${file}` to bootstrap a manifest and import in one command."),
+                ),
+            ])
+        }
+        bootstrap(mut call, runtime)?
+    }
+    let manifest = call.ctx.layout.read_manifest(false) catch { e => fail Fail.from_fault(e) }
+    let versions_ = manifest.at("versions").items().to_vec()
+    path = call.pin(path, given, original)?
+    let label = match given {
+        .Some(l) => l.to_owned()
+        .None => {
+            let s = stem(file)
+            if s.is_empty() { "import" } else { s }
+        }
+    }
+    let label = cmd_import.label.safe(label)
+    let ext = geom_step.suffix(path.clone()).lower()
+    let shown = geom_step.posix(path.clone())
+    let assembly_warning: Option<str> = .None
+    let document: Option<geom_step.assembly.Assembly> = .None
+    let loaded: Result<geom_base.Shape, str> = if ext == ".step" || ext == ".stp" {
+        match geom_step.assembly.read(shown) {
+            .Ok(found) => {
+                let shape = found.shape
+                document = .Some(found)
+                .Ok(shape)
+            }
+            .Err(why) => {
+                assembly_warning = .Some("Source assembly metadata unavailable: ${why}")
+                geom_step.load(shown, .None)
+            }
+        }
+    } else { geom_step.load(shown, .None) }
+    let shape = match move loaded {
+        .Ok(shape) => shape
+        .Err(why) => fail call.fail_([
+            ("status", .Str("malformed")),
+            ("format_detected", detection.at("format").to_owned()),
+            ("extension", detection.at("extension").to_owned()),
+            ("size_bytes", detection.at("size_bytes").to_owned()),
+            ("message", .Str(why)),
+            (
+                "suggestion",
+                .Str("If re-exporting from your CAD tool doesn't help, run `agentcad inspect <file>` for more diagnostic detail."),
+            ),
+        ])
+    }
+    let (metrics, validation) = measured(path, shape, profile)?
+    let build_root = call.ctx.layout.build_root.clone()
+    if geom_build.invalid_geometry_payload("import", metrics, .Some(validation)) is .Some(invalid) {
+        let reservation = versioning.reserve_version(build_root, label, "_invalid") catch { e => fail Fail.from_error(e) }
+        let dir_name = reservation.dir_name.clone()
+        if copied(path, paths.join(reservation.path, "source${ext}")) is .Err(why) {
+            let _ = try files.remove_all(reservation.path)
+            fail call.fail_([
+                ("status", .Str("error")),
+                ("format_detected", detection.at("format").to_owned()),
+                ("message", .Str("Could not copy source file: ${why}")),
+            ])
+        }
+        let meta = invalid
+        meta.update(json.obj([
+            ("version_recorded", .Bool(true)),
+            ("version", .Int(reservation.number)),
+            ("label", .Str(label.clone())),
+            ("source", .Str("import")),
+            ("original_filename", .Str(original.clone())),
+            ("sha256", .Str(file_hash(path)?)),
+            ("tool_version", .Str(texts.version())),
+            ("created", .Str(clock.utc_iso())),
+            ("outputs", json.obj([("source", .Str("${dir_name}/source${ext}"))])),
+        ]))
+        let entry = json.obj([
+            ("version", .Int(reservation.number)),
+            ("label", .Str(label.clone())),
+            ("status", .Str("invalid_geometry")),
+            ("source", .Str("import")),
+            ("path", .Str("${dir_name}/")),
+        ])
+        if call.request is .Some(request) {
+            changes_core.requests.mark_core(mut meta, mut entry, "import_request", request.request_id, request.fingerprint)
+        }
+        if (try call.change.prepare(mut meta, .None)) is .Err(e) {
+            let _ = try files.remove_all(reservation.path)
+            fail Fail.from_error(e)
+        }
+        let _ = changes_core.promotion.commit_version(reservation, mut meta, entry, false, call.on) catch { e => fail Fail.from_error(e) }
+        meta.set("path", .Str("${dir_name}/"))
+        fail .Done(call.emit(meta, 1))
+    }
+    // Requirements and delivery must use the same STEP bytes.
+    let diagnostic: Option<str> = .None
+    if call.change.attempt is .Some(attempt) {
+        let target = paths.join(attempt.directory, "import-normalized.step")
+        let exported = export_step(seq.as_view(document), shape, target)
+        call.change.capture_geometry(target) catch { e => fail Fail.from_error(e) }
+        match exported { .Ok(v) => v, .Err(e) => fail runtime_error(e) }
+        let reloaded = match geom_step.load(target.clone(), .None) { .Ok(v) => v, .Err(why) => fail Fail.from_error(versioning.Error.value(why)) }
+        let found = measured(target, reloaded, profile)?
+        metrics = found.0
+        validation = found.1
+        let candidate = response([
+            ("status", .Str("success")),
+            ("metrics", metrics.clone()),
+            ("validation", validation.clone()),
+            ("validation_profile", .Str(profile.clone())),
+        ])
+        if ((call.change.assess(mut candidate, target) catch { e => fail Fail.from_error(e) }) is .Some(blocked)) {
+            let _ = try std.sys.Fs.remove(target)
+            let code: i32 = if text.is(blocked.at("status").str(), "staged") { 0 } else { 1 }
+            fail .Done(call.emit(blocked, code))
+        }
+        diagnostic = .Some(target)
+    }
+    let reservation = versioning.reserve_version(build_root, label, "") catch { e => fail Fail.from_error(e) }
+    let dir_name = reservation.dir_name.clone()
+    let version_dir = reservation.path.clone()
+    let number = reservation.number
+    if copied(path, paths.join(version_dir, "source${ext}")) is .Err(why) {
+        let _ = try files.remove_all(version_dir)
+        fail call.fail_([
+            ("status", .Str("error")),
+            ("format_detected", detection.at("format").to_owned()),
+            ("message", .Str("Could not copy source file: ${why}")),
+        ])
+    }
+    let step = paths.join(version_dir, "output.step")
+    let written: Result<(), str> = match diagnostic {
+        .Some(file) => (try std.sys.Fs.rename(file, step)).map_err { move e => geom_manifest.os_text(e, file.clone()) }
+        .None => export_step(seq.as_view(document), shape, step)
+    }
+    if written is .Err(why) {
+        call.change.capture_geometry(step) catch { e => fail Fail.from_error(e) }
+        let _ = try files.remove_all(version_dir)
+        fail call.fail_([
+            ("status", .Str("malformed")),
+            ("format_detected", detection.at("format").to_owned()),
+            ("message", .Str("Imported the file but couldn't re-export to STEP: ${why}")),
+            ("suggestion", .Str("Geometry may have non-manifold features; try cleaning the source.")),
+        ])
+    }
+    let previous = build_core.find_prev_success(versions_).cloned()
+    let previous_dir: Option<str> = match previous {
+        .Some(p) => .Some(call.ctx.layout.version_dir(p) catch { e => fail Fail.from_fault(e) })
+        .None => .None
+    }
+    let has_previous_step = if previous_dir is .Some(d) { files.exists(paths.join(d, "output.step")) } else { false }
+    let sha256_ = file_hash(path)?
+    let created = clock.utc_iso()
+    let open_view = call.open_view
+    let meta = response([
+        ("status", .Str("success")),
+        ("core", json.obj([("status", .Str("success")), ("committed_at", .Str(created.clone()))])),
+        ("version", .Int(number)),
+        ("label", .Str(label.clone())),
+        ("source", .Str("import")),
+        ("original_filename", .Str(original.clone())),
+        ("sha256", .Str(sha256_.clone())),
+        ("tool_version", .Str(texts.version())),
+        ("created", .Str(created.clone())),
+        (
+            "outputs",
+            json.obj([("step", .Str("${dir_name}/output.step")), ("source", .Str("${dir_name}/source${ext}"))]),
+        ),
+        ("metrics", metrics),
+        ("validation", validation),
+        ("validation_profile", .Str(profile.clone())),
+        (
+            "artifacts",
+            json.obj([
+                ("preview", import_pending()),
+                ("viewer_glb", import_pending()),
+                (
+                    "diff",
+                    build_core.artifact_state(
+                        auto_diff && has_previous_step,
+                        if !auto_diff { "Automatic comparison disabled with --no-diff." } else { "No previous successful STEP to compare." },
+                    ),
+                ),
+                ("viewer", import_pending()),
+                ("browser", build_core.artifact_state(open_view, "Browser launch disabled with --no-view.")),
+                ("edit_scaffold", import_pending()),
+                ("geometry_manifest", import_pending()),
+                ("inspection_image", import_pending()),
+                ("inspection_report", import_pending()),
+            ]),
+        ),
+    ])
+    let comparing = auto_diff && has_previous_step
+    if comparing { meta.set("comparison_phases", compare.Recorder.new().entries.clone()) }
+    let entry = json.obj([
+        ("version", .Int(number)),
+        ("label", .Str(label.clone())),
+        ("status", .Str("success")),
+        ("source", .Str("import")),
+        ("path", .Str("${dir_name}/")),
+    ])
+    if call.request is .Some(request) {
+        changes_core.requests.mark_core(mut meta, mut entry, "import_request", request.request_id, request.fingerprint)
+    }
+    if (try call.change.prepare(mut meta, .Some(step))) is .Err(e) {
+        let _ = try files.remove_all(version_dir)
+        fail Fail.from_error(e)
+    }
+    if (try changes_core.promotion.commit_version(reservation, mut meta, entry, true, call.on)) is .Err(e) {
+        if e.reason != "promotion_refused" { fail Fail.from_error(e) }
+        let _ = try files.remove_all(version_dir)
+        let payload = changes_core.promotion.refused_payload("import", e)
+        payload.set("label", .Str(label.clone()))
+        fail .Done(call.emit(payload, 1))
+    }
+    let life = build_core.Lifecycle.new(paths.join(version_dir, "meta.json"), meta)
+    if assembly_warning is .Some(warning) { life.add_warning(warning) catch { e => fail Fail.from_error(e) } }
+    finish(mut call, mut life, Built {
+        shape,
+        document,
+        version_dir,
+        dir_name,
+        number,
+        label,
+        original,
+        sha256: sha256_,
+        previous,
+        previous_dir,
+        comparing,
+    })?
+}
+
+priv fn import_pending() -> json.Json { json.obj([("status", .Str("pending"))]) }
+
+/// What the optional work after the commit starts from.
+priv struct Built {
+    shape: geom_base.Shape,
+    document: Option<geom_step.assembly.Assembly>,
+    version_dir: str,
+    dir_name: str,
+    number: i64,
+    label: str,
+    original: str,
+    sha256: str,
+    previous: Option<json.Json>,
+    previous_dir: Option<str>,
+    comparing: bool,
+}
+
+/// `_attempt_artifact`: a failure of optional work is recorded and never fails the import.
+priv fn attempted(mut life: build_core.Lifecycle, name: str, kind: str, move done: Result<(), str>) -> bool needs { host.C, std.sys.Clock, std.sys.Fs } fails { Fail } {
+    match move done {
+        .Ok(_) => {
+            life.set_artifact(name, "success", .None) catch { e => fail Fail.from_error(e) }
+            true
+        }
+        .Err(why) => {
+            let message = "${kind}: ${why}"
+            life.set_artifact(name, "failed", .Some(message)) catch { e => fail Fail.from_error(e) }
+            life.add_warning("Optional ${name} work failed; core STEP remains successful: ${message}") catch { e => fail Fail.from_error(e) }
+            false
+        }
+    }
+}
+
+priv fn put(mut life: build_core.Lifecycle, group: Option<view str>, key: str, move value: json.Json) needs { host.C, std.sys.Clock, std.sys.Fs } fails { Fail } {
+    match group {
+        .Some(group) => life.meta.edit_at(group) { mut found => found.set(key, value.clone()) }
+        .None => life.meta.set(key, value)
+    }
+    life.persist() catch { e => fail Fail.from_error(e) }
+}
+
+priv fn finish(mut call: Call, mut life: build_core.Lifecycle, move built: Built) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let args = call.args
+    let layout = call.ctx.layout.clone()
+    let step = paths.join(built.version_dir, "output.step")
+    let dir_name = built.dir_name.clone()
+    // IDs come from the normalized geometry, before any rendering.
+    let units = if built.document is .Some(d) { d.source_length_units.clone() } else { [] }
+    let made = geom_manifest.create_manifest(step, built.number, json.obj([
+        ("sha256", .Str(built.sha256.clone())),
+        ("filename", .Str(built.original.clone())),
+        ("length_units", json.arr(units)),
+        (
+            "assembly_metadata",
+            .Str(if built.document.is_some() { "preserved_source_document" } else { "derived_normalized_geometry" }),
+        ),
+    ]))
+    let (geometry, failure): (Option<json.Json>, Result<(), str>) = match move made { .Ok(data) => (.Some(data), .Ok(())), .Err(why) => (.None, .Err(why)) }
+    let manifest_ok = attempted(mut life, "geometry_manifest", "ValueError", failure)?
+    if geometry is .Some(data) {
+        put(mut life, .Some("outputs"), "geometry_manifest", .Str(finish_inside(dir_name, "geometry_manifest.json")))?
+        put(mut life, .None, "geometry_manifest", geom_manifest.summary(layout.response_path(step), data))?
+    }
+    let recorded = call.ctx.layout.read_manifest(false) catch { e => fail Fail.from_fault(e) }
+    let project_runtime = (recorded.at("runtime").str() ?? "").to_owned()
+    if project_runtime.is_empty() { project_runtime = "build123d" }
+    let scaffold_path = paths.join(layout.project_root, "edit.py")
+    let scaffold_written = false
+    if !files.exists(scaffold_path) {
+        let build_dir: Option<str> = if layout.configured() { .Some(layout.build_root.clone()) } else { .None }
+        let text_ = cmd_import.scaffold.edit(
+            layout.response_path(built.version_dir),
+            built.original,
+            built.label,
+            project_runtime,
+            seq.as_view(build_dir),
+            manifest_ok,
+        )
+        let done = (try files.write(scaffold_path, text_)).map_err { move e => geom_manifest.os_text(e, scaffold_path.clone()) }
+        scaffold_written = attempted(mut life, "edit_scaffold", "OSError", done)?
+        if scaffold_written { put(mut life, .None, "scaffold", .Str("edit.py"))? }
+    } else { life.set_artifact("edit_scaffold", "skipped", .Some("edit.py already exists.")) catch { e => fail Fail.from_error(e) } }
+    // A failure of analysis or media can't undo the committed version.
+    let inspected: Option<json.Json> = match geometry {
+        .Some(data) => inspect(mut call, mut life, built, step, data)?
+        .None => {
+            life.set_artifact("inspection_report", "skipped", .Some("Geometry manifest was unavailable.")) catch { e => fail Fail.from_error(e) }
+            life.set_artifact("inspection_image", "skipped", .Some("Geometry manifest was unavailable.")) catch { e => fail Fail.from_error(e) }
+            .None
+        }
+    }
+    let preview = paths.join(built.version_dir, "preview.png")
+    let done = render.compose.render_composite_4view(built.shape.at0, preview, 512, [], true)
+    let preview_ok = attempted(mut life, "preview", "RuntimeError", done.map { move _ => () })?
+    if preview_ok {
+        put(mut life, .None, "preview", .Str(finish_inside(dir_name, "preview.png")))?
+    }
+    let glb = paths.join(built.version_dir, "output.glb")
+    let done = geom_export.glb(built.shape, glb.clone(), geom_export.LINEAR_DEFLECTION, [])
+    let glb_ok = attempted(mut life, "viewer_glb", "RuntimeError", done.map { move _ => () })?
+    if glb_ok { put(mut life, .Some("outputs"), "glb", .Str(finish_inside(dir_name, "output.glb")))? }
+    let previous_label = if built.previous is .Some(p) { versioning.py_str(p.at("label")) } else { "" }
+    let diff = json.Json.Null
+    let recorder = compare.Recorder.new(life.meta.at("comparison_phases").to_owned())
+    if built.comparing {
+        let prior = paths.join(built.previous_dir.clone() ?? "", "output.step")
+        let phase = recorder.start("source_loading")
+        let shape: Option<geom_base.Shape> = match geom_step.load(prior.clone(), .None) {
+            .Ok(shape) => {
+                recorder.finish(phase, "success", "")
+                note(mut life, recorder)
+                .Some(shape)
+            }
+            .Err(why) => {
+                recorder.finish(phase, "failed", "ValueError: ${why}")
+                note(mut life, recorder)
+                life.add_warning("Could not load the prior comparison source; core STEP remains successful: ValueError: ${why}") catch { e => fail Fail.from_error(e) }
+                .None
+            }
+        }
+        let warnings: Vec<str> = []
+        let unsaved = life.clone()
+        provide { SavedPhases(unsaved) } {
+            diff = compare.automatic(compare.Automatic {
+                previous: shape,
+                current: built.shape,
+                previous_parts: [],
+                current_parts: [],
+                previous_label,
+                label: built.label,
+                version_dir: built.version_dir,
+                dir_name,
+                imported: true,
+                progress_since: .None,
+            }, mut recorder, mut warnings)
+        }
+        life.meta.set("comparison_phases", recorder.entries.clone())
+        for warning in move warnings { life.add_warning(warning) catch { e => fail Fail.from_error(e) } }
+        if compare.useful(diff) {
+            put(mut life, .None, "diff", diff.clone())?
+            life.set_artifact("diff", "success", .None) catch { e => fail Fail.from_error(e) }
+        } else {
+            life.set_artifact("diff", "unavailable", .Some("Comparison artifacts could not be generated.")) catch { e => fail Fail.from_error(e) }
+        }
+    }
+    let auto_diff = args.flag("auto_diff")
+    let prior_glb: Option<str> = .None
+    if built.previous_dir is .Some(d) {
+        let glb = paths.join(d, "output.glb")
+        if auto_diff && files.exists(glb) { prior_glb = .Some(glb) }
+    }
+    let home = viewer.live.Home.for_layout(layout) catch { e => fail Fail.from_fault(e) }
+    let label_json = json.Json.Str(built.label.clone())
+    let number = json.Json.Int(built.number)
+    let current_model = json.obj([("version", number.clone()), ("label", label_json.clone())])
+    let models = json.obj([("a", current_model.clone())])
+    if prior_glb is .Some(_) && built.previous is .Some(previous) {
+        models.set("a", json.obj([
+            ("version", need(previous, "version")?.to_owned()),
+            ("label", need(previous, "label")?.to_owned()),
+        ]))
+        models.set("b", current_model)
+    }
+    let context = match (viewer.canonical.build_viewer_context(home, viewer.canonical.Context {
+        root: .Some(layout.build_root.clone()),
+        label: .Some(label_json.clone()),
+        kind: "version",
+        version: .Some(number.clone()),
+        revision_id: .None,
+        receipt_sha256: .None,
+        view_id: .None,
+        source: .None,
+        models: .Some(models),
+        live_url: .None,
+        ensure_live_url: call.open_view && glb_ok,
+    })) { .Ok(v) => v, .Err(e) => fail runtime_error(e) }
+    put(mut life, .None, "viewer_context", context.clone())?
+    let viewer_ok = false
+    if glb_ok {
+        let page = viewer.render.Page.empty()
+        page.glb_a = .Some(prior_glb.clone() ?? glb.clone())
+        page.glb_b = if prior_glb is .Some(_) { .Some(glb.clone()) } else { .None }
+        page.label_a = .Some(if prior_glb.is_some() { previous_label.clone() } else { built.label.clone() })
+        page.label_b = if prior_glb is .Some(_) { .Some(built.label.clone()) } else { .None }
+        page.default_mode = if prior_glb.is_some() { "side-by-side" } else { "single-a" }
+        page.preview_png = if preview_ok { .Some(preview.clone()) } else { .None }
+        page.diff_side_png = finish_image(diff, built, "side_by_side", "diff_side.png")
+        page.diff_overlay_png = finish_image(diff, built, "overlay", "diff_overlay.png")
+        page.diff_volume_png = finish_image(diff, built, "volume_png", "diff_volume.png")
+        page.viewer_context = .Some(context)
+        let phase: Option<compare.Phase> = if built.comparing { .Some(recorder.start("viewer_generation")) } else { .None }
+        let done = viewer.render.render_unified(paths.join(built.version_dir, "viewer.html"), page)
+        if phase is .Some(phase) {
+            match done {
+                .Ok(_) => recorder.finish(phase, "success", "")
+                .Err(why) => recorder.finish(phase, "failed", "OSError: ${why}")
+            }
+            note(mut life, recorder)
+        }
+        viewer_ok = attempted(mut life, "viewer", "OSError", done)?
+        if viewer_ok {
+            put(mut life, .None, "viewer", .Str(finish_inside(dir_name, "viewer.html")))?
+        }
+    } else { life.set_artifact("viewer", "skipped", .Some("Viewer GLB was unavailable.")) catch { e => fail Fail.from_error(e) } }
+    let (project_viewer, opened): (Option<json.Json>, bool) = build_core.open_viewer(
+        mut life,
+        home,
+        layout.build_root,
+        built.version_dir,
+        viewer_ok,
+        call.open_view,
+        .Some(call.started_ns),
+    ) catch { e => fail Fail.from_error(e) }
+    if call.open_view && !viewer_ok { life.set_artifact("browser", "skipped", .Some("Viewer artifact was unavailable.")) catch { e => fail Fail.from_error(e) } }
+    life.finish_pending("Optional artifact was not needed.") catch { e => fail Fail.from_error(e) }
+    let response = life.meta.clone()
+    if args.flag("show_report") is true && inspected is .Some(report) { response.set("inspection", report) }
+    let step_argument = shlex.quote(layout.response_path(step))
+    let root_arg = if layout.configured() { " --build-dir ${shlex.quote(layout.build_root.clone())}" } else { "" }
+    response.set("viewer_opened", .Bool(opened))
+    if project_viewer is .Some(shown) && shown.truthy() {
+        response.set("project_viewer", shown.clone())
+        response.set("viewer_capabilities", viewer.canonical.viewer_capabilities(shown, prior_glb.is_some(), false, preview_ok || diff.truthy(), false))
+        response.set("context", viewer.canonical.viewer_handoff_context(
+            layout,
+            number,
+            .None,
+            label_json,
+            .Some(layout.response_path(step)),
+            [],
+        ))
+        if shown.at("url").truthy() {
+            let hint = "Live project: ${versioning.py_str(shown.at("url"))} — updates automatically. Version snapshot: ${versioning.need_str(response, "viewer") catch { e => fail Fail.from_error(e) }}."
+            response.set("hint", .Str(hint))
+        }
+    }
+    if scaffold_written { response.set("scaffold", .Str("edit.py")) }
+    let measure = "agentcad measure ${step_argument}${root_arg} — check dimensions before editing"
+    let first = if scaffold_written {
+        "agentcad docs editing${root_arg} — read the imported-Part contract, then modify and run edit.py"
+    } else { "agentcad viewer open${root_arg} — open or reuse the canonical live viewer with comments" }
+    let actions: Vec<str> = [first, measure]
+    if manifest_ok {
+        let sample = response.at("geometry_manifest").at("sample_ids").at("face")
+        if sample.truthy() {
+            actions[1] = "agentcad inspect ${step_argument} --id ${versioning.py_str(sample)} --image${root_arg} — highlight this ID; add --isolate to show only the target"
+        }
+    }
+    response.set("next_actions", json.arr(actions))
+    response.set("more_at", .Str("agentcad docs editing"))
+    fail .Done(call.emit(response, 0))
+}
+
+priv fn finish_inside(dir_name: str, name: str) -> str { "${dir_name}/${name}" }
+
+priv fn finish_image(diff: json.Json, built: Built, key: str, name: str) -> Option<str> {
+    if diff.get(key) is .Some(v) && v.truthy() { .Some(paths.join(built.version_dir, name)) } else { .None }
+}
+
+/// The durable inspection report and its sampled images.
+priv fn inspect(mut call: Call, mut life: build_core.Lifecycle, built: Built, step: str, geometry: json.Json) -> Option<json.Json> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let args = call.args
+    let layout = call.ctx.layout.clone()
+    let images = args.flag("inspection_image")
+    let max_images = args.int("max_images") ?? 9
+    let request = inspection.Request {
+        step: text.copy(step),
+        output_root: built.version_dir.clone(),
+        layout: layout.clone(),
+        images,
+        max_images,
+        text_budget: if args.flag("show_report") { args.int("text_budget") ?? 2000 } else { 2000 },
+        meta: .Some(life.meta.clone()),
+        background: args.flag("inspection_background"),
+        wait_timeout: args.num("inspection_wait_timeout"),
+        job_id: .None,
+        action: .None,
+        response_extra: .Obj([]),
+    }
+    // Recovery must find the same job even if the caller dies during analysis.
+    let found = (try inspection.request_report(request, { job =>
+        life.meta.set("inspection_job", job.clone())
+        let _ = try life.persist()
+    }))
+    let found = match move found {
+        .Ok(found) => found
+        .Err(failure) => {
+            let _ = attempted(mut life, "inspection_report", failure.kind, .Err(failure.message.clone()))?
+            life.set_artifact("inspection_image", "skipped", .Some("Inspection analysis unavailable.")) catch { e => fail Fail.from_error(e) }
+            return .None
+        }
+    }
+    let _ = attempted(mut life, "inspection_report", "", .Ok(()))?
+    let job = found.job
+    life.meta.set("inspection_job", job.clone())
+    life.meta.set("inspection_wait_expired", json.Json.Bool(found.expired))
+    let (payload, prepared): (json.Json, json.Json) = match found.result {
+        .Some(result) => result
+        .None => {
+            let status = versioning.py_str(job.at("status"))
+            life.set_artifact("inspection_report", status, .Some("Use inspection_job.actions to wait, resume or cancel analysis.")) catch { e => fail Fail.from_error(e) }
+            life.set_artifact("inspection_image", status, .Some("Inspection images are managed by the durable job.")) catch { e => fail Fail.from_error(e) }
+            life.persist() catch { e => fail Fail.from_error(e) }
+            return .None
+        }
+    }
+    let report = inspect_relative(layout, versioning.need_str(prepared, "report") catch { e => fail Fail.from_error(e) })?
+    let bundle_ = inspect_relative(layout, versioning.need_str(prepared, "bundle") catch { e => fail Fail.from_error(e) })?
+    put(mut life, .Some("outputs"), "inspection_report", .Str(report))?
+    put(mut life, .Some("outputs"), "inspection_bundle", .Str(bundle_))?
+    let overall = seq.find(need(prepared, "media")?.items(), { row => text.is(row.at("id").str(), "overall") }).cloned()
+    match move overall {
+        .Some(overall) => {
+            let image = (versioning.need_str(overall, "png") catch { e => fail Fail.from_error(e) }).clone()
+            if !image.starts_with("/") { image = paths.join(layout.project_root, image) }
+            let png = inspect_relative(layout, image)?
+            put(mut life, .Some("outputs"), "inspection_image", .Str(png.clone()))?
+            let labeled: Vec<json.Json> = []
+            let analysis = need(prepared, "analysis")?
+            for (_, group) in need(analysis, "samples")?.entries() {
+                for row in group.items() { labeled.push(need(row, "id")?.to_owned()) }
+            }
+            let metadata = inspect_relative(layout, paths.with_extension(image, "json"))?
+            put(mut life, .None, "inspection_image", json.obj([
+                ("png", .Str(png)),
+                ("metadata", .Str(metadata)),
+                (
+                    "manifest_id",
+                    need(geometry, "manifest_id")?.to_owned(),
+                ),
+                ("labeled_ids", .Arr(labeled)),
+                ("labels_complete", .Bool(false)),
+                ("size", json.arr([json.Json.Int(1024), .Int(1024)])),
+            ]))?
+            life.set_artifact("inspection_image", "success", .None) catch { e => fail Fail.from_error(e) }
+        }
+        .None => {
+            if !images || max_images == 0 {
+                life.set_artifact("inspection_image", "skipped", .Some("Inspection images disabled or capped at zero.")) catch { e => fail Fail.from_error(e) }
+            } else {
+                life.set_artifact("inspection_image", "failed", .Some("Overall image unavailable; see inspection bundle omissions.")) catch { e => fail Fail.from_error(e) }
+            }
+        }
+    }
+    life.persist() catch { e => fail Fail.from_error(e) }
+    .Some(payload)
+}
+
+priv fn inspect_relative(layout: project.layout.Layout, path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let full = paths.resolve(path)
+    let inside: view str = match paths.below(full, layout.build_root) { .Some(v) => v, .None => fail Fail.from_error(versioning.Error.value("${full.clone()} is outside the build directory")) }
+    inside.to_owned()
+}
+
+/// Saves the phases of a comparison into the metadata. A failure to save them is not an error.
+priv fn note(mut life: build_core.Lifecycle, recorder: compare.Recorder) needs { host.C, std.sys.Clock, std.sys.Fs } {
+    life.meta.set("comparison_phases", recorder.entries.clone())
+    let _ = try life.persist()
+}
+
+/// Saves the phases of a running comparison as each one ends. It works on a copy of the metadata.
+priv layer SavedPhases(life: view build_core.Lifecycle): compare.Watch needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn changed(name: str, ended: bool, entries: json.Json) {
+        if !ended { return }
+        let copy = life.to_owned()
+        copy.meta.set("comparison_phases", entries.clone())
+        let _ = try copy.persist()
+    }
+}
+
+priv fn need(row: json.Json, key: str) -> view json.Json from { row } fails { Fail } { versioning.need(row, key) catch { e => fail Fail.from_error(e) } }

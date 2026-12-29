@@ -1,0 +1,495 @@
+// Recovery of saved work as staged successors: status, replay, refusals and the plan (change_recovery.py).
+// `restore` copies saved bytes into new staged work. `repair` runs a script, which is not ported.
+namespace changes_core.recovery
+
+priv fn error(reason: str, message: str) -> versioning.Error {
+    versioning.Error.project(reason, message, "Inspect saved work with agentcad changes list; see agentcad docs changes.")
+}
+
+/// The frozen inputs of one recovery.
+priv struct Plan {
+    record: json.Json,
+    source: Vec<u8>,
+    snapshots: Vec<(str, Vec<u8>)>,
+}
+
+pub struct RecoveryRequest {
+    action: str,
+    key: str,
+    layout: project.layout.Layout,
+    store: changes_core.store.ChangeStore,
+    request_id: str,
+    directory: str,
+    record: Option<json.Json>,
+}
+
+priv fn restored_response(move reference: json.Json) -> json.Json {
+    json.obj([
+        ("status", .Str("success")),
+        ("change", reference),
+        (
+            "message",
+            .Str("Saved source, model and available artifact bytes were restored into new staged work. The accepted model is unchanged."),
+        ),
+        (
+            "notes",
+            json.arr([
+                "Current intended requirements apply. Copied artifacts are historical evidence and may embed original IDs/paths; prepare a fresh review with view.",
+            ]),
+        ),
+    ])
+}
+
+priv fn conflict(message: str) -> versioning.Error { error("idempotency_conflict", message) }
+
+pub fn RecoveryRequest.new(move layout: project.layout.Layout, action: str, key: str) -> RecoveryRequest needs { std.sys.Fs } fails { versioning.Error } {
+    if !changes_core.requests.valid_key(key) {
+        fail error("invalid_idempotency_key", "Use 1–128 letters, digits, '.', '_', ':', or '-', starting with a letter or digit.")
+    }
+    let store = changes_core.store.ChangeStore.new(layout.build_root)
+    let request_id = "recovery_${versioning.sha256_hex(text.bytes(key))}"
+    let directory = store.path(".agentcad/changes/recovery_requests/${request_id}")?
+    RecoveryRequest {
+        action: text.copy(action),
+        key: text.copy(key),
+        layout,
+        store,
+        request_id,
+        directory,
+        record: .None,
+    }
+}
+
+priv fn RecoveryRequest.fingerprint(recovery_request: RecoveryRequest) -> json.Json {
+    if recovery_request.record is .Some(r) { r.at("fingerprint").to_owned() } else { json.Json.Null }
+}
+
+priv fn RecoveryRequest.read(recovery_request: RecoveryRequest, name: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let record = changes_core.requests.read(paths.join(recovery_request.directory, name), recovery_request.request_id) catch { e => fail if e.kind == versioning.Kind.Project {
+        error("recovery_request_unavailable", "Cannot verify saved recovery record ${name}: ${e.message}")
+    } else { e } }
+    if name != "request.json"
+        && !json.same(record.at("fingerprint"), recovery_request.fingerprint()) {
+        fail error("recovery_request_unavailable", "Recovery records disagree about the original request.")
+    }
+    record
+}
+
+priv fn RecoveryRequest.save(recovery_request: RecoveryRequest, name: str, move fields: Vec<(str, json.Json)>) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let body = json.obj([
+        ("schema_version", .Int(1)),
+        ("request_id", .Str(recovery_request.request_id.clone())),
+        ("fingerprint", recovery_request.fingerprint()),
+    ])
+    body.update(json.obj(fields))
+    changes_core.requests.save(paths.join(recovery_request.directory, name), body)?
+}
+
+priv fn RecoveryRequest.binding(recovery_request: RecoveryRequest) -> Option<str> needs { std.sys.Fs } fails { versioning.Error } {
+    if files.exists(paths.join(recovery_request.directory, "attempt.json")) { return .Some(versioning.need_str(recovery_request.read("attempt.json")?, "revision_id")?) }
+    // `begin` seals the provenance before the sidecar is written.
+    for (name, path) in move recovery_request.store.attempt_names()? {
+        if !files.exists(paths.join(path, "request.json")) { continue }
+        let request = recovery_request.store.attempt(name)?.read("request.json", "attempt_request")?
+        if text.is(request.at("recovery").at("request_id").str(), recovery_request.request_id) { return .Some(name) }
+    }
+    .None
+}
+
+priv fn RecoveryRequest.present(recovery_request: RecoveryRequest, move payload: json.Json) -> json.Json fails { versioning.Error } {
+    let record: view json.Json = match recovery_request.record { .Some(v) => v, .None => fail versioning.Error.value("no recovery request") }
+    let plan = versioning.need(record, "plan")?
+    let change = payload.at("change")
+    let revision: Option<str> = if change.at("revision_id").str().cloned() is .Some(s) && !s.is_empty() { .Some(s) } else { .None }
+    let has_geometry = change.at("geometry").truthy()
+    let root = " --build-dir ${shlex.quote(recovery_request.layout.build_root.clone())}"
+    let actions: Vec<str> = match revision {
+        .Some(r) => if has_geometry {
+            [
+                "agentcad changes compare ${versioning.need_str(plan, "source_revision_id")?} ${r}${root} — compare saved evidence",
+                "agentcad view ${r}${root} — prepare a fixed candidate review",
+            ]
+        } else { ["agentcad changes show ${r}${root} — inspect saved failure evidence"] }
+        .None => []
+    }
+    payload.update(json.obj([
+        ("command", .Str("changes")),
+        ("action", .Str(recovery_request.action.clone())),
+        ("current_advanced", .Bool(false)),
+        ("viewer_opened", .Bool(false)),
+        ("recovery", versioning.need(plan, "provenance")?.to_owned()),
+        (
+            "idempotency",
+            json.obj([
+                ("key", .Str(recovery_request.key.clone())),
+                ("request_id", .Str(recovery_request.request_id.clone())),
+                ("request", .Str(paths.join(recovery_request.directory, "request.json").clone())),
+            ]),
+        ),
+        ("next_actions", json.arr(actions)),
+        ("more_at", .Str("agentcad docs changes")),
+    ]))
+    payload
+}
+
+priv fn RecoveryRequest.replay(recovery_request: RecoveryRequest) -> changes_core.requests.Reply needs { std.sys.Fs } fails { versioning.Error } {
+    let (payload, code): (json.Json, i64) = if files.exists(paths.join(recovery_request.directory, "response.json")) {
+        let saved = recovery_request.read("response.json")?
+        (versioning.need(saved, "payload")?.to_owned(), versioning.need(saved, "exit_code")?.int() ?? 1)
+    } else {
+        let attempt: Option<changes_core.store.Attempt> = match recovery_request.binding()? {
+            .Some(r) => .Some(recovery_request.store.attempt(r)?)
+            .None => .None
+        }
+        let outcome = match attempt {
+            .Some(a) => recovery_request.store.read(a.revision_id)?.taken("outcome")
+            .None => json.Json.Null
+        }
+        match (attempt, outcome.truthy()) {
+            (.Some(attempt), true) => {
+                let reference = attempt.reference(true)?
+                let response = if recovery_request.action == "restore" { restored_response(reference) } else {
+                    let out = versioning.need(outcome, "response")?.to_owned()
+                    out.set("change", reference)
+                    out
+                }
+                let payload = recovery_request.present(response)?
+                let code: i64 = if (match payload.at("status").str() { .Some("success") | .Some("staged") => true, _ => false }) { 0 } else { 1 }
+                (payload, code)
+            }
+            _ => {
+                let response = json.obj([
+                    ("status", .Str("error")),
+                    ("reason", .Str("recovery_interrupted")),
+                    (
+                        "message",
+                        .Str("The original recovery stopped. It has not been executed again. Inspect its retained evidence; use a new key only for a deliberate new attempt."),
+                    ),
+                ])
+                if attempt is .Some(attempt) { response.set("change", attempt.reference(true)?) }
+                (recovery_request.present(response)?, 1)
+            }
+        }
+    }
+    payload.set("replayed", .Bool(true))
+    payload.set("current_advanced", .Bool(false))
+    changes_core.requests.Reply { payload, code }
+}
+
+/// `--status`. It writes nothing but the lock file that it opens.
+pub fn RecoveryRequest.status(mut recovery_request: RecoveryRequest) -> changes_core.requests.Reply needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let lock_path = paths.join(recovery_request.directory, "execution.lock")
+    if !files.is_file(lock_path) {
+        fail error("recovery_request_not_found", "No recovery exists for this key in the selected build directory.")
+    }
+    let lock = changes_core.requests.locked(lock_path, 0)?
+    defer host.Lock.release_some(move lock)
+    if files.exists(paths.join(recovery_request.directory, "request.json")) {
+        let record = recovery_request.read("request.json")?
+        let action = versioning.need_str(record, "action")?
+        recovery_request.record = .Some(record)
+        if action != recovery_request.action { fail conflict("This key belongs to a different recovery operation.") }
+    }
+    if lock.is_none() { return recovery_request.in_progress() }
+    if recovery_request.record.is_none() { recovery_request.record = .Some(recovery_request.read("request.json")?) }
+    recovery_request.replay()?
+}
+
+priv fn RecoveryRequest.in_progress(recovery_request: RecoveryRequest) -> changes_core.requests.Reply {
+    let payload = json.obj([
+        ("command", .Str("changes")),
+        ("action", .Str(recovery_request.action.clone())),
+        ("status", .Str("in_progress")),
+        ("current_advanced", .Bool(false)),
+        (
+            "idempotency",
+            json.obj([("key", .Str(recovery_request.key.clone())), ("request_id", .Str(recovery_request.request_id.clone()))]),
+        ),
+        (
+            "message",
+            .Str("The original recovery is still running. Read this key with --status; do not start another request."),
+        ),
+        ("more_at", .Str("agentcad docs changes")),
+    ])
+    changes_core.requests.Reply { payload, code: 0 }
+}
+
+/// `run` up to the point where CAD executes: a reply for a key that is in use, or None for new work whose
+/// plan is good. It creates nothing for new work.
+pub fn RecoveryRequest.check(mut recovery_request: RecoveryRequest, revision: str, source: Option<view str>, label: str, params: Option<view str>) -> Option<changes_core.requests.Reply> needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    versioning.validate_version_label(label)?
+    let semantic = recovery_request.semantic(revision, source, label, params)?
+    let fingerprint = changes_core.requests.digest(semantic)
+    if !files.exists(paths.join(recovery_request.directory, "request.json")) {
+        // Python holds the lock while it plans. Planning only reads, so nothing has to exist yet.
+        let refusal = (try recovery_request.plan(revision, source))
+        if refusal is .Err(e) {
+            std.sys.Fs.make_dir_all(recovery_request.directory) catch { e => fail versioning.Error.os(e, recovery_request.directory) }
+            let _lock = changes_core.requests.locked(paths.join(recovery_request.directory, "execution.lock"), changes_core.requests.WAIT_MS)?
+            defer host.Lock.release_some(move _lock)
+            if !files.exists(paths.join(recovery_request.directory, "request.json")) { fail e }
+        } else { return .None }
+    }
+    let lock = changes_core.requests.locked(paths.join(recovery_request.directory, "execution.lock"), changes_core.requests.WAIT_MS)?
+    let free = lock.is_some()
+    defer host.Lock.release_some(move lock)
+    if files.exists(paths.join(recovery_request.directory, "request.json")) {
+        let record = recovery_request.read("request.json")?
+        let same = text.is(versioning.need(record, "fingerprint")?.str(), fingerprint)
+            && text.is(versioning.need(record, "action")?.str(), recovery_request.action)
+        recovery_request.record = .Some(record)
+        if !same {
+            fail conflict(
+                "This recovery key already names different inputs. Use --status for the original result, or a new key for new work.",
+            )
+        }
+    }
+    if !free { return .Some(recovery_request.in_progress()) }
+    .Some(recovery_request.replay()?)
+}
+
+priv fn RecoveryRequest.semantic(recovery_request: RecoveryRequest, revision: str, source: Option<view str>, label: str, params: Option<view str>) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let semantic = json.obj([
+        ("action", .Str(recovery_request.action.clone())),
+        ("revision", .Str(text.copy(revision))),
+        ("label", .Str(text.copy(label))),
+        (
+            "params",
+            json.of(if params is .Some(p) { .Some(p.to_owned()) } else { .None }),
+        ),
+    ])
+    if recovery_request.action == "repair" {
+        let path = paths.resolve(source ?? "")
+        let name = if paths.name(path) is .Some(n) { n.to_owned() } else { "" }
+        if changes_core.store.suffix(name).lower() != ".py" {
+            fail error(
+                "invalid_repair_source",
+                "Repair requires an edited Python CAD script. Use restore to recover an imported CAD snapshot.",
+            )
+        }
+        let bytes = versioning.read_bytes(path)?
+        semantic.set("source_path", .Str(path.clone()))
+        semantic.set("source_sha256", .Str(versioning.sha256_hex(bytes)))
+    }
+    semantic
+}
+
+/// Freezes the source and the intended policy together. It only reads. `source` is the file of a repair.
+priv fn RecoveryRequest.plan(recovery_request: RecoveryRequest, revision: str, source: Option<view str>) -> Plan needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let history = changes_core.history.ChangeHistory.new(recovery_request.layout.build_root)
+    let _lock = versioning.version_lock(recovery_request.store.root)?
+    defer versioning.VersionLock.release(move _lock)
+    let (selection, _) = history.selection()?
+    let revision = history.resolve(revision, selection)?
+    let (saved, core) = history.saved(revision)?
+    let request = versioning.need(saved, "request")?
+    let selected = selection.at("working_revision_id").str().cloned()
+    let policy = match selected {
+        .Some(s) => recovery_request.store.attempt(s)?.read("request.json", "attempt_request")?.taken("check_policy")
+        .None => json.Json.Null
+    }
+    let policy_revision = match selected { .Some(s) if policy.truthy() => s.clone(), _ => text.copy(revision) }
+    if !policy.truthy() { policy = request.at("check_policy").to_owned() }
+    let model = versioning.need(request, "model")?.to_owned()
+    if policy.truthy() {
+        let first: view json.Json = match seq.first(versioning.need(policy, "checks")?.items()) { .Some(v) => v, .None => fail versioning.Error.value("list index out of range") }
+        let profile = versioning.need(versioning.need(first, "settings")?, "validation_profile")?.to_owned()
+        model.set("validation_profile", profile)
+    }
+    let attempt = recovery_request.store.attempt(revision)?
+    let snapshots: Vec<(str, Vec<u8>)> = []
+    let artifacts: Vec<json.Json> = []
+    let restore = recovery_request.action == "restore"
+    let bytes = if restore {
+        let bytes = plan_snapshot(attempt, versioning.need(request, "source")?)?
+        if seq.first(saved.at("candidate").at("deliverables").at("cad").items()) is .Some(geometry) { snapshots.push(("geometry.step", plan_snapshot(attempt, geometry)?)) }
+        let i: u64 = 0
+        for artifact in saved.at("outcome").at("artifacts").items() {
+            let name = "artifacts/${i}${changes_core.store.suffix(versioning.need_str(artifact, "path")?)}"
+            snapshots.push((name.clone(), plan_snapshot(attempt, artifact)?))
+            artifacts.push(json.obj([
+                ("file", .Str(name)),
+                ("role", versioning.need(artifact, "role")?.to_owned()),
+                ("name", versioning.need(artifact, "name")?.to_owned()),
+            ]))
+            i += 1
+        }
+        bytes
+    } else {
+        if !text.is(versioning.need(request, "command")?.str(), "run") {
+            fail error(
+                "repair_requires_script",
+                "This revision was imported. Restore its CAD snapshot, or run an edited Python script as a separate staged change.",
+            )
+        }
+        versioning.read_bytes(paths.resolve(source ?? ""))?
+    }
+    let source_name = match source {
+        .Some(path) if !restore => json.Json.Str(if paths.name(path) is .Some(n) { n.to_owned() } else { "" })
+        _ => versioning.need(versioning.need(request, "source")?, "name")?.to_owned()
+    }
+    let provenance = json.obj([
+        ("action", .Str(recovery_request.action.clone())),
+        ("source_revision_id", .Str(text.copy(revision))),
+        ("source_request_sha256", versioning.need(request, "content_sha256")?.to_owned()),
+        ("request_id", .Str(recovery_request.request_id.clone())),
+        ("requirements_revision_id", .Str(policy_revision)),
+        ("source_sha256", .Str(versioning.sha256_hex(bytes))),
+        ("original_model", versioning.need(request, "model")?.to_owned()),
+    ])
+    let unavailable = saved.at("outcome").get("unavailable_artifacts").cloned() ?? .Arr([])
+    let record = json.obj([
+        ("source_revision_id", .Str(text.copy(revision))),
+        ("source_name", source_name),
+        ("selection", recovery_request.store.state()?),
+        ("policy", policy),
+        ("model", model),
+        ("command", versioning.need(request, "command")?.to_owned()),
+        ("core", core),
+        ("artifacts", .Arr(artifacts)),
+        ("unavailable_artifacts", unavailable),
+        ("provenance", provenance),
+    ])
+    Plan { record, source: bytes, snapshots }
+}
+
+priv fn plan_snapshot(attempt: changes_core.store.Attempt, descriptor: json.Json) -> Vec<u8> needs { std.sys.Fs } fails { versioning.Error } {
+    let data = versioning.read_bytes(attempt.verify(descriptor)?)?
+    if !text.is(descriptor.at("sha256").str(), versioning.sha256_hex(data)) { fail versioning.Error.store("Saved evidence changed during recovery capture.") }
+    data
+}
+
+/// New work of a key that `check` found free.
+pub fn RecoveryRequest.restore(mut recovery_request: RecoveryRequest, revision: str, label: str) -> changes_core.requests.Reply needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
+    let semantic = recovery_request.semantic(revision, .None, label, .None)?
+    let fingerprint = changes_core.requests.digest(semantic)
+    std.sys.Fs.make_dir_all(recovery_request.directory) catch { e => fail versioning.Error.os(e, recovery_request.directory) }
+    let lock = changes_core.requests.locked(paths.join(recovery_request.directory, "execution.lock"), changes_core.requests.WAIT_MS)?
+    defer host.Lock.release_some(move lock)
+    if files.exists(paths.join(recovery_request.directory, "request.json")) {
+        let record = recovery_request.read("request.json")?
+        let same = text.is(versioning.need(record, "fingerprint")?.str(), fingerprint)
+            && text.is(versioning.need(record, "action")?.str(), recovery_request.action)
+        recovery_request.record = .Some(record)
+        if !same {
+            fail conflict(
+                "This recovery key already names different inputs. Use --status for the original result, or a new key for new work.",
+            )
+        }
+    }
+    if lock.is_none() { return recovery_request.in_progress() }
+    if recovery_request.record.is_some() { return recovery_request.replay()? }
+    let plan = recovery_request.plan(revision, .None)?
+    let record = json.obj([
+        ("schema_version", .Int(1)),
+        ("request_id", .Str(recovery_request.request_id.clone())),
+        ("fingerprint", .Str(fingerprint)),
+        ("action", .Str(recovery_request.action.clone())),
+        ("semantic", semantic),
+        ("plan", plan.record.clone()),
+    ])
+    let name = versioning.need_str(plan.record, "source_name")?
+    let name = if paths.name(name) is .Some(n) { n.to_owned() } else { "" }
+    let snapshot = paths.join(paths.join(recovery_request.directory, "sources"), name)
+    changes_core.store.write_bytes_once(snapshot, plan.source)?
+    for (name, data) in plan.snapshots { changes_core.store.write_bytes_once(paths.join(recovery_request.directory, name), data)? }
+    changes_core.requests.save(paths.join(recovery_request.directory, "request.json"), record.clone())?
+    recovery_request.record = .Some(record)
+    let change = changes_core.retention.Change.new(recovery_request.layout.clone(), true)
+    change.stage = true
+    match (try recovery_request.copied(mut change, plan, label, snapshot)) {
+        .Ok(reference) => recovery_request.complete(restored_response(reference), change)?
+        .Err(e) => {
+            if e.kind == versioning.Kind.Unported { fail e }
+            let payload = if e.kind == versioning.Kind.Project { project.layout.Fault.new(e.reason, e.message, e.suggestion).payload("changes") } else {
+                let reason: view str = if e.reason.is_empty() { "recovery_failed" } else { e.reason }
+                json.obj([("status", .Str("error")), ("reason", .Str(reason.to_owned())), ("message", .Str(e.message.clone()))])
+            }
+            if change.attempt is .Some(attempt) { payload.set("change", attempt.reference(true)?) }
+            let reply = recovery_request.complete(payload, change)?
+            reply.code = 1
+            reply
+        }
+    }
+}
+
+priv fn RecoveryRequest.copied(recovery_request: RecoveryRequest, mut change: changes_core.retention.Change, plan: Plan, label: str, snapshot: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
+    let record = plan.record
+    let response = versioning.need(record, "core")?.to_owned()
+    for key in [
+        "change",
+        "outputs",
+        "preview",
+        "viewer",
+        "viewer_glb",
+        "renders",
+        "diff",
+        "next_actions",
+        "suggestion",
+        "promotion",
+    ] { let _ = response.remove(key) }
+    if !response.has("status") { response.set("status", .Str("interrupted")) }
+    let command = versioning.need_str(record, "command")?
+    response.set("command", .Str(command.clone()))
+    response.set("label", .Str(text.copy(label)))
+    response.set("outputs", json.obj([("step", json.Json.Null)]))
+    for group in ["parts", "groups"] {
+        response.edit_at(group) { mut value =>
+            value.with_items { mut items =>
+                for part in mut items { let _ = part.remove("preview") }
+            }
+        }
+    }
+    let model = versioning.need(record, "model")?
+    let geometry: Option<str> = if (seq.any(plan.snapshots, { pair => pair.0 == "geometry.step" })) { .Some(paths.join(recovery_request.directory, "geometry.step")) } else { .None }
+    if geometry is .Some(geometry) {
+        let profile: view str = model.at("validation_profile").str() ?? "deliverable"
+        match change_geometry.validate_file(geometry, profile) {
+            .Ok((metrics, validation)) => {
+                response.set("metrics", metrics)
+                response.set("validation", validation)
+            }
+            .Err(why) => {
+                // A faithfully kept failed export is evidence: its bytes stay, and it can't be promoted.
+                response.set("metrics", json.Json.Null)
+                response.set("validation", json.obj([("is_valid", json.Json.Null), ("status", .Str("unavailable")), ("reason", .Str(why))]))
+            }
+        }
+    }
+    let extra = (
+        versioning.need(record, "provenance")?.to_owned(),
+        versioning.need(record, "selection")?.to_owned(),
+        versioning.need(record, "policy")?.to_owned(),
+    )
+    let source = versioning.read_bytes(snapshot)?
+    if change.begin(command, label, source, versioning.need_str(record, "source_name")?, model, .Some(extra))? {
+        if change.attempt is .Some(attempt) {
+            recovery_request.save("attempt.json", [("revision_id", .Str(attempt.revision_id.clone()))])?
+        }
+        // The viewer is optional, so a failure there doesn't stop the edit.
+        if (try viewer.live.Home.for_layout(recovery_request.layout)) is .Ok(home) { let _ = change_geometry.enable(home, recovery_request.layout.build_root) }
+    }
+    let attempt: changes_core.store.Attempt = (match change.attempt { .Some(v) => v, .None => fail versioning.Error.value("The project manifest is missing.") }).clone()
+    let _ = attempt.prepare(response, seq.as_view(geometry))?
+    let artifacts: Vec<json.Json> = []
+    for item in versioning.need(record, "artifacts")?.items() {
+        let file = versioning.need_str(item, "file")?
+        let target = paths.join(attempt.directory, file)
+        match seq.find(plan.snapshots, { pair => pair.0 == file }) {
+            .Some(pair) => changes_core.store.write_bytes_once(target, pair.1)?
+            .None => fail versioning.Error.key(file)
+        }
+        artifacts.push(attempt.artifact(target, versioning.need_str(item, "role")?, versioning.need_str(item, "name")?)?)
+    }
+    attempt.finish(response, .Some((artifacts, versioning.need(record, "unavailable_artifacts")?.items().to_vec())))?
+}
+
+priv fn RecoveryRequest.complete(recovery_request: RecoveryRequest, move payload: json.Json, change: changes_core.retention.Change) -> changes_core.requests.Reply needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
+    let full = json.obj([("command", .Str("changes"))])
+    full.update(payload)
+    if change.attempt is .Some(attempt) { full = change_geometry.finish_response(recovery_request.layout, recovery_request.layout.build_root, attempt.revision_id, false, full) }
+    let result = recovery_request.present(full)?
+    let code: i64 = if (match result.at("status").str() { .Some("success") | .Some("staged") => true, _ => false }) { 0 } else { 1 }
+    recovery_request.save("response.json", [("payload", result.clone()), ("exit_code", .Int(code))])?
+    changes_core.requests.Reply { payload: result, code }
+}

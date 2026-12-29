@@ -1,7 +1,0 @@
-host c:../../native/host.c
-socket c:../../native/worker.c
-json_text    ../../proved/json_text/src/lib.rt core alloc
-base ../../src/base/lib.rs std host json_text
-kernel ../../src/kernel/lib.rs std base host
-worker ../../src/worker/lib.rs std base socket
-workercheck main.rs std base kernel worker

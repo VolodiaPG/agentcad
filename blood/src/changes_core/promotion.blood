@@ -1,0 +1,659 @@
+// Durable promotion decisions, committed with the accepted version (change_promotion.py), and `commit_version`
+// of versioning.py, which goes through them.
+namespace changes_core.promotion
+
+priv fn request_hash(request_key: str) -> str fails { versioning.Error } {
+    if request_key.trim_view().is_empty() || std.text.char_count(request_key) > 200 {
+        fail versioning.Error.store("Use a nonempty promotion request key of at most 200 characters.")
+    }
+    versioning.sha256_hex(text.bytes(request_key))
+}
+
+/// The version that the `current` label of a manifest selects.
+pub fn legacy_current(manifest: json.Json) -> json.Json {
+    let label = manifest.at("current")
+    // The last one counts if several versions have the label.
+    let version: json.Json = .Null
+    for entry in manifest.at("versions").items() { if json.same(entry.at("label"), label) && entry.text("status") == "success" { version = entry.clone() } }
+    json.obj([("current", label.to_owned()), ("version", version)])
+}
+
+/// The accepted retained revision of a target, or Json::Null.
+pub fn current_target(manifest: json.Json, state: json.Json, target: str) -> json.Json {
+    let found = state.at("targets").at(target).to_owned()
+    if target == "cad" && found.truthy()
+        && !json.same(found.at("version"), legacy_current(manifest).at("version")) {
+        // A legacy writer selected another model, which has no known retained ID.
+        return json.Json.Null
+    }
+    found.clone()
+}
+
+pub fn refused(receipt: json.Json) -> versioning.Error {
+    let error = versioning.Error.project(
+        "promotion_refused",
+        "The candidate was retained but not accepted; inspect the promotion receipt.",
+        "Inspect the working selection and accepted revision, then rerun the current script or import to create a successor.",
+    )
+    error.data = .Some(receipt.clone())
+    error
+}
+
+/// `PromotionRefused.payload(command)`.
+pub fn refused_payload(command: str, error: versioning.Error) -> json.Json {
+    json.obj([
+        ("command", .Str(text.copy(command))),
+        ("status", .Str("not_promoted")),
+        ("message", .Str(error.message.clone())),
+        ("promotion", error.data.clone() ?? json.Json.Null),
+        ("current_advanced", .Bool(false)),
+        ("outputs", json.obj([("step", json.Json.Null)])),
+        ("suggestion", .Str(error.suggestion.clone())),
+        ("more_at", .Str("agentcad docs check-spec")),
+    ])
+}
+
+/// `_response_fields(operation)`.
+pub fn fields_of(operation: json.Json) -> json.Json {
+    let result = operation.at("result")
+    let before = operation.at("legacy_before").at("version").to_owned()
+    let after = if text.is(result.at("kind").str(), "promotion_receipt") { operation.at("accepted_version").to_owned() } else { before.clone() }
+    json.obj([
+        ("promotion", result.to_owned()),
+        ("current_advanced", .Bool(text.is(result.at("outcome").str(), "promoted"))),
+        ("accepted_version_before", before),
+        ("accepted_version_after", after),
+    ])
+}
+
+priv fn automatic_pending(request: json.Json) -> json.Json fails { versioning.Error } {
+    changes_core.contract.make_operation_status(request, "pending", [
+        json.obj([
+            ("kind", .Str("declared_checks")),
+            ("revision_id", versioning.need(versioning.need(request, "candidate")?, "revision_id")?.to_owned()),
+            ("action", .Str("complete_checks")),
+        ]),
+    ])?
+}
+
+priv fn reconcile(reason: str, move generation: json.Json, before: json.Json, move candidate: json.Json, move policy: json.Json, revision: str, message: str) -> json.Json {
+    json.obj([
+        ("reason", .Str(text.copy(reason))),
+        (
+            "observed",
+            json.obj([
+                ("candidate", candidate),
+                ("policy", policy),
+                ("selection_generation", generation),
+                ("promoted_revision_id", before.clone()),
+            ]),
+        ),
+        (
+            "actions",
+            .Arr(
+                [
+                    json.obj([("action", .Str("reconcile")), ("revision_id", .Str(text.copy(revision))), ("message", .Str(text.copy(message)))]),
+                ],
+            ),
+        ),
+    ])
+}
+
+/// What `_materialize` returns.
+priv struct Materialized {
+    reservation: versioning.Reservation,
+    meta: json.Json,
+    entry: json.Json,
+}
+
+pub struct PromotionStore {
+    changes: changes_core.store.ChangeStore,
+    root: str,
+}
+
+pub fn PromotionStore.new(build_root: str) -> PromotionStore needs { std.sys.Fs } {
+    let changes = changes_core.store.ChangeStore.new(build_root)
+    let root = changes.root.clone()
+    PromotionStore { changes, root }
+}
+
+pub fn PromotionStore.manifest(promotion_store: PromotionStore) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let path = promotion_store.changes.path("agentcad.json")?
+    let found: Result<json.Json, versioning.Error> = match (try versioning.read_json(path)) { .Ok(value) => (try with_versions(value)), .Err(e) => .Err(e) }
+    match found { .Ok(v) => v, .Err(e) => fail versioning.Error.store("Cannot read promotion history: ${e.message}") }
+}
+
+priv fn with_versions(move manifest: json.Json) -> json.Json fails { versioning.Error } {
+    if !manifest.is_obj() || !(manifest.get("versions") is .Some(.Arr(_))) { fail versioning.Error.value("project history must contain versions") }
+    manifest
+}
+
+/// The verified promotion state of a manifest.
+pub fn PromotionStore.state(promotion_store: PromotionStore, manifest: json.Json) -> json.Json needs { host.C } fails { versioning.Error } {
+    let .Some(state) = manifest.get("promotion_state") else {
+        return changes_core.store.sealed(
+            "promotion_state",
+            [("project_id", .Str("p_${versioning.uuid4_hex()?}")), ("targets", .Obj([])), ("operations", .Obj([]))],
+        )?
+    }
+    verified_state(state) catch { e => fail if e.caught() { versioning.Error.store("Cannot read promotion state: ${e.message}") } else { e } }
+}
+
+priv fn PromotionStore.write(promotion_store: PromotionStore, mut manifest: json.Json, state: json.Json) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    manifest.set("promotion_state", changes_core.store.sealed("promotion_state", [
+        ("project_id", versioning.need(state, "project_id")?.to_owned()),
+        ("targets", versioning.need(state, "targets")?.to_owned()),
+        ("operations", versioning.need(state, "operations")?.to_owned()),
+    ])?)
+    versioning.atomic_write_json(paths.join(promotion_store.root, "agentcad.json"), manifest)?
+}
+
+pub fn PromotionStore.find(promotion_store: PromotionStore, request_key: str) -> Option<json.Json> needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let state = promotion_store.state(promotion_store.manifest()?)?
+    state.at("operations").get(request_hash(request_key)?).cloned()
+}
+
+pub fn PromotionStore.read(promotion_store: PromotionStore, request_key: str) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    match promotion_store.find(request_key)? { .Some(v) => v, .None => fail versioning.Error.store("Unknown promotion request key; use the original build directory.") }
+}
+
+pub fn PromotionStore.accepted(promotion_store: PromotionStore, target: str) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let manifest = promotion_store.manifest()?
+    current_target(manifest, promotion_store.state(manifest)?, target)
+}
+
+/// The original decision of a key, or an empty object.
+pub fn PromotionStore.response_fields(promotion_store: PromotionStore, request_key: str) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    match promotion_store.find(request_key)? { .Some(op) => fields_of(op), .None => .Obj([]) }
+}
+
+/// Pins the predecessor before CAD execution, under the version lock.
+pub fn PromotionStore.automatic_seed(promotion_store: PromotionStore, revision: str) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let manifest = promotion_store.manifest()?
+    let state = promotion_store.state(manifest)?
+    if !manifest.has("promotion_state") { promotion_store.write(mut manifest, state)? }
+    let accepted = current_target(manifest, state, "cad")
+    json.obj([
+        ("request_key", .Str("auto:${revision}")),
+        ("project_id", versioning.need(state, "project_id")?.to_owned()),
+        ("expected_promoted_revision_id", accepted.at("revision_id").to_owned()),
+        ("legacy_before", legacy_current(manifest)),
+    ])
+}
+
+/// Enrolls a deferred attempt again if execution stopped just after its core was sealed.
+pub fn PromotionStore.ensure_automatic(promotion_store: PromotionStore, revision: str) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    if !promotion_store.changes.attempt(revision)?.read("request.json", "attempt_request")?.at("automatic_promotion").truthy() { return }
+    let saved = promotion_store.changes.read(revision)?
+    let pending = seq.any(saved.at("receipt").at("blockers").items(), { r => text.is(r.at("reason").str(), "required_check_pending") })
+    if saved.at("request").at("automatic_promotion").truthy() && pending { let _ = promotion_store.begin(revision, "auto:${revision}", "cad", true)? }
+}
+
+/// The live operation, apart from the immutable execution result.
+pub fn PromotionStore.automatic_fields(promotion_store: PromotionStore, revision: str, original: bool) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let key = "auto:${revision}"
+    let manifest = promotion_store.manifest()?
+    let state = promotion_store.state(manifest)?
+    let operation = match state.at("operations").get(request_hash(key)?) {
+        .Some(op) => op.to_owned()
+        .None => return .Obj([])
+    }
+    if !operation.at("automatic_intent").truthy() { return .Obj([]) }
+    if original {
+        let pending = automatic_pending(versioning.need(operation, "request")?)?
+        operation.set("result", pending)
+    }
+    let accepted = if text.is(operation.at("result").at("outcome").str(), "promoted") { operation.at("accepted_version").to_owned() } else { json.Json.Null }
+    let now = current_target(manifest, state, "cad")
+    let out = fields_of(operation)
+    out.set("current_advanced", .Bool(false))
+    out.set("request_key", .Str(key))
+    out.set("accepted_revision_now", now.at("revision_id").to_owned())
+    out.set("accepted_version_now", legacy_current(manifest).at("version").to_owned())
+    out.set("working_revision_now", promotion_store.changes.working_revision_id()?)
+    let outputs = if accepted.truthy() {
+        let plan = operation.at("materialization")
+        if plan.truthy() { plan.at("meta").at("outputs").to_owned() } else { json.obj([("step", .Str("${versioning.need_str(accepted, "path")?}output.step"))]) }
+    } else { json.obj([("step", json.Json.Null)]) }
+    out.set("outputs", outputs)
+    out
+}
+
+pub fn PromotionStore.complete_automatic(promotion_store: PromotionStore, revision: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    promotion_store.ensure_automatic(revision)?
+    let key = "auto:${revision}"
+    let automatic = if promotion_store.find(key)? is .Some(op) { op.at("automatic_intent").truthy() } else { false }
+    if !automatic { return .Obj([]) }
+    let (promotion, replayed) = promotion_store.promote(revision, key, "cad")?
+    let out = promotion_store.automatic_fields(revision, false)?
+    out.set("current_advanced", .Bool((!replayed && text.is(promotion.at("outcome").str(), "promoted"))))
+    out.set("replayed", .Bool(replayed))
+    out
+}
+
+priv fn PromotionStore.cancel_in(promotion_store: PromotionStore, manifest: json.Json, mut state: json.Json) -> bool needs { std.sys.Fs } fails { versioning.Error } {
+    let selection = promotion_store.changes.state()?
+    let changed = false
+    let keys: Vec<str> = [k.clone() for (k, _) in versioning.need(state, "operations")?.entries()]
+    for key in move keys {
+        let operation = state.at("operations").at(key).to_owned()
+        let request = versioning.need(operation, "request")?
+        let revision = versioning.need_str(versioning.need(request, "candidate")?, "revision_id")?
+        if !operation.at("automatic_intent").truthy()
+            || text.is(versioning.need(versioning.need(operation, "result")?, "kind")?.str(), "promotion_receipt") { continue }
+        if text.is(versioning.need(selection, "revision_id")?.str(), revision) && json.same(
+            versioning.need(selection, "selection_generation")?,
+            versioning.need(request, "selection_generation")?,
+        ) { continue }
+        // Cancellation retires the intent. It verifies the records without opening obsolete source or geometry.
+        let attempt = promotion_store.changes.attempt(revision)?
+        let candidate = attempt.read_shared("candidate.json", "candidate")?
+        let policy = attempt.read_shared("policy.json", "target_policy")?
+        let name = if files.exists(paths.join(attempt.directory, "checks_complete.json")) { "checks_complete.json" } else { "receipt.json" }
+        let recorded = attempt.read_shared(name, "change_receipt")?
+        let rebuilt = changes_core.contract.make_change_receipt(candidate, policy, recorded.at("checks").items(), json.Json.Null)?
+        if !json.same(rebuilt, recorded) {
+            fail versioning.Error.store("Cancellation evidence does not match its pinned candidate and policy.")
+        }
+        let before = current_target(manifest, state, versioning.need_str(request, "target_id")?).at("revision_id").to_owned()
+        let checked = changes_core.contract.make_change_receipt(candidate, policy, recorded.at("checks").items(), before.clone())?
+        let diagnostic = reconcile(
+            "selection_changed",
+            versioning.need(selection, "selection_generation")?.to_owned(),
+            before,
+            json.Json.Null,
+            json.Json.Null,
+            revision,
+            "Automatic acceptance was cancelled by a newer selection. Inspect the revisions and use a new promotion key for a deliberate attempt.",
+        )
+        let result = changes_core.contract.make_promotion_receipt(request, checked, "not_promoted", before, [diagnostic])?
+        let operation = operation.clone()
+        operation.set("result", result)
+        operation.set("accepted_version", legacy_current(manifest).at("version").to_owned())
+        put(mut state, key, operation)
+        changed = true
+    }
+    changed
+}
+
+/// For writers of the selection, which hold the version lock.
+pub fn PromotionStore.cancel_superseded(promotion_store: PromotionStore) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let manifest = promotion_store.manifest()?
+    let state = promotion_store.state(manifest)?
+    if promotion_store.cancel_in(manifest, mut state)? { promotion_store.write(mut manifest, state)? }
+}
+
+/// Persists a request under its key before the acceptance starts.
+pub fn PromotionStore.begin(promotion_store: PromotionStore, revision: str, request_key: str, target: str, automatic: bool) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let key = request_hash(request_key)?
+    let _ = promotion_store.changes.path(".agentcad")?
+    let _lock = versioning.version_lock(promotion_store.root)?
+    defer versioning.VersionLock.release(move _lock)
+    let manifest = promotion_store.manifest()?
+    let state = promotion_store.state(manifest)?
+    let saved = promotion_store.changes.read(revision)?
+    let candidate = saved.at("candidate")
+    let policy = saved.at("policy")
+    if candidate.is_null() {
+        fail versioning.Error.store("Wait for the retained core snapshot before requesting promotion.")
+    }
+    if target != "cad" || !text.is(versioning.need(policy, "target_id")?.str(), target) {
+        fail versioning.Error.store("This adapter can promote only a candidate's pinned CAD target.")
+    }
+    let project_id = versioning.need_str(state, "project_id")?
+    if state.at("operations").get(key) is .Some(existing) {
+        let original = versioning.need(existing, "request")?
+        let retry = changes_core.contract.make_promotion_request(
+            candidate,
+            policy,
+            project_id,
+            request_key,
+            versioning.need(original, "selection_generation")?.to_owned(),
+            versioning.need(original, "expected_promoted_revision_id")?.to_owned(),
+        )?
+        changes_core.contract.validate_replay(original, retry)?
+        return original.to_owned()
+    }
+    let accepted = current_target(manifest, state, target)
+    let request_record = versioning.need(saved, "request")?
+    let seed = if automatic { request_record.at("automatic_promotion").to_owned() } else { json.Json.Null }
+    if automatic && (!seed.truthy() || !text.is(versioning.need(seed, "project_id")?.str(), project_id)
+        || !text.is(versioning.need(seed, "request_key")?.str(), request_key) || !text.is(versioning.need(candidate, "promotion_mode")?.str(), "automatic")) {
+        fail versioning.Error.store("Automatic intent must match its original normal-run request.")
+    }
+    let expected = if seed.truthy() { versioning.need(seed, "expected_promoted_revision_id")?.to_owned() } else { accepted.at("revision_id").to_owned() }
+    let request = changes_core.contract.make_promotion_request(
+        candidate,
+        policy,
+        project_id,
+        request_key,
+        versioning.need(request_record, "selection_generation")?.to_owned(),
+        expected,
+    )?
+    let result = if automatic { automatic_pending(request)? } else { changes_core.contract.make_operation_status(request, "pending", [])? }
+    let before = if seed.truthy() { versioning.need(seed, "legacy_before")?.to_owned() } else { legacy_current(manifest) }
+    let operation = json.obj([
+        ("request", request.clone()),
+        ("result", result),
+        ("legacy_before", before),
+        ("accepted_version", json.Json.Null),
+    ])
+    if automatic { operation.set("automatic_intent", .Bool(true)) }
+    put(mut state, key, operation)
+    let _ = promotion_store.cancel_in(manifest, mut state)?
+    promotion_store.write(mut manifest, state)?
+    request
+}
+
+/// What `commit` decided, and the metadata of the prepared version as it was written, if it was accepted.
+pub struct Committed {
+    receipt: json.Json,
+    meta: Option<json.Json>,
+}
+
+/// Checks the pinned evidence and selection again, then accepts or refuses in one write. `prepared` is the
+/// version that the caller reserved. Without it the candidate is copied into a new version.
+pub fn PromotionStore.commit(promotion_store: PromotionStore, request_key: str, move prepared: Option<(versioning.Reservation, json.Json, json.Json)>) -> Committed needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let key = request_hash(request_key)?
+    let _lock = versioning.version_lock(promotion_store.root)?
+    defer versioning.VersionLock.release(move _lock)
+    let manifest = promotion_store.manifest()?
+    let state = promotion_store.state(manifest)?
+    let operation = match state.at("operations").get(key) {
+        .Some(op) => op.to_owned()
+        .None => fail versioning.Error.store("Persist the promotion request before attempting acceptance.")
+    }
+    let request = versioning.need(operation, "request")?.to_owned()
+    if text.is(versioning.need(versioning.need(operation, "result")?, "kind")?.str(), "promotion_receipt") { return Committed { receipt: operation.at("result").to_owned(), meta: .None } }
+    let revision = versioning.need_str(versioning.need(request, "candidate")?, "revision_id")?
+    let target = versioning.need_str(request, "target_id")?
+    let saved = promotion_store.changes.read(revision)?
+    let candidate = saved.at("candidate")
+    let policy = saved.at("policy")
+    let retry = changes_core.contract.make_promotion_request(
+        candidate,
+        policy,
+        versioning.need_str(state, "project_id")?,
+        request_key,
+        versioning.need(request, "selection_generation")?.to_owned(),
+        versioning.need(request, "expected_promoted_revision_id")?.to_owned(),
+    )?
+    changes_core.contract.validate_replay(request, retry)?
+    let before = current_target(manifest, state, target).at("revision_id").to_owned()
+    let evidence = promotion_store.changes.read_checks(revision)?
+    let checked = changes_core.contract.make_change_receipt(
+        candidate,
+        policy,
+        versioning.need(versioning.need(evidence, "receipt")?, "checks")?.items(),
+        before.clone(),
+    )?
+    let selection = promotion_store.changes.state()?
+    let reasons: Vec<str> = []
+    if !text.is(versioning.need(selection, "revision_id")?.str(), revision) || !json.same(
+        versioning.need(selection, "selection_generation")?,
+        versioning.need(request, "selection_generation")?,
+    ) { reasons.push("selection_changed") }
+    if !json.same(before, versioning.need(request, "expected_promoted_revision_id")?)
+        || !json.same(legacy_current(manifest), versioning.need(operation, "legacy_before")?) { reasons.push("accepted_target_changed") }
+    let diagnostics: Vec<json.Json> = []
+    if !reasons.is_empty() {
+        let observed = match selection.at("revision_id").str() {
+            .Some(r) => promotion_store.changes.read(r)?
+            .None => json.Json.Null
+        }
+        let receipt = observed.at("receipt")
+        for reason in reasons {
+            diagnostics.push(reconcile(
+                reason,
+                selection.at("selection_generation").to_owned(),
+                before,
+                receipt.at("candidate").to_owned(),
+                receipt.at("policy").to_owned(),
+                revision,
+                "Inspect the working and accepted revisions; use a new request key after reconciliation.",
+            ))
+        }
+    }
+    let promote = checked.at("promotion_ready").truthy() && reasons.is_empty()
+    let blockers = checked.at("blockers").items()
+    // Pending is a state of the operation, not a final refusal.
+    if (operation.at("automatic_intent").truthy() && reasons.is_empty() && !blockers.is_empty()
+        && seq.all(blockers, { b => text.is(b.at("reason").str(), "required_check_pending") })) { return Committed { receipt: operation.at("result").to_owned(), meta: .None } }
+    let after = if promote { json.Json.Str(revision.clone()) } else { before.clone() }
+    let result = changes_core.contract.make_promotion_receipt(
+        request,
+        checked,
+        if promote { "promoted" } else { "not_promoted" },
+        after,
+        diagnostics,
+    )?
+    let own: Option<json.Json> = .None
+    if promote {
+        let keep = prepared.is_some()
+        let (reservation, meta, entry): (versioning.Reservation, json.Json, json.Json) = match move prepared {
+            .Some(given) => given
+            .None => {
+                let made = promotion_store.materialize(mut manifest, mut state, key, mut operation, saved)?
+                (made.reservation, made.meta, made.entry)
+            }
+        }
+        promotion_store.verify_materialized(reservation, meta, entry, saved)?
+        versioning.merge_version_entry(mut manifest, reservation, entry, true)?
+        // The metadata is not the authority. A stop before the manifest is replaced leaves an orphan version.
+        meta.set("promotion_request_key", .Str(text.copy(request_key)))
+        versioning.atomic_write_json(paths.join(reservation.path, "meta.json"), meta)?
+        let targets = versioning.need(state, "targets")?.to_owned()
+        targets.set(target, json.obj([
+            ("revision_id", .Str(revision.clone())),
+            ("candidate", request.at("candidate").to_owned()),
+            ("policy", request.at("policy").to_owned()),
+            ("version", entry.clone()),
+        ]))
+        state.set("targets", targets)
+        if keep { own = .Some(meta) }
+    }
+    operation.set("result", result.clone())
+    operation.set("accepted_version", legacy_current(manifest).at("version").to_owned())
+    put(mut state, key, operation)
+    promotion_store.write(mut manifest, state)?
+    let kept = own.map { move meta =>
+        meta.set("promotion", result.clone())
+        meta
+    }
+    Committed { receipt: result, meta: kept }
+}
+
+/// Accepts the retained bytes and resumes the same reservation after an interruption. Returns the receipt
+/// and whether it is a replay.
+pub fn PromotionStore.promote(promotion_store: PromotionStore, revision: str, request_key: str, target: str) -> (json.Json, bool) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let key = request_hash(request_key)?
+    let path = promotion_store.changes.path(".agentcad/promotions/${key}.lock")?
+    versioning.make_parent(path)?
+    let _lock = match versioning.file_lock(path, 10_000, 10)? { .Some(v) => v, .None => fail versioning.Error.value("Timed out waiting for version lock at ${path.clone()}") }
+    defer host.Lock.release(move _lock)
+    if promotion_store.find(request_key)? is .Some(known) {
+        let request = versioning.need(known, "request")?
+        if !text.is(versioning.need(versioning.need(request, "candidate")?, "revision_id")?.str(), revision)
+            || !text.is(versioning.need(request, "target_id")?.str(), target) {
+            fail versioning.Error.project(
+                "promotion_request_conflict",
+                "This key already identifies a different revision or target.",
+                "Use the original revision/target to replay, or a new key for another promotion.",
+            )
+        }
+        if text.is(versioning.need(versioning.need(known, "result")?, "kind")?.str(), "promotion_receipt") { return (known.at("result").to_owned(), true) }
+    }
+    let _ = promotion_store.begin(revision, request_key, target, false)?
+    (
+        promotion_store.commit(request_key, .None)?.receipt,
+        false,
+    )
+}
+
+/// Persists a reservation before bytes are copied. It never runs source CAD.
+priv fn PromotionStore.materialize(promotion_store: PromotionStore, mut manifest: json.Json, mut state: json.Json, key: str, mut operation: json.Json, saved: json.Json) -> Materialized needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let request = versioning.need(saved, "request")?
+    let attempt = promotion_store.changes.attempt(versioning.need_str(request, "revision_id")?)?
+    let from_run = text.is(versioning.need(request, "command")?.str(), "run")
+    let plan = operation.at("materialization").to_owned()
+    if plan.is_null() {
+        let reservation = versioning.reserve_unlocked(promotion_store.root, manifest, versioning.need_str(request, "label")?, "")?
+        let prefix = "${reservation.dir_name}/"
+        let source_name = if from_run { "script.py" } else { "source${changes_core.store.suffix(attempt.source_path()?.clone())}" }
+        let core_record = attempt.read("core.json", "attempt_core")?
+        let core = versioning.need(core_record, "response")?.to_owned()
+        changes_core.intent.project_intent(mut core, paths.join(attempt.directory, "geometry/output.step"))?
+        let script = source_name == "script.py"
+        let model = versioning.need(request, "model")?
+        let profile = model.get("validation_profile").cloned() ?? .Str("deliverable")
+        let outputs = json.obj([("step", .Str("${prefix}output.step"))])
+        outputs.set(if script { "script" } else { "source" }, .Str("${prefix}${source_name}"))
+        let meta = json.obj([
+            ("command", .Str("promote")),
+            ("status", .Str("success")),
+            ("version", .Int(reservation.number)),
+            ("label", .Str(reservation.label.clone())),
+            ("source", .Str((if script { "script" } else { "import" }))),
+            ("runtime", model.at("runtime").to_owned()),
+            ("tool_version", .Str(texts.version())),
+            ("created", .Str(clock.utc_iso())),
+            ("core", json.obj([("status", .Str("success"))])),
+            ("change", json.obj([("revision_id", .Str(attempt.revision_id.clone()))])),
+            ("metrics", core.at("metrics").to_owned()),
+            ("validation", core.at("validation").to_owned()),
+            ("validation_profile", profile),
+            ("outputs", outputs),
+            (
+                "promotion_request_key",
+                versioning.need(versioning.need(operation, "request")?, "request_key")?.to_owned(),
+            ),
+        ])
+        for field in ["parts", "groups", "params", "delivery_readiness", "geometry_readiness", "intent_validation"] { if core.get(field) is .Some(value) { meta.set(field, value.to_owned()) } }
+        let readiness = meta.at("delivery_readiness")
+        if seq.is(readiness.bool_at("ready"), false) {
+            let found = meta.at("intent_validation")
+            let message = if found.truthy() && !text.is(versioning.need(found, "status")?.str(), "pass") { changes_core.intent.intent_message(found) } else { changes_core.intent.readiness_message(readiness) }
+            meta.set("message", .Str(message))
+        }
+        let entry = json.obj([
+            ("version", .Int(reservation.number)),
+            ("label", .Str(reservation.label.clone())),
+            ("status", .Str("success")),
+            ("source", meta.at("source").to_owned()),
+            ("path", .Str(prefix)),
+        ])
+        plan = json.obj([
+            ("number", .Int(reservation.number)),
+            ("label", .Str(reservation.label.clone())),
+            ("dir_name", .Str(reservation.dir_name.clone())),
+            ("meta", meta),
+            ("entry", entry),
+        ])
+        operation.set("materialization", plan.clone())
+        // An interrupted request resumes this directory. It does not reserve a second one.
+        put(mut state, key, operation.clone())
+        promotion_store.write(mut manifest, state)?
+    }
+    let dir_name = versioning.need_str(plan, "dir_name")?
+    let path = promotion_store.changes.path(dir_name)?
+    if !seq.is(paths.parent(path), promotion_store.root) || !files.is_dir(path) {
+        fail versioning.Error.store("The promotion's reserved directory is missing or invalid; restore it before retrying this key.")
+    }
+    let number = match versioning.need(plan, "number")?.int() { .Some(v) => v, .None => fail versioning.Error.value("number") }
+    let reservation = versioning.Reservation {
+        number,
+        label: versioning.need_str(plan, "label")?,
+        dir_name: dir_name.clone(),
+        path: path.clone(),
+    }
+    let meta = versioning.need(plan, "meta")?.to_owned()
+    let entry = versioning.need(plan, "entry")?.to_owned()
+    // Mark the files as unaccepted before output.step is visible to `recover`.
+    let pending = meta.clone()
+    pending.set("status", .Str("pending_promotion"))
+    pending.set("current_advanced", .Bool(false))
+    versioning.atomic_write_json(paths.join(path, "meta.json"), pending)?
+    let source = attempt.source_path()?
+    let source_name = if from_run { "script.py" } else { "source${changes_core.store.suffix(source.clone())}" }
+    changes_core.store.write_bytes_once(
+        promotion_store.changes.path("${dir_name}/${source_name}")?,
+        versioning.read_bytes(source)?,
+    )?
+    let cad = versioning.need(versioning.need(versioning.need(saved, "candidate")?, "deliverables")?, "cad")?.items()
+    if cad.len() != 1 { fail versioning.Error.value("expected exactly one deliverable") }
+    changes_core.store.write_bytes_once(
+        promotion_store.changes.path("${dir_name}/output.step")?,
+        versioning.read_bytes(attempt.verify(cad[0])?)?,
+    )?
+    Materialized { reservation, meta, entry }
+}
+
+priv fn PromotionStore.verify_materialized(promotion_store: PromotionStore, reservation: versioning.Reservation, meta: json.Json, entry: json.Json, saved: json.Json) needs { std.sys.Fs } fails { versioning.Error } {
+    let parent: Option<str> = if paths.parent(reservation.path) is .Some(p) { .Some(paths.resolve(p)) } else { .None }
+    let name = if paths.name(reservation.path) is .Some(n) { n.to_owned() } else { "" }
+    let request = versioning.need(saved, "request")?
+    let revision = versioning.need_str(request, "revision_id")?
+    let step = "${reservation.dir_name}/output.step"
+    if !seq.is(parent, promotion_store.root.clone()) || name != reservation.dir_name
+        || !json.same(entry.at("version"), .Int(reservation.number)) || !text.is(entry.at("label").str(), reservation.label) || !text.is(entry.at("path").str(), "${reservation.dir_name}/") || !text.is(entry.at("status").str(), "success") || !text.is(meta.at("status").str(), "success") || !json.same(meta.at("version"), .Int(reservation.number)) || !text.is(meta.at("label").str(), reservation.label) || !text.is(meta.at("outputs").at("step").str(), step) || !text.is(meta.at("change").at("revision_id").str(), revision) {
+        fail versioning.Error.store("Accepted version must match the reserved retained candidate.")
+    }
+    let attempt = promotion_store.changes.attempt(revision)?
+    for artifact in versioning.need(versioning.need(versioning.need(saved, "candidate")?, "deliverables")?, "cad")?.items() {
+        let expected = versioning.read_bytes(attempt.verify(artifact)?)?
+        if versioning.read_bytes(promotion_store.changes.path(step)?)? != expected { fail versioning.Error.store("Delivered STEP bytes differ from the checked snapshot.") }
+    }
+    let source = attempt.source_path()?
+    let source_name = if text.is(versioning.need(request, "command")?.str(), "run") { "script.py" } else { "source${changes_core.store.suffix(source.clone())}" }
+    let delivered = promotion_store.changes.path("${reservation.dir_name}/${source_name}")?
+    if versioning.read_bytes(delivered)? != versioning.read_bytes(source)? {
+        fail versioning.Error.store("Delivered source differs from the retained source snapshot.")
+    }
+}
+
+/// `state["operations"][key] = operation`.
+priv fn put(mut state: json.Json, key: str, move operation: json.Json) { state.edit_at("operations") { mut operations => operations.set(key, operation.clone()) } }
+
+priv fn verified_state(state: json.Json) -> json.Json fails { versioning.Error } {
+    let names: [str; 6] = ["schema_version", "kind", "content_sha256", "project_id", "targets", "operations"]
+    let good = state.is_obj() && state.entries().len() == names.len() && seq.all(names, { n => state.has(n) })
+        && json.same(state.at("schema_version"), .Int(1)) && text.is(state.at("kind").str(), "promotion_state") && text.is(state.at("content_sha256").str(), changes_core.contract.body_digest(state)?) && state.at("project_id").str().is_some() && state.at("targets").is_obj() && state.at("operations").is_obj()
+    if !good { fail versioning.Error.value("promotion state integrity check failed") }
+    for (key, operation) in state.at("operations").entries() {
+        let request = versioning.need(operation, "request")?
+        let result = versioning.need(operation, "result")?
+        changes_core.contract.check(request, .Some("promotion_request"))?
+        changes_core.contract.check(result, .None)?
+        let bound: [str; 6] = ["candidate", "policy", "target_id", "project_id", "request_key", "promotion_mode"]
+        if (key != request_hash(versioning.need_str(request, "request_key")?)?
+            || !changes_core.contract.same_at(request, state, "project_id") || !(match result.at("kind").str() { .Some("operation_status") | .Some("promotion_receipt") => true, _ => false }) || !json.same(result.at("request_sha256"), request.at("content_sha256")) || seq.any(bound, { f => !changes_core.contract.same_at(result, request, f) })) { fail versioning.Error.value("operation is not bound to its original request") }
+    }
+    state.clone()
+}
+
+/// `commit_version`: writes the metadata, then merges the reservation into the manifest. `experimental` is the
+/// per-call opt-in. A run that carries a request tag adds it to `meta` and `entry` first (`requests::mark_core`).
+pub fn commit_version(reservation: versioning.Reservation, mut meta: json.Json, entry: json.Json, advance_current: bool, experimental: bool) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let project_dir = match paths.parent(reservation.path) { .Some(p) => p.to_owned(), .None => "." }
+    let manifest_path = paths.join(project_dir, "agentcad.json")
+    let revision = meta.at("change").at("revision_id").to_owned()
+    if advance_current && revision.truthy() {
+        let revision = versioning.py_str(revision)
+        let promotions = PromotionStore.new(project_dir)
+        let key = "auto:${revision}"
+        let _ = promotions.begin(revision, key, "cad", false)?
+        let committed = promotions.commit(key, .Some((reservation.clone(), meta.clone(), entry.clone())))?
+        if committed.meta is .Some(written) { meta = written.clone() }
+        let result = committed.receipt
+        if !text.is(result.at("outcome").str(), "promoted") { fail refused(result) }
+        return promotions.manifest()?
+    }
+    let _lock = versioning.version_lock(project_dir)?
+    defer versioning.VersionLock.release(move _lock)
+    if advance_current { changes_core.experimental.guard_history(project_dir, experimental)? }
+    let manifest = versioning.read_json(manifest_path)?
+    versioning.merge_version_entry(mut manifest, reservation, entry, advance_current)?
+    versioning.atomic_write_json(paths.join(reservation.path, "meta.json"), meta)?
+    versioning.atomic_write_json(manifest_path, manifest)?
+    manifest
+}

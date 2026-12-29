@@ -1,0 +1,392 @@
+// `agentcad measure` (commands/measure.py).
+namespace cmd_measure
+
+pub const DEFAULT_FEATURE_LIMIT: i64 = 100
+
+/// The keyword arguments of `measure_tier0_payload`.
+pub struct Options {
+    with_features: bool,
+    cylinders_only: bool,
+    diameter: Option<f64>,
+    diameter_tolerance: f64,
+    axis: Option<str>,
+    /// None for `--no-limit`.
+    feature_limit: Option<i64>,
+    probe_boxes: Vec<json.Json>,
+    precise_cylinders: bool,
+}
+
+pub fn Options.new() -> Options {
+    Options {
+        with_features: false,
+        cylinders_only: false,
+        diameter: .None,
+        diameter_tolerance: 0.5,
+        axis: .None,
+        feature_limit: .Some(DEFAULT_FEATURE_LIMIT),
+        probe_boxes: [],
+        precise_cylinders: false,
+    }
+}
+
+priv fn round_to(value: f64, precision: f64) -> f64 { pyfmt.round(geom_base.round_even(value / precision) * precision, 6) }
+
+priv struct Cylinder {
+    diameter: f64,
+    direction: [f64; 3],
+    center: [f64; 3],
+    label: str,
+}
+
+priv fn axis_label(d: [f64; 3]) -> str {
+    let axes: [(str, [f64; 3]); 3] = [("+x", [1.0, 0.0, 0.0]), ("+y", [0.0, 1.0, 0.0]), ("+z", [0.0, 0.0, 1.0])]
+    for (label, a) in move axes { if geom_base.sum([d[0] * a[0], d[1] * a[1], d[2] * a[2]]) > 0.99 { return label } }
+    "other"
+}
+
+/// `_cylindrical_features`: cylinders grouped by diameter and axis. Split faces of one hole count once.
+pub fn cylindrical_features(shape: geom_base.Shape) -> Result<Vec<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let precision = 0.1
+    let answer = geom_base.ask("geom_cylinders", shape, [("explorer", .Bool(true))])?
+    let unique: Vec<Cylinder> = []
+    for face in geom_base.list(answer, "rows") {
+        let raw = geom_base.point(face.get("direction"))
+        let at = geom_base.point(face.get("location"))
+        let coords = raw
+        if (seq.find_copy(coords, { v => v.abs() > 1.0e-9 }) is .Some(first)) { if first < 0.0 { coords = [-coords[0], -coords[1], -coords[2]] } }
+        let direction: [f64; 3] = [round_to(coords[0], precision), round_to(coords[1], precision), round_to(coords[2], precision)]
+        let dot = geom_base.sum([at[0] * raw[0], at[1] * raw[1], at[2] * raw[2]])
+        let center: [f64; 3] = [
+            round_to(at[0] - dot * raw[0], precision),
+            round_to(at[1] - dot * raw[1], precision),
+            round_to(at[2] - dot * raw[2], precision),
+        ]
+        let diameter = round_to(geom_base.num(face, "radius") * 2.0, precision)
+        if (seq.any(unique, { c => c.diameter == diameter && c.direction == direction && c.center == center })) { continue }
+        unique.push(Cylinder { diameter, direction, center, label: axis_label(direction) })
+    }
+    let buckets: Vec<(f64, str, [f64; 3], Vec<[f64; 3]>)> = []
+    for item in unique {
+        let at = match (seq.position(buckets, { b => b.0 == item.diameter && b.1 == item.label && b.2 == item.direction })) {
+            .Some(i) => i
+            .None => {
+                buckets.push((item.diameter, item.label.clone(), item.direction, []))
+                buckets.len() - 1
+            }
+        }
+        buckets[at].3.push(item.center)
+    }
+    buckets.sort_by { a, b => seq.order(a.0, b.0).then(a.1.cmp(b.1)) }
+    .Ok({
+        let out: Vec<json.Json> = []
+        for (diameter, label, direction, centers) in move buckets {
+            centers.sort_by { a, b => a.cmp(b) }
+            let row = json.obj([
+                ("diameter_mm", .Float(diameter)),
+                ("count", .Int(centers.len().to_i64())),
+                ("axis", .Str(label.clone())),
+                ("representative_centers", .Arr([geom_base.xyz(c) for c in centers])),
+            ])
+            if label == "other" { row.set("direction", geom_base.xyz(direction)) }
+            out.push(row)
+        }
+        out
+    })
+}
+
+/// `validity_from_metrics`: the compact validity section of the review commands.
+pub fn validity_from_metrics(metrics: json.Json, report: Option<view json.Json>) -> json.Json {
+    let summary = json.obj([("is_valid", metrics.at("is_valid").to_owned())])
+    if report is .Some(report) {
+        summary.set("first_failure", report.at("first_failure").to_owned())
+        summary.set("profile", report.at("profile").to_owned())
+        if !seq.is(report.bool_at("is_valid"), true) {
+            if report.get("message") is .Some(m) && m.truthy() { summary.set("message", m.to_owned()) }
+        }
+    }
+    summary
+}
+
+/// `measure_tier0_payload`: the measurement of a STEP or BREP file. The error is the exception's text.
+pub fn payload(file_path: str, detection: json.Json, options: Options) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // Validate and hash one private copy, so that the verdict is about the bytes that were loaded.
+    let scratch = match (try geom_validation.worker.scratch("agentcad-measure-")) { .Ok(v) => v, .Err(e) => return .Err(files.reason(e)) }
+    let measured = measure_snapshot(file_path, detection, options, scratch)
+    let _ = try files.remove_all(scratch)
+    measured
+}
+
+priv fn measure_snapshot(file_path: str, detection: json.Json, options: Options, scratch: str) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let snapshot = paths.join(scratch, "source${geom_step.suffix(file_path)}").clone()
+    let _ = match (try files.copy(file_path, snapshot)) { .Ok(v) => v, .Err(e) => return .Err(files.reason(e)) }
+    let format = detection.str_at("format")
+    let shape = geom_step.load(snapshot, format)?
+    let (metrics, report): (json.Json, json.Json) = geom_build.validated_metrics(shape, "deliverable", .None)?
+    let readiness = geom_build.file_delivery_readiness(report, snapshot)?
+    let solid_count = (geom_topo.topology_counts(shape)?.int_at("solids") ?? 0)
+    let cylinders: Vec<json.Json> = [item for item in move cylindrical_features(shape)? if wanted_cylinder(options, item.clone())]
+    let next = if options.cylinders_only {
+        [
+            "read cylindrical_features for diameter, count, axis, and representative centers",
+            "agentcad measure ${file_path} --features --limit 500 — include bounded face/edge measurements",
+        ]
+    } else {
+        [
+            "read metrics.dimensions and feature_summary — use the included measurement fields before switching to inspect",
+            "agentcad inspect ${file_path} --ids — get feature IDs for targeted edits",
+        ]
+    }
+    let payload = json.obj([
+        ("command", .Str("measure")),
+        ("status", .Str("success")),
+        ("file", .Str(text.copy(file_path))),
+        ("format_detected", measure_snapshot_field(detection, "format")),
+        ("extension", measure_snapshot_field(detection, "extension")),
+        ("size_bytes", measure_snapshot_field(detection, "size_bytes")),
+        ("metrics", metrics.clone()),
+        ("validation", report),
+        ("delivery_readiness", readiness.clone()),
+        ("cylindrical_features", .Arr(cylinders)),
+        ("next_actions", json.arr(next)),
+        ("more_at", .Str("agentcad docs measure")),
+    ])
+    if options.precise_cylinders { payload.set("precise_cylinders", .Arr(geom_features.extract_cylinders(shape)?)) }
+    if !options.probe_boxes.is_empty() {
+        payload.set("material_volumes", .Arr(geom_features.material_volumes(shape, options.probe_boxes)?))
+    }
+    let errors: Vec<str> = [found for e in geom_base.list(metrics, "validity_errors") if e.str().cloned() is .Some(found)]
+    let risk = geom_risk.classify(
+        (metrics.int_at("face_count") ?? 0),
+        (metrics.int_at("edge_count") ?? 0),
+        if metrics.get("is_valid") is .Some(v) { v.truthy() } else { false },
+        0,
+        errors,
+    )
+    let high = text.is(if risk is .Some(r) && r.get("edit_risk") is .Some(r) { r.str() } else { .None }, "high")
+    if risk is .Some(risk) {
+        payload.update(risk)
+        if high {
+            payload.set("next_actions", json.arr([
+                "read metrics.is_valid and edit_risk — this input is high edit-risk",
+                "follow recommended_workflow before attempting any edit; do not start with load_step() + boolean/fillet",
+            ]))
+        }
+    }
+    if solid_count == 0 {
+        payload.set("notes", json.arr([geom_risk.NO_SOLID_BODY_NOTE]))
+        let rebuild = if high {
+            "follow recommended_workflow — rebuild a solid from usable profiles or faces instead of attempting normal solid edits"
+        } else {
+            "agentcad docs helpers — rebuild a solid with an extrusion, loft_sections, or another parametric construction"
+        }
+        payload.set("next_actions", json.arr(["agentcad view ${file_path} — inspect which surfaces or profiles are usable", rebuild.clone()]))
+    }
+    if options.diameter.is_some() || options.axis.is_some() || options.cylinders_only {
+        let query = json.obj([])
+        if options.diameter is .Some(d) {
+            query.set("diameter_mm", .Float(d))
+            query.set("diameter_tolerance_mm", .Float(options.diameter_tolerance))
+        }
+        if options.axis is .Some(a) { query.set("axis", .Str(a.clone())) }
+        if options.cylinders_only { query.set("cylinders_only", .Bool(true)) }
+        payload.set("query", query)
+    }
+    let truncations: Vec<json.Json> = []
+    if !options.cylinders_only {
+        let summary = geom_topo.summary_entries(shape, options.feature_limit)?
+        if summary.get("id_truncation") is .Some(cut) {
+            for field in geom_base.list(cut, "fields") {
+                truncations.push(json.obj([
+                    ("path", .Str("feature_summary.${field.str_at("path") ?? ""}.ids")),
+                    ("limit_per_cluster", field_of(field, "limit_per_cluster")),
+                    ("truncated_clusters", field_of(field, "truncated_clusters")),
+                    ("omitted", field_of(field, "omitted_ids")),
+                ]))
+            }
+        }
+        payload.set("feature_summary", summary)
+    }
+    if options.with_features && !options.cylinders_only {
+        let counts = geom_topo.topology_counts(shape)?
+        let limit = options.feature_limit
+        let solids = geom_topo.solid_entries(shape, limit)?
+        let faces = geom_topo.face_entries(shape, limit, false)?
+        let edges = geom_topo.edge_entries(shape, limit)?
+        if limit.is_some() {
+            for (name, returned) in [("solids", solids.len()), ("faces", faces.len()), ("edges", edges.len())] {
+                let total = (counts.int_at(name) ?? 0)
+                let returned = returned.to_i64()
+                if returned < total {
+                    truncations.push(json.obj([
+                        ("path", .Str("features.${name}")),
+                        ("returned", .Int(returned)),
+                        ("total", .Int(total)),
+                        ("omitted", .Int((total - returned))),
+                    ]))
+                }
+            }
+        }
+        payload.set("features", json.obj([("solids", .Arr(solids)), ("faces", .Arr(faces)), ("edges", .Arr(edges))]))
+    }
+    if !truncations.is_empty() {
+        let commands: Vec<str> = ["agentcad measure ${file_path} --cylinders-only"]
+        let flag = if options.with_features { " --features" } else { "" }
+        commands.push("agentcad measure ${file_path}${flag} --limit 500")
+        commands.push("agentcad measure ${file_path}${flag} --no-limit")
+        payload.set("truncation", json.obj([
+            ("limited", .Bool(true)),
+            ("limit", json.of(options.feature_limit)),
+            ("fields", .Arr(truncations)),
+            ("recommended_commands", json.arr(commands)),
+        ]))
+    }
+    let unchanged = geom_build.file_sha256(file_path).ok() == readiness.str_at("artifact_sha256").cloned()
+    if !unchanged {
+        readiness.set("ready", .Bool(false))
+        let reasons = geom_base.list(readiness, "blocking_reasons").to_vec()
+        reasons.push(.Str("source_changed_during_measurement"))
+        readiness.set("blocking_reasons", .Arr(reasons))
+        payload.set("delivery_readiness", readiness)
+        payload.set("message", .Str("The source file changed during measurement; not ready for delivery. These measurements and the receipt hash describe the earlier snapshot. Rerun measure on the current file before using it."))
+        payload.set("next_actions", json.arr(["agentcad measure ${shlex.quote(file_path)} --no-daemon — measure the current file again"]))
+    } else { payload.set("message", .Str(geom_build.readiness_message(readiness))) }
+    match (try changes_core.intent.project_intent(mut payload, file_path)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    .Ok(payload)
+}
+
+priv fn wanted_cylinder(options: Options, move f: json.Json) -> bool {
+    if options.diameter is .Some(d) {
+        if (geom_base.num(f, "diameter_mm") - d).abs() > options.diameter_tolerance { return false }
+    }
+    match options.axis { .Some(a) => text.is(f.str_at("axis"), a), .None => true }
+}
+
+priv fn measure_snapshot_field(detection: json.Json, key: str) -> json.Json { detection.at(key).to_owned() }
+
+priv fn field_of(field: json.Json, key: str) -> json.Json { field.at(key).to_owned() }
+
+/// The response for a file whose first bytes disagree with its extension.
+pub fn malformed(command: str, detection: json.Json) -> json.Json {
+    let (expected, actual) = (malformed_word(detection, "expected_format"), malformed_word(detection, "format"))
+    let (message, suggestion) = if actual == "html" {
+        (
+            "Extension is .${expected} but content is HTML — likely a failed download (error page saved instead of the CAD file).",
+            "Re-download the file; verify the source URL returns the CAD file, not HTML.",
+        )
+    } else {
+        (
+            "Extension claims '${expected}' but content looks like '${actual}'. File appears mislabeled or corrupted.",
+            "Re-export as ${expected} from your CAD tool, or rename to match the real format.",
+        )
+    }
+    json.obj([
+        ("command", .Str(text.copy(command))),
+        ("status", .Str("malformed")),
+        ("format_detected", malformed_field(detection, "format")),
+        ("expected_format", malformed_field(detection, "expected_format")),
+        ("extension", malformed_field(detection, "extension")),
+        ("size_bytes", malformed_field(detection, "size_bytes")),
+        ("message", .Str(message)),
+        ("suggestion", .Str(suggestion)),
+    ])
+}
+
+priv fn malformed_word(detection: json.Json, key: str) -> str { if detection.get(key) is .Some(v) { geom_base.py_str(v) } else { "None" } }
+
+priv fn malformed_field(detection: json.Json, key: str) -> json.Json { detection.at(key).to_owned() }
+
+/// The response when a recognized file can't be measured.
+pub fn unparsed(command: str, detection: json.Json, why: str) -> json.Json {
+    let format = if detection.get("format") is .Some(v) { geom_base.py_str(v) } else { "" }
+    json.obj([
+        ("command", .Str(text.copy(command))),
+        ("status", .Str("malformed")),
+        ("format_detected", unparsed_field(detection, "format")),
+        ("extension", unparsed_field(detection, "extension")),
+        ("size_bytes", unparsed_field(detection, "size_bytes")),
+        (
+            "message",
+            .Str("Recognized as ${format} but the parser couldn't measure it: ${why}. The file may be incomplete or corrupted."),
+        ),
+        ("suggestion", .Str("Re-export from your CAD tool; the file may be incomplete or corrupted.")),
+    ])
+}
+
+priv fn unparsed_field(detection: json.Json, key: str) -> json.Json { detection.at(key).to_owned() }
+
+/// `Path(p).absolute()`.
+priv fn absolute(file: str) -> str needs { std.sys.Fs } {
+    let shown = geom_step.posix(file)
+    if shown.starts_with("/") { return shown }
+    let cwd = paths.cwd().clone()
+    if shown == "." { cwd } else { "${text.trim_end_matches(cwd, "/")}/${shown}" }
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let file = (args.str("file") ?? "").to_owned()
+    let detection = geom_step.detect.detect(file)
+    let category = (detection.str_at("category") ?? "").to_owned()
+    let format = detection.at("format").to_owned()
+    let extension = detection.at("extension").to_owned()
+    let size = detection.at("size_bytes").to_owned()
+    let name = (format.str() ?? "").to_owned()
+    let shown = (extension.str() ?? "").to_owned()
+    match category {
+        "missing" => fail ctx.fail_(run_report("error", json.Json.Null, [
+            ("message", .Str("File '${file}' not found.")),
+            ("suggestion", .Str("Check the path and pass a STEP/STP/BREP file.")),
+        ]))
+        "not_a_file" => {
+            let reason = (detection.str_at("reason") ?? "not_a_regular_file").to_owned()
+            fail ctx.fail_(run_report("error", json.Json.Null, [
+                ("message", .Str("Path '${file}' is not a regular file (${reason}).")),
+                ("suggestion", .Str("Pass a path to a STEP/STP/BREP file.")),
+            ]))
+        }
+        "empty" => fail ctx.fail_(run_report("empty", format.clone(), [
+            ("extension", extension.clone()),
+            ("size_bytes", .Int(0)),
+            ("message", .Str("File '${file}' is empty.")),
+            ("suggestion", .Str("Re-export from your CAD tool; the file may be a failed write.")),
+        ]))
+        "malformed" => fail ctx.fail_(malformed("measure", detection))
+        "unknown_format" => ctx.emit(run_report("unknown_format", format.clone(), run_extra(extension, size, "agentcad doesn't recognize extension '${shown}'.", "Supported measurement formats: .step .stp .brep.")))
+        "display_format" => ctx.emit(run_report("display_format", format.clone(), run_extra(extension, size, "${name.upper()} is a display/export format, not source CAD geometry.", "Measure the source STEP/STP/BREP file instead.")))
+        "tier2_recognized" => ctx.emit(run_report("recognized_deferred", format.clone(), run_extra(extension, size, "Format '${name}' is recognized but not measurable in agentcad's v0 scope.", "Convert to STEP/STP/BREP first, then run `agentcad measure`.")))
+        "tier1_mesh" => {
+            let rest = run_extra(extension, size, "STL is a triangle mesh; agentcad measure reports B-rep dimensions from STEP/STP/BREP source geometry.", "Re-export the model as STEP/STP/BREP for semantic measurements.")
+            seq.insert(mut rest, 2, ("editable", .Bool(false)))
+            ctx.emit(run_report("limited", format.clone(), rest))
+        }
+        "tier0_brep" => {
+            let path = absolute(file)
+            let options = Options.new()
+            options.with_features = args.flag("with_features")
+            options.cylinders_only = args.flag("cylinders_only")
+            options.diameter = args.num("diameter")
+            options.diameter_tolerance = args.num("diameter_tolerance") ?? 0.5
+            options.axis = args.str("axis").cloned()
+            options.feature_limit = if args.flag("no_limit") { .None } else { .Some(args.int("feature_limit") ?? DEFAULT_FEATURE_LIMIT) }
+            match payload(path, detection, options) {
+                .Ok(p) => ctx.emit(p)
+                .Err(why) => fail ctx.fail_(unparsed("measure", detection, why))
+            }
+        }
+        other => fail ctx.fail_(run_report("error", json.Json.Null, [("message", .Str("Unhandled file category '${other}'."))]))
+    }
+}
+
+priv fn run_report(status: str, move format: json.Json, move rest: Vec<(str, json.Json)>) -> json.Json {
+    let items: Vec<(str, json.Json)> = [("command", json.Json.Str("measure")), ("status", .Str(text.copy(status))), ("format_detected", format)]
+    for item in move rest { items.push(item) }
+    json.obj(items)
+}
+
+priv fn run_extra(extension: json.Json, size: json.Json, move message: str, suggestion: str) -> Vec<(str, json.Json)> {
+    [
+        ("extension", extension.clone()),
+        ("size_bytes", size.clone()),
+        ("message", .Str(message)),
+        ("suggestion", .Str(text.copy(suggestion))),
+    ]
+}

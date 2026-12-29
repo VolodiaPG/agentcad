@@ -1,0 +1,217 @@
+// export.py and export_validation.py: mesh export and the reports about it.
+namespace geom_export
+
+pub const LINEAR_DEFLECTION: f64 = 0.1
+
+priv const PALETTE: [[f64; 3]; 10] = [
+    [0.33, 0.55, 0.80],
+    [0.90, 0.35, 0.30],
+    [0.30, 0.69, 0.31],
+    [0.95, 0.70, 0.20],
+    [0.61, 0.35, 0.71],
+    [0.00, 0.59, 0.53],
+    [0.95, 0.50, 0.13],
+    [0.85, 0.44, 0.57],
+    [0.47, 0.33, 0.28],
+    [0.35, 0.76, 0.83],
+]
+
+priv fn named(name: str) -> Option<[f64; 3]> {
+    .Some(match name {
+        "red" => [1.0, 0.0, 0.0]
+        "green" => [0.0, 0.50, 0.0]
+        "blue" => [0.0, 0.0, 1.0]
+        "yellow" => [1.0, 1.0, 0.0]
+        "orange" => [1.0, 0.55, 0.0]
+        "purple" => [0.50, 0.0, 0.50]
+        "gray" | "grey" => [0.50, 0.50, 0.50]
+        "white" => [1.0, 1.0, 1.0]
+        "black" => [0.0, 0.0, 0.0]
+        "brown" => [0.55, 0.27, 0.07]
+        "pink" => [1.0, 0.41, 0.71]
+        "teal" => [0.0, 0.50, 0.50]
+        "gold" => [1.0, 0.84, 0.0]
+        "silver" => [0.75, 0.75, 0.75]
+        "cyan" => [0.0, 1.0, 1.0]
+        "steelblue" => [0.27, 0.51, 0.71]
+        "coral" => [1.0, 0.50, 0.31]
+        "forestgreen" => [0.13, 0.55, 0.13]
+        _ => return .None
+    })
+}
+
+/// `_parse_color`: a name, `#rrggbb` or three numbers from 0 to 1.
+pub fn parse_color(value: json.Json) -> Option<[f64; 3]> {
+    if value.str() is .Some(raw) {
+        let raw = raw.trim_view().lower()
+        if named(raw) is .Some(c) { return .Some(c) }
+        if raw.starts_with("#") && std.text.char_count(raw) == 7 {
+            let out: [f64; 3] = [0.0; 3]
+            for i in 0..3 {
+                let pair = std.text.get_view(raw, 1 + i * 2, 3 + i * 2)?
+                out[i] = text.int_radix(pair.trim_view(), 16)?.to_f64() / 255.0
+            }
+            return .Some(out)
+        }
+    }
+    let items = value.items()
+    if items.len() != 3 { return .None }
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0..3 {
+        out[i] = match items[i] {
+            .Str(s) => text.float(s.trim_view())?
+            .Bool(b) => if b { 1.0 } else { 0.0 }
+            other => other.num()?
+        }
+        if !(out[i] >= 0.0 && out[i] <= 1.0) { return .None }
+    }
+    .Some(out)
+}
+
+/// One part of a GLB: its shape, the label (`id`, else `name`, else `part_N`) and the requested color.
+pub struct Part {
+    shape: geom_base.Shape,
+    name: str,
+    color: Option<json.Json>,
+}
+
+priv fn rgb(c: [f64; 3]) -> json.Json { json.arr(c) }
+
+priv fn written(move answer: json.Json, kind: str, path: str) -> Result<(), str> {
+    if seq.is(answer.bool_at("written"), false) { return .Err("OCCT ${kind} write failed for ${path}") }
+    .Ok(())
+}
+
+/// `export_glb`: binary glTF, turned from Z-up to Y-up.
+pub fn glb(shape: geom_base.Shape, path: str, deflection: f64, parts: [Part]) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let request: Vec<(str, json.Json)> = [
+        ("path", json.Json.Str(text.copy(path))),
+        ("deflection", .Float(deflection)),
+        ("palette", .Arr([rgb(c) for c in PALETTE])),
+    ]
+    if !parts.is_empty() {
+        request.push((
+            "parts",
+            .Arr(
+                {
+                    let out: Vec<json.Json> = []
+                    for p in parts {
+                        let row = json.obj([("shape", .Int(p.shape.at0)), ("name", .Str(p.name.clone()))])
+                        if p.color is .Some(value) && parse_color(value) is .Some(c) { row.set("color", rgb(c)) }
+                        out.push(row)
+                    }
+                    out
+                },
+            ),
+        ))
+    }
+    written(geom_base.ask("geom_glb", shape, request)?, "GLB", path)
+}
+
+/// `export_stl`.
+pub fn stl(shape: geom_base.Shape, path: str, deflection: f64) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    written(
+        geom_base.ask("geom_stl", shape, [("path", .Str(text.copy(path))), ("deflection", .Float(deflection))])?,
+        "STL",
+        path,
+    )
+}
+
+/// `export_obj`.
+pub fn obj(shape: geom_base.Shape, path: str, deflection: f64) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_obj", shape, [("path", .Str(text.copy(path))), ("deflection", .Float(deflection))])?
+    match answer.int_at("errno") {
+        .Some(code) => .Err("[Errno ${code}] ${answer.str_at("why") ?? ""}: ${geom_base.py_repr(.Str(text.copy(path)))}")
+        .None => .Ok(())
+    }
+}
+
+/// `mesh_warnings`: a line for each format whose written mesh didn't pass. `reports` maps format to report.
+pub fn mesh_warnings(reports: json.Json) -> Vec<str> {
+    {
+        let out: Vec<str> = []
+        for pair in reports.entries() {
+            if !seq.is(pair.1.bool_at("is_valid"), true) {
+                let failed = seq.is(pair.1.bool_at("is_valid"), false)
+                let detail = if (if pair.1.get("message") is .Some(first) { Option<view json.Json>.Some(first) } else { pair.1.get("status") }) is .Some(m) { geom_base.py_str(m) } else { "" }
+                out.push("${pair.0.upper()} was written but its mesh validation ${if failed { "failed" } else { "is undetermined" }}: ${detail}")
+            }
+        }
+        out
+    }
+}
+
+priv fn summary(report: json.Json) -> json.Json {
+    let layers = report.get("layers")
+    let count = (if layers is .Some(l) && l.get("structure") is .Some(s) { s.get("solid_count") } else { Option<view json.Json>.None }).cloned() ?? json.Json.Null
+    let states = if layers is .Some(l) {
+        [(pair.0.clone(), pair.1.at("status").to_owned()) for pair in l.entries() if pair.0 != "file_parse" && pair.0 != "kernel_load"]
+    } else { [] }
+    json.obj([("is_valid", report.at("is_valid").to_owned()), ("solid_count", count), ("layers", .Obj(states))])
+}
+
+/// `compare_step_reports`: layer outcomes and solid counts of the source and the reloaded STEP.
+pub fn compare_step_reports(before: json.Json, after: json.Json) -> json.Json {
+    let (a, b) = (summary(before), summary(after))
+    let differences: Vec<json.Json> = []
+    let skipped: Vec<str> = []
+    let reason = json.Json.Null
+    let unknown = false
+    let (left_count, right_count) = (field_of(a, "solid_count"), field_of(b, "solid_count"))
+    if left_count.is_null() || right_count.is_null() { unknown = true } else if left_count.num() != right_count.num() { differences.push(compare_step_reports_difference("solid_count", left_count, right_count)) }
+    let (left, right) = (field_of(a, "layers"), field_of(b, "layers"))
+    let names: Vec<str> = [pair.0.clone() for pair in left.entries()]
+    for pair in right.entries() { names.push(pair.0.clone()) }
+    names.sort()
+    names.dedup()
+    for name in move names {
+        let x = left.str_at(name)
+        let y = right.str_at(name)
+        if text.is(x, "skipped") || text.is(y, "skipped") {
+            if reason.is_null() {
+                let side: view json.Json = if text.is(x, "skipped") { before } else { after }
+                reason = (if side.get("layers") is .Some(l) && l.get(name) is .Some(e) { e.get("message") } else { Option<view json.Json>.None }).cloned() ?? json.Json.Null
+            }
+            skipped.push(name)
+        } else if ((match x { .None | .Some("error") | .Some("timeout") => true, _ => false })
+            || (match y { .None | .Some("error") | .Some("timeout") => true, _ => false })) { unknown = true } else if x != y {
+            differences.push(compare_step_reports_difference("layers.${name}", json.of(x.cloned()), json.of(y.cloned())))
+        }
+    }
+    let (x, y) = (field_of(a, "is_valid"), field_of(b, "is_valid"))
+    if x.is_null() || y.is_null() { if skipped.is_empty() { unknown = true } } else if x != y { differences.push(compare_step_reports_difference("is_valid", x, y)) }
+    let matches: Option<bool> = if !differences.is_empty() { .Some(false) } else if unknown { .None } else { .Some(true) }
+    let message = match matches {
+        .Some(true) => if skipped.is_empty() { "STEP layer outcomes and solid count match the source." } else {
+            "STEP layer outcomes and solid count match the source on the compared layers; ${text.join(skipped, ", ")} not compared (not run on one side)."
+        }
+        .Some(false) => "STEP round-trip changed layer outcomes or solid count; review differences. The reloaded STEP verdict still determines CAD validity."
+        .None => "STEP round-trip comparison is incomplete; no agreement claim is made."
+    }
+    json.obj([
+        ("status", .Str(match matches { .Some(true) => "pass", .Some(false) => "fail", .None => "error" })),
+        ("matches", json.of(matches)),
+        ("before", a),
+        ("after", b),
+        ("differences", .Arr(differences)),
+        ("skipped_layers", json.arr(skipped)),
+        ("skipped_reason", reason),
+        ("message", .Str(message)),
+    ])
+}
+
+priv fn field_of(s: json.Json, k: str) -> json.Json { s.at(k).to_owned() }
+
+priv fn compare_step_reports_difference(move field: str, move x: json.Json, move y: json.Json) -> json.Json { json.obj([("field", .Str(field)), ("before", x), ("after", y)]) }
+
+/// Exports one format to `path` as `agentcad export` does. The error is the writer's message.
+pub fn export(shape: geom_base.Shape, format: str, path: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shown = text.copy(path)
+    match format {
+        "stl" => stl(shape, shown, LINEAR_DEFLECTION)?
+        "glb" => glb(shape, shown, LINEAR_DEFLECTION, [])?
+        _ => obj(shape, shown, LINEAR_DEFLECTION)?
+    }
+    if !files.is_file(path) { return .Err("Writer did not produce a file.") }
+    .Ok(())
+}

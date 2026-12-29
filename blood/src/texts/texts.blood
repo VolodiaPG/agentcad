@@ -1,0 +1,19 @@
+// Texts taken from the Python package by tools/extract_cli.py and tools/extract_text.py.
+namespace texts
+
+/// The text for a runtime: every one but `cadquery` gets the build123d text, as in guide.py.
+priv fn pick(runtime: str, build123d: str, cadquery: str) -> str { if runtime == "cadquery" { cadquery.clone() } else { build123d.clone() } }
+
+pub fn version() -> str { VERSION_TXT }
+
+pub fn commands() -> str { CLI_JSON }
+
+pub fn fingerprint(runtime: str) -> str { pick(runtime, FINGERPRINT_BUILD123D_TXT, FINGERPRINT_CADQUERY_TXT) }
+
+/// The managed block of AGENTS.md and CLAUDE.md.
+pub fn instructions(runtime: str) -> str { pick(runtime, INSTRUCTIONS_BUILD123D_MD, INSTRUCTIONS_CADQUERY_MD) }
+
+pub fn skill(runtime: str) -> str { pick(runtime, SKILL_BUILD123D_MD, SKILL_CADQUERY_MD) }
+
+/// The guide that ends `agentcad --help`.
+pub fn epilog(runtime: str) -> str { pick(runtime, EPILOG_BUILD123D_TXT, EPILOG_CADQUERY_TXT) }

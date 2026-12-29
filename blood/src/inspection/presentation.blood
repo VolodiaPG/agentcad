@@ -1,0 +1,114 @@
+// `format_response` with `_format_import_presentation` (project.py), which `project::respond` leaves out.
+namespace inspection.presentation
+
+pub fn format_response(move payload: json.Json, layout: project.layout.Layout) -> json.Json needs { std.sys.Fs } {
+    let step: Option<Option<str>> = if payload.text("command") == "import"
+        && (layout.configured() || paths.resolve(paths.cwd()) != layout.project_root) { .Some(payload.at("outputs").str_at("step").cloned()) } else { .None }
+    let result = project.respond.format(payload, layout)
+    if step is .Some(step) { import_presentation(mut result, seq.as_view(step), layout) }
+    result
+}
+
+/// `os.path.relpath`
+priv fn relative(path: str, from: str) -> str {
+    let a: Vec<str> = [p.to_owned() for p in std.text.split_views(path, "/") if !p.is_empty()]
+    let b: Vec<str> = [p.to_owned() for p in std.text.split_views(from, "/") if !p.is_empty()]
+    let same = {
+        let count: u64 = 0
+        for i in 0..std.num.min(a.len(), b.len()) {
+            if !(a[i] == b[i]) { break }
+            count += 1
+        }
+        count
+    }
+    let parts = Vec.filled(b.len() - same, "..")
+    seq.append(mut parts, a[same..])
+    if parts.is_empty() { "." } else { text.join(parts, "/") }
+}
+
+/// Relocates generated actions, then accounts for the final inline report.
+pub fn import_presentation(mut result: json.Json, original_step: Option<view str>, layout: project.layout.Layout) needs { std.sys.Fs } {
+    let original = (original_step ?? "").to_owned()
+    if !original.is_empty() {
+        let step = match (try layout.artifact_path(original)) { .Ok(p) => p.clone(), .Err(_) => return }
+        let root_option = " --build-dir ${shlex.quote(layout.build_root.clone())}"
+        let report_step = relative(step, paths.resolve(paths.cwd()).clone())
+        for name in ["lookup_example", "image_example"] {
+            result.edit_at("geometry_manifest") { mut geometry =>
+                if ((if geometry.str_at(name) is .Some(v) {
+                    Option<str>.Some(import_presentation_relocate(original, step, layout, root_option, v, step))
+                } else { Option<str>.None }) is .Some(value)) { geometry.set(name, .Str(value)) }
+            }
+        }
+        import_presentation_map(original, step, layout, root_option, mut result, step)
+        result.edit_at("inspection") { mut inner =>
+            import_presentation_map(original, step, layout, root_option, mut inner, report_step)
+        }
+    }
+    let report = match result.get("inspection") {
+        .Some(r) if if r.get("budget") is .Some(b) { b.text("scope") == "inspection_report" } else { false } => r.to_owned()
+        _ => return
+    }
+    let source = (original_step ?? "").to_owned()
+    match move (try inspection.report.compact_report(report)) {
+        .Ok(compact) => result.set("inspection", compact)
+        .Err(error) => omit_import_report(mut result, report, source, layout, error.message)
+    }
+}
+
+priv fn import_presentation_relocate(original: str, step: str, layout: project.layout.Layout, root_option: str, action: str, target: str) -> str {
+    for verb in ["inspect", "measure", "view"] {
+        for previous in [text.copy(original), geom_step.posix(original), text.copy(step)] {
+            let prefix = "agentcad ${verb} ${shlex.quote(previous)}"
+            let suffix: view str = match text.strip_prefix(action, prefix) {
+                .Some(s) if s.is_empty() || s.starts_with(" ") => s
+                _ => continue
+            }
+            let root: view str = if layout.configured() && !suffix.contains(root_option) { root_option } else { "" }
+            return "agentcad ${verb} ${shlex.quote(target)}${root}${suffix}"
+        }
+    }
+    text.copy(action)
+}
+
+priv fn import_presentation_map(original: str, step: str, layout: project.layout.Layout, root_option: str, mut container: json.Json, target: str) {
+    container.edit_at("next_actions") { mut value =>
+        value.with_items { mut actions =>
+            for action in mut actions {
+                if action.str().cloned() is .Some(words) { action = .Str(import_presentation_relocate(original, step, layout, root_option, words, target)) }
+            }
+        }
+    }
+}
+
+/// Keeps committed CAD success when caller-specific report additions overflow.
+priv fn omit_import_report(mut result: json.Json, report: json.Json, original_step: str, layout: project.layout.Layout, error: str) needs { std.sys.Fs } {
+    let _ = result.remove("inspection")
+    let budget: i64 = if report.get("budget") is .Some(b) { (b.int_at("text_tokens") ?? 0) } else { 0 }
+    let described = report.clone()
+    described.update(layout.describe())
+    let recovery = std.num.max(std.num.max(2000, budget * 2), inspection.report.estimated_tokens(described) * 2 + 256)
+    let step = (try layout.artifact_path(original_step)).map { move p => p }.unwrap_or("")
+    let command = shlex.join({
+        let out: Vec<str> = []
+        for s in [
+            "agentcad",
+            "inspect",
+            step,
+            "--report",
+            "--no-images",
+            "--text-budget",
+            "${recovery}",
+            "--build-dir",
+            layout.build_root.clone(),
+        ] { out.push(s.clone()) }
+        out
+    })
+    result.set("inspection_delivery", json.obj([
+        ("status", .Str("omitted")),
+        ("reason", .Str("text_budget_too_small")),
+        ("text_tokens", .Int(budget)),
+        ("message", .Str(text.copy(error))),
+        ("next_actions", json.arr([command])),
+    ]))
+}

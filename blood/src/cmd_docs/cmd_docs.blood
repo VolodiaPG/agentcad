@@ -1,0 +1,36 @@
+// `agentcad docs` (commands/docs.py). The texts are in docs_*.json, from tools/extract_docs.py.
+namespace cmd_docs
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let runtime = agent_setup.runtime(ctx, args.str("runtime"))
+    let text_ = if runtime == "cadquery" { cmd_docs.texts.DOCS_CADQUERY_JSON } else { cmd_docs.texts.DOCS_BUILD123D_JSON }
+    let docs = json.parse(text_).unwrap_or(json.Json.Null)
+    let sections = docs.at("sections").entries()
+    let names: Vec<str> = [k.clone() for (k, _) in sections]
+    names.sort_by { a, b => text.bytes(a).cmp(text.bytes(b)) }
+    let response: json.Json = .Null
+    match args.str("section") {
+        .Some(section) => match (seq.find(sections, { pair => pair.0 == section })) {
+            .Some(pair) => {
+                response = run_head(runtime, "success")
+                response.set("section", .Str(section.to_owned()))
+                response.set("content", pair.1.clone())
+            }
+            .None => {
+                response = run_head(runtime, "error")
+                response.set("message", .Str("Unknown section '${section}'. Available: ${text.join(names, ", ")}"))
+                fail ctx.fail_(response)
+            }
+        }
+        .None => {
+            response = run_head(runtime, "success")
+            response.set("sections", json.arr(names))
+            response.set("content", docs.at("full").to_owned())
+        }
+    }
+    ctx.emit(response)
+}
+
+priv fn run_head(runtime: str, status: str) -> json.Json {
+    json.obj([("command", .Str("docs")), ("status", .Str(text.copy(status))), ("runtime", .Str(text.copy(runtime)))])
+}

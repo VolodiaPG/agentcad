@@ -1,0 +1,618 @@
+// `agentcad inspect` (commands/inspect_cmd.py).
+namespace cmd_inspect
+
+priv const DEFAULT_ID_LIMIT: i64 = 100
+
+/// What happens to a response between the command and the terminal.
+pub struct Out {
+    policy: Option<json.Json>,
+    source: str,
+    argument: str,
+    previous: Option<json.Json>,
+}
+
+/// `_emit`: formats, fits the budgets, prints and logs the complete response.
+pub fn Out.emit(out: Out, mut ctx: project.Ctx, move payload: json.Json, exit: i32) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let formatted = inspection.presentation.format_response(payload, ctx.layout)
+    let shown = match out.policy {
+        .Some(policy) => {
+            let wanted = inspection.Delivery {
+                policy: policy.clone(),
+                source: out.source.clone(),
+                argument: out.argument.clone(),
+                exit_code: exit,
+            }
+            inspection.delivery.apply(formatted, ctx.layout, wanted, seq.as_view(out.previous))
+        }
+        .None => formatted
+    }
+    project.say(shown.dumps())
+    log(mut ctx, shown)
+    if exit != 0 { fail .Exit(exit) }
+}
+
+/// `Ctx::log` for a response that differs from the printed one.
+priv fn log(mut ctx: project.Ctx, move result: json.Json) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    ctx.quiet = true
+    if (!result.truthy() || (if std.sys.Env.var("AGENTCAD_NO_LOG") is .Some(v) { !v.is_empty() } else { false })) { return }
+    let args = if seq.tail(ctx.argv, 1) is .Some(a) { a.to_vec() } else { [] }
+    let line = json.obj([
+        ("timestamp", .Str(clock.utc_iso())),
+        ("command", .Str(ctx.command.clone())),
+        ("args", json.obj([("argv", json.arr(args))])),
+        ("result", result),
+    ])
+    let folder = paths.join(ctx.layout.build_root, ".agentcad")
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return }
+    let _ = try files.append(paths.join(folder, "session.jsonl"), text.bytes("${line.dumps()}\n"))
+}
+
+priv fn usage_error(mut ctx: project.Ctx, kind: str, message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    project.say(usage.raised(cmdline.spec(), ctx.argv, kind, text.copy(message)).dumps())
+    .Exit(2)
+}
+
+priv fn fault_of(failure: inspection.Failure) -> project.layout.Fault { project.layout.Fault.new(seq.as_view(failure.reason) ?? "", failure.message.clone(), "") }
+
+priv fn derived(ctx: project.Ctx, file: str) -> str needs { std.sys.Fs } fails { project.layout.Fault } {
+    (try viewer.render.derived_dir(ctx.layout, "inspect", [geom_step.posix(file).clone()])).map { move p => p }?
+}
+
+/// `derived_dir(create=False)`
+priv fn derived_without_creating(ctx: project.Ctx, file: str) -> str needs { std.sys.Fs } fails { project.layout.Fault } {
+    let shown = geom_step.posix(file)
+    let inside = paths.is_relative_to(paths.resolve(shown), ctx.layout.build_root)
+    if !ctx.layout.configured() || inside { return derived(ctx, file)? }
+    let first = paths.resolve(shown)
+    let digest = geom_base.sha256(text.bytes(first.clone()))
+    let name = geom_step.name(first.clone())
+    let stem: view str = match text.rfind(name, ".") { .Some(i) if i > 0 && i + 1 < name.len() => name[..i], _ => name }
+    let stem = {
+        let out = ""
+        let count: u64 = 0
+        for c in stem.chars() {
+            if count == 64 { break }
+            count += 1
+            out.push_scalar(if text.is_alnum(c) || c == '_' || c == '.' || c == '-' { c } else { '_' })
+        }
+        out
+    }
+    ctx.layout.artifact_path("derived/inspect/${stem}-${digest[..16]}")?.clone()
+}
+
+priv struct Given {
+    file: str,
+    entity_id: Option<str>,
+    with_image: bool,
+    isolate: bool,
+    with_report: bool,
+    no_images: bool,
+    max_images: i64,
+    text_budget: i64,
+    background: bool,
+    wait_timeout: Option<f64>,
+    job_id: Option<str>,
+    job_action: Option<str>,
+    response_snapshot: Option<str>,
+    artifact: Option<str>,
+    artifact_offset: i64,
+    artifact_bytes: i64,
+    artifact_sha256: Option<str>,
+    artifact_expires_at: Option<str>,
+    with_ids: bool,
+    with_summary: bool,
+    id_limit: i64,
+    no_limit: bool,
+    validate_only: bool,
+    validation_timeout: f64,
+    validation_profile: str,
+    with_cavity: bool,
+}
+
+priv fn given(args: cmdline.Args) -> Given {
+    Given {
+        file: (args.str("file") ?? "").to_owned(),
+        entity_id: given_filled(args, "entity_id"),
+        with_image: args.flag("with_image"),
+        isolate: args.flag("isolate"),
+        with_report: args.flag("with_report"),
+        no_images: args.flag("no_images"),
+        max_images: args.int("max_images") ?? 9,
+        text_budget: args.int("text_budget") ?? 2000,
+        background: args.flag("background"),
+        wait_timeout: args.num("wait_timeout"),
+        job_id: given_filled(args, "job_id"),
+        job_action: given_filled(args, "job_action"),
+        response_snapshot: given_filled(args, "response_snapshot"),
+        artifact: given_owned(args, "artifact"),
+        artifact_offset: args.int("artifact_offset") ?? 0,
+        artifact_bytes: args.int("artifact_bytes") ?? 3072,
+        artifact_sha256: given_owned(args, "artifact_sha256"),
+        artifact_expires_at: given_owned(args, "artifact_expires_at"),
+        with_ids: args.flag("with_ids"),
+        with_summary: args.flag("with_summary"),
+        id_limit: args.int("id_limit") ?? DEFAULT_ID_LIMIT,
+        no_limit: args.flag("no_limit"),
+        validate_only: args.flag("validate_only"),
+        validation_timeout: args.num("validation_timeout") ?? 90.0,
+        validation_profile: (args.str("validation_profile") ?? "deliverable").to_owned(),
+        with_cavity: args.flag("with_cavity"),
+    }
+}
+
+priv fn given_owned(args: cmdline.Args, name: str) -> Option<str> { args.str(name).cloned() }
+
+priv fn given_filled(args: cmdline.Args, name: str) -> Option<str> {
+    if args.str(name) is .Some(s) && !s.is_empty() { .Some(s.to_owned()) } else { .None }
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    if !inspection.limits.supported(ctx.layout.project_root) { fail project.Stop.Defer }
+    let g = given(args)
+    let (page_size, search_images) = (args.int("page_size") ?? 10, args.int("search_images") ?? 10)
+    let query = args.str("query").cloned()
+    let snapshot = args.str("search_snapshot").cloned()
+    let cursor = args.str("cursor").cloned()
+    let search_id = args.str("search_id").cloned()
+    let searching = query.is_some() || snapshot.is_some() || cursor.is_some() || search_id.is_some() || page_size != 10
+        || search_images != 10
+    let search_artifact = if g.artifact is .Some(a) { a.starts_with("search_") } else { false }
+    if (searching || search_artifact) && !args.flag("experimental_geometry_search") {
+        fail project.Stop.from_fault(project.layout.Fault.new(
+            "experimental_geometry_search_required",
+            "Geometry search is experimental and requires per-call opt-in.",
+            "Repeat with --experimental-geometry-search (MCP: experimental_geometry_search=true).",
+        ))
+    }
+    if ctx.layout.configured() && files.exists(ctx.layout.manifest_path()) { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
+    if g.with_image || g.with_report || query.is_some() { ctx.layout.preflight() catch { e => fail project.Stop.from_fault(e) } }
+    let full_response = args.flag("full_response")
+    let budgets = json.obj(
+        [(k.clone(), args.get(k).to_owned()) for k in ["context_window", "response_budget", "response_text_budget", "image_budget", "vision_profile"]],
+    )
+    let policy: Option<json.Json> = match inspection.delivery.policy_values(budgets) { .Ok(v) => v, .Err(why) => fail project.Stop.from_fault(project.layout.Fault.new("invalid_delivery_budget", why, "Use agentcad docs editing for inspection budget controls.")) }
+    let conflict = "--full-response cannot be combined with caller delivery budgets."
+    let in_search = searching && g.artifact.is_none()
+    if full_response && policy.is_some() { fail usage_error(mut ctx, "usage_error", conflict) }
+    let out = Out {
+        policy: .None,
+        source: "",
+        argument: g.file.clone(),
+        previous: .None,
+    }
+    if !in_search {
+        if !g.with_report && policy.is_some() { fail usage_error(mut ctx, "usage_error", "Caller delivery budgets require --report.") }
+        if policy.is_none() && g.with_report && !full_response && g.response_snapshot.is_none() { policy = .Some(json.obj([])) }
+        if policy.is_some() { out.source = paths.resolve(g.file).clone() }
+        out.policy = policy
+    } else {
+        let other = g.entity_id.is_some() || g.with_image || g.with_report || g.with_ids || g.with_summary || g.with_cavity
+            || g.validate_only || g.isolate || g.background || g.wait_timeout.is_some() || g.job_id.is_some() || g.job_action.is_some() || g.response_snapshot.is_some() || g.artifact_offset != 0 || g.artifact_bytes != 3072 || (if args.str("artifact_sha256") is .Some(s) { !s.is_empty() } else { false }) || (if args.str("artifact_expires_at") is .Some(s) { !s.is_empty() } else { false }) || g.max_images != 9 || g.no_limit || g.id_limit != DEFAULT_ID_LIMIT
+        if other {
+            fail usage_error(
+                mut ctx,
+                "usage_error",
+                "Search cannot combine with ID/report/image/job/artifact/legacy controls; use --search-images or --no-images.",
+            )
+        }
+        if g.validation_timeout != 90.0 || g.validation_profile != "deliverable" {
+            fail usage_error(
+                mut ctx,
+                "usage_error",
+                "Search uses a saved baseline, not validation controls; omit --validation-timeout/--validation-profile.",
+            )
+        }
+        let asked = geom_search.Search {
+            query,
+            snapshot_id: snapshot,
+            cursor,
+            object_id: search_id,
+            page_size,
+            images: if g.no_images { 0 } else { search_images },
+            text_budget: g.text_budget,
+            policy,
+            full_response,
+        }
+        return match (try geom_search.search(ctx.layout, g.file, asked)) {
+            .Ok(payload) => out.emit(mut ctx, payload, 0)?
+            .Err(refused) => {
+                let payload = json.obj([("command", .Str("inspect")), ("operation", .Str("geometry_search")), ("status", .Str("error"))])
+                match refused.query {
+                    .Some(q) => {
+                        let resolved = paths.resolve(g.file).clone()
+                        payload.set("restart", geom_search.action(ctx.layout, resolved, [("query", q)]))
+                        payload.set("restart_creates_new_evidence", .Bool(true))
+                    }
+                    .None => payload.set("restart_requires_original_query", .Bool(true))
+                }
+                payload.set("reason", .Str((seq.as_view(refused.failure.reason) ?? "geometry_search_unavailable").to_owned()))
+                payload.set("message", .Str(refused.failure.message.clone()))
+                payload.set("experimental_geometry_search", json.obj([("enabled", .Bool(true)), ("status", .Str("work_in_progress"))]))
+                payload.set("suggestion", .Str("Use the original baseline/build root. Rerun the original --query with the geometry-search flag for new evidence; retained pages are never regenerated."))
+                out.emit(mut ctx, payload, 1)?
+            }
+        }
+    }
+    if g.artifact.is_none() && (g.artifact_offset != 0 || g.artifact_bytes != 3072 || g.artifact_sha256.is_some()
+        || g.artifact_expires_at.is_some()) {
+        fail usage_error(
+            mut ctx,
+            "usage_error",
+            "--artifact-offset, --artifact-bytes, --artifact-sha256 and --artifact-expires-at require --artifact.",
+        )
+    }
+    if g.artifact.clone() is .Some(artifact) { return read_bytes(mut ctx, out, g, artifact)? }
+    if geom_manifest.regions.looks_like_region_map(g.file) { return region_map(mut ctx, out, g)? }
+    if g.validate_only && (g.with_ids || g.with_summary || g.with_cavity) {
+        fail usage_error(
+            mut ctx,
+            "usage_error",
+            "--validate-only cannot be combined with --ids, --summary, or --cavity; remove --validate-only to request deep feature or cavity extraction.",
+        )
+    }
+    let targeted = g.entity_id.is_some() || g.with_image
+    if targeted && (g.with_ids || g.with_summary || g.validate_only || g.with_cavity) {
+        fail usage_error(
+            mut ctx,
+            "usage_error",
+            "--id/--image cannot be combined with --ids, --summary, --cavity, or --validate-only.",
+        )
+    }
+    if g.isolate && !(g.entity_id.is_some() && g.with_image) { fail usage_error(mut ctx, "usage_error", "--isolate requires --id and --image.") }
+    if g.with_report && (targeted || g.with_ids || g.with_summary || g.validate_only || g.isolate || g.with_cavity) {
+        fail usage_error(
+            mut ctx,
+            "usage_error",
+            "--report cannot be combined with --id, --image, --ids, --summary, --cavity, or --validate-only.",
+        )
+    }
+    if !g.with_report && (g.no_images || g.max_images != 9 || g.text_budget != 2000) {
+        fail usage_error(mut ctx, "usage_error", "--no-images, --max-images and --text-budget require --report.")
+    }
+    if !g.with_report && (g.background || g.wait_timeout.is_some() || g.job_id.is_some() || g.job_action.is_some()) { fail usage_error(mut ctx, "usage_error", "Inspection job controls require --report.") }
+    if (if g.wait_timeout is .Some(t) { !t.is_finite() } else { false }) {
+        fail usage_error(mut ctx, "invalid_value", "Invalid value for --wait-timeout: Use a finite number of seconds.")
+    }
+    if g.job_action.is_some() && g.job_id.is_none() { fail usage_error(mut ctx, "usage_error", "--job-action requires --job.") }
+    if g.job_id.is_some() && (g.no_images || g.max_images != 9) {
+        fail usage_error(mut ctx, "usage_error", "--job uses its saved image configuration; omit --no-images/--max-images.")
+    }
+    let waits = match g.job_action { .Some("status") | .Some("wait") | .Some("cancel") => true, _ => false }
+    if g.background && (waits || g.wait_timeout.is_some()) {
+        fail usage_error(
+            mut ctx,
+            "usage_error",
+            "--background cannot be combined with a wait deadline or status/wait/cancel action.",
+        )
+    }
+    let action: Option<str> = if g.job_id.is_some() && g.job_action.is_none() { .Some("wait") } else { g.job_action.clone() }
+    if g.background && text.is(action, "wait") {
+        fail usage_error(mut ctx, "usage_error", "Use --job-action resume with --background to start a saved job.")
+    }
+    if g.response_snapshot.clone() is .Some(id) {
+        if !g.with_report || g.job_id.is_some() || g.background || g.wait_timeout.is_some() || g.no_images
+            || g.max_images != 9 || g.text_budget != 2000 {
+            fail usage_error(
+                mut ctx,
+                "usage_error",
+                "--response-snapshot requires --report and uses saved content; omit job/report preparation controls. Use --response-text-budget for a new delivery limit.",
+            )
+        }
+        return recorded(mut ctx, out, g, id)?
+    }
+    if g.with_report { return prepare_report(mut ctx, out, g, action)? }
+    if targeted { return one_target(mut ctx, out, g)? }
+    cmd_inspect.tier0.inspect_file(mut ctx, out, g.file, cmd_inspect.tier0.Wanted {
+        with_ids: g.with_ids,
+        with_summary: g.with_summary,
+        with_cavity: g.with_cavity,
+        id_limit: if g.no_limit { .None } else { .Some(g.id_limit) },
+        validate_only: g.validate_only,
+        timeout: if g.validation_timeout == 0.0 { .None } else { .Some(g.validation_timeout) },
+        profile: g.validation_profile.clone(),
+    })?
+}
+
+priv fn read_bytes(mut ctx: project.Ctx, out: Out, g: Given, move artifact: str) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    if g.entity_id.is_some() || g.with_image || g.with_report || g.with_ids || g.with_summary || g.with_cavity
+        || g.validate_only || g.isolate || g.background || g.wait_timeout.is_some() || g.job_id.is_some() || g.job_action.is_some() || g.response_snapshot.is_some() || g.no_images || g.max_images != 9 || g.text_budget != 2000 || g.no_limit || g.id_limit != DEFAULT_ID_LIMIT {
+        fail usage_error(mut ctx, "usage_error", "--artifact reads saved bytes; omit geometry, report, image and job controls.")
+    }
+    let read = inspection.artifacts.Read {
+        file: g.file.clone(),
+        artifact,
+        offset: g.artifact_offset,
+        length: g.artifact_bytes,
+        expected_sha256: g.artifact_sha256.clone(),
+        expected_expires_at: g.artifact_expires_at.clone(),
+    }
+    let answer: Result<json.Json, inspection.Failure> = match (try derived_without_creating(ctx, g.file)) {
+        .Ok(root) => (try read_saved(read, ctx, root))
+        .Err(e) => .Err(inspection.Failure.from_fault(e))
+    }
+    match move answer {
+        .Ok(payload) => out.emit(mut ctx, payload, 0)?
+        .Err(e) => {
+            if e.kind == "ProjectError" { fail project.Stop.from_fault(fault_of(e)) }
+            out.emit(mut ctx, json.obj([
+                ("command", .Str("inspect")),
+                ("status", .Str("error")),
+                ("reason", .Str((seq.as_view(e.reason) ?? "inspection_artifact_unavailable").to_owned())),
+                ("message", .Str(e.message)),
+                (
+                    "suggestion",
+                    .Str("Use the original baseline/build root and exact reference. Request a fresh report or image for new evidence; old artifact bytes are never regenerated by retrieval."),
+                ),
+            ]), 1)?
+        }
+    }
+}
+
+priv fn read_saved(read: inspection.artifacts.Read, ctx: project.Ctx, move root: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    inspection.artifacts.check_request(read)?
+    if read.artifact.starts_with("search_") { geom_search.read_artifact(ctx.layout, read)? } else { inspection.artifacts.read_artifact(ctx.layout, read, root)? }
+}
+
+priv fn region_map(mut ctx: project.Ctx, out: Out, g: Given) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let flags: [(str, bool); 10] = [
+        ("--isolate", g.isolate),
+        ("--report", g.with_report),
+        ("--ids", g.with_ids),
+        ("--summary", g.with_summary),
+        ("--cavity", g.with_cavity),
+        ("--validate-only", g.validate_only),
+        ("--no-images", g.no_images),
+        ("--background", g.background),
+        ("--job", g.job_id.is_some()),
+        ("--response-snapshot", g.response_snapshot.is_some()),
+    ]
+    let used: Vec<str> = [f.0.clone() for f in flags if f.1]
+    if !used.is_empty() {
+        fail usage_error(
+            mut ctx,
+            "usage_error",
+            "${text.join(used, ", ")} do not apply to a region map; use --id, --image, --limit or --no-limit.",
+        )
+    }
+    let limit = if g.id_limit == DEFAULT_ID_LIMIT { geom_manifest.regions.DEFAULT_LIMIT } else { g.id_limit }
+    let layout = ctx.layout.clone()
+    let build = layout.build_root.clone()
+    match ((try geom_manifest.regions.inspect_payload(
+        g.file,
+        seq.as_view(g.entity_id),
+        g.with_image,
+        limit,
+        g.no_limit,
+        { x0 => region_map_show(layout, x0) },
+        if layout.configured() { .Some(build) } else { .None },
+    ))) {
+        .Ok((payload, exit)) => out.emit(mut ctx, payload, exit)?
+        .Err(e) => out.emit(mut ctx, json.obj([
+            ("command", .Str("inspect")),
+            ("status", .Str("error")),
+            ("reason", .Str(e.reason.clone())),
+            ("message", .Str(e.message)),
+            ("suggestion", .Str(e.suggestion)),
+        ]), 1)?
+    }
+}
+
+priv fn region_map_show(layout: project.layout.Layout, p: str) -> str needs { std.sys.Fs } { layout.response_path(p) }
+
+priv fn recorded(mut ctx: project.Ctx, move out: Out, g: Given, id: str) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    match (try inspection.delivery.read_snapshot(id, g.file, ctx.layout)) {
+        .Ok((payload, exit, reference)) => {
+            out.previous = .Some(reference)
+            out.emit(mut ctx, payload, exit)?
+        }
+        .Err(e) => {
+            if e.kind == "ProjectError" { fail project.Stop.from_fault(fault_of(e)) }
+            let baseline = paths.resolve(g.file)
+            let mode = if files.is_file(paths.beside(baseline, geom_manifest.MANIFEST_NAME)) { "--report" } else { "--validate-only" }
+            let action = shlex.join(
+                [s.clone() for s in ["agentcad", "inspect", baseline.clone(), mode, "--build-dir", ctx.layout.build_root.clone()]],
+            )
+            out.emit(mut ctx, json.obj([
+                ("command", .Str("inspect")),
+                ("status", .Str("error")),
+                ("reason", .Str((seq.as_view(e.reason) ?? "response_snapshot_unavailable").to_owned())),
+                ("message", .Str(e.message)),
+                (
+                    "suggestion",
+                    .Str("Request fresh inspection evidence, or restore the original snapshot from backup. A fresh report does not recover the historical response."),
+                ),
+                ("next_actions", json.arr([action])),
+            ]), 1)?
+        }
+    }
+}
+
+priv fn prepare_report(mut ctx: project.Ctx, out: Out, g: Given, move action: Option<str>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let controlled = g.background || g.wait_timeout.is_some() || g.job_id.is_some()
+    let layout = ctx.layout.clone()
+    match (try prepare_report_attempt(mut ctx, g, controlled, layout, action)) {
+        .Ok((payload, exit)) => out.emit(mut ctx, payload, exit)?
+        .Err(e) => {
+            let command = shlex.join({
+                let out: Vec<str> = []
+                for s in [
+                    "agentcad",
+                    "inspect",
+                    paths.resolve(g.file).clone(),
+                    "--report",
+                    "--build-dir",
+                    layout.build_root.clone(),
+                ] { out.push(s.clone()) }
+                out
+            })
+            out.emit(mut ctx, json.obj([
+                ("command", .Str("inspect")),
+                ("status", .Str("error")),
+                ("message", .Str(e.message.clone())),
+                ("reason", .Str((seq.as_view(e.reason) ?? "report_unavailable").to_owned())),
+                ("next_actions", json.arr([command])),
+                (
+                    "error_kind",
+                    .Str(if e.kind == "ReportBudgetError" { "report_budget_too_small" } else { "report_unavailable" }),
+                ),
+            ]), 1)?
+        }
+    }
+}
+
+priv fn prepare_report_attempt(mut ctx: project.Ctx, g: Given, controlled: bool, layout: project.layout.Layout, action: Option<str>) -> (json.Json, i32) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let root = derived(ctx, g.file) catch { e => fail inspection.Failure.from_fault(e) }
+    if !controlled {
+        let cache = inspection.cache.Lease.open(layout, .Some(root), [])?
+        defer inspection.cache.Lease.close(move cache)
+        let options = inspection.report.Options {
+            step: g.file.clone(),
+            output_root: root.clone(),
+            images: !g.no_images,
+            max_images: g.max_images,
+            text_budget: g.text_budget,
+            meta: .None,
+            layout: layout.clone(),
+            relative: true,
+            response_extra: layout.describe(),
+        }
+        return (inspection.report.inspection_report(options, mut cache, .None)?.0, 0)
+    }
+    let request = inspection.Request {
+        step: g.file.clone(),
+        output_root: root.clone(),
+        layout: layout.clone(),
+        images: !g.no_images,
+        max_images: g.max_images,
+        text_budget: g.text_budget,
+        meta: .None,
+        background: g.background,
+        wait_timeout: g.wait_timeout,
+        job_id: g.job_id.clone(),
+        action: action.clone(),
+        response_extra: layout.describe(),
+    }
+    let done = inspection.jobs.request_report(request, { _ =>
+
+    })?
+    let status = done.job.text("status").to_owned()
+    let payload = json.obj([
+        ("command", .Str("inspect")),
+        ("status", .Str((if status == "complete" { "success" } else { status }).clone())),
+        ("inspection_job", done.job.clone()),
+        ("wait_expired", .Bool(done.expired)),
+    ])
+    if done.result is .Some(result) { payload.set("inspection", result.0) }
+    let observed = !(match action { .Some("status") | .Some("cancel") => true, _ => false })
+    let failed = seq.any(["failed", "stopped", "canceled", "resource_limit"], { s => s == status })
+    (payload, if observed && failed { 1 } else { 0 })
+}
+
+priv fn one_target(mut ctx: project.Ctx, out: Out, g: Given) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let file = geom_step.posix(g.file)
+    let entity = seq.as_view(g.entity_id)
+    let read: Result<(json.Json, json.Json), str> = match geom_manifest.read_manifest(file) { .Ok(value) => with_entity(entity, value), .Err(e) => .Err(e) }
+    let (saved, selected): (json.Json, json.Json) = match move read {
+        .Ok(found) => found
+        .Err(why) => return out.emit(mut ctx, json.obj([("command", .Str("inspect")), ("status", .Str("error")), ("message", .Str(why))]), 1)?
+    }
+    let layout = ctx.layout.clone()
+    let recorded = viewer.canonical.resolve_recorded_version_assets(layout, g.file)
+    let source = layout.response_path(file)
+    let build = shlex.quote(layout.build_root.clone())
+    let quoted = shlex.quote(g.file)
+    let shown = "agentcad view ${quoted}"
+    if entity is .Some(id) { shown.push(" --entity-id ${shlex.quote(id)}") }
+    if layout.configured() { shown.push(" --build-dir ${build}") }
+    let ids: Vec<str> = if entity is .Some(i) { [i.to_owned()] } else { [] }
+    let (version, label): (json.Json, json.Json) = match recorded {
+        .Some(r) => (r.version.clone(), r.label.clone())
+        .None => (json.Json.Null, json.Json.Null)
+    }
+    let kind = selected.text("kind").to_owned()
+    let single = (kind == "face" || kind == "edge") && geom_base.list(selected, "occurrence_ids").len() <= 1
+    let selector = match entity {
+        .Some(id) if single => json.obj([("backend", .Str("build123d")), ("call", .Str("geometry.pick_${kind}('${id}')"))])
+        _ => json.Json.Null
+    }
+    let arguments = json.obj([("file", .Str(source.clone())), ("cwd", .Str(layout.project_root.clone()))])
+    if entity is .Some(id) {
+        arguments.set("config", json.obj([("handoff", json.obj([("selected_entity_ids", json.arr([id.to_owned()]))]))]))
+    }
+    if layout.configured() { arguments.set("build_dir", .Str(layout.build_root.clone())) }
+    let summary = geom_manifest.summary(file, saved)
+    let image_action = "agentcad inspect ${quoted}"
+    if entity is .Some(id) { image_action.push(" --id ${id}") }
+    image_action.push(" --image")
+    if layout.configured() { image_action.push(" --build-dir ${build}") }
+    let actions: Vec<str> = [
+        image_action.clone(),
+        "agentcad docs editing — load this baseline with load_geometry; part/occurrence records link to their members",
+    ]
+    let payload = json.obj([
+        ("command", .Str("inspect")),
+        ("status", .Str("success")),
+        ("geometry_manifest", summary.clone()),
+        ("entity", selected),
+        ("selector", selector),
+        (
+            "context",
+            viewer.canonical.viewer_handoff_context(layout, version, .None, label, .Some(source), ids),
+        ),
+        (
+            "viewer_handoff",
+            json.obj([("command", .Str(shown)), ("mcp", json.obj([("tool", .Str("view")), ("arguments", arguments)]))]),
+        ),
+        ("next_actions", json.arr(actions.clone())),
+    ])
+    if !g.with_image { return out.emit(mut ctx, payload, 0)? }
+    let rendered: Result<json.Json, inspection.Failure> = match (try derived(ctx, file)) {
+        .Ok(root) => (try image_of(layout, file, entity, g, root))
+        .Err(e) => .Err(inspection.Failure.from_fault(e))
+    }
+    match move rendered {
+        .Ok(image) => {
+            for key in ["png", "metadata"] {
+                let shown = layout.response_path(image.text(key))
+                image.set(key, .Str(shown))
+            }
+            let answer = json.obj([("status", .Str("success"))])
+            answer.update(image)
+            payload.set("image", answer)
+            let sample = if summary.get("sample_ids") is .Some(s) { s.at("face").to_owned() } else { json.Json.Null }
+            if entity.is_some() && !g.isolate { actions[0] = "${image_action} --isolate" } else if entity.is_none() && sample.truthy() { actions[0] = "agentcad inspect ${quoted} --id ${geom_base.py_str(sample)} --image" }
+            payload.set("next_actions", json.arr(actions))
+            out.emit(mut ctx, payload, 0)?
+        }
+        .Err(e) => {
+            payload.set("status", .Str("error"))
+            payload.set("error_kind", .Str("image_unavailable"))
+            if e.reason is .Some(reason) { payload.set("reason", .Str(reason.clone())) }
+            payload.set("image", json.obj([("status", .Str("failed")), ("message", .Str(e.message.clone()))]))
+            let first = "${image_action}${if g.isolate { " --isolate" } else { "" }}"
+            let second = match entity {
+                .Some(id) => "agentcad inspect ${quoted} --id ${id}"
+                .None => "agentcad inspect ${quoted} --ids"
+            }
+            payload.set("next_actions", json.arr([first, second]))
+            payload.set("suggestion", .Str(if text.is(e.reason, "inspection_cache_resource_limit") {
+                "Increase inspection.cache.max_bytes in agentcad.toml and retry the same image request. The geometry record is available without --image."
+            } else {
+                "Resolve the reported image error and retry, or inspect the record without --image. Headless Linux PNG rendering requires X11/GLX, for example xvfb-run -a."
+            }))
+            out.emit(mut ctx, payload, 1)?
+        }
+    }
+}
+
+priv fn with_entity(entity: Option<view str>, move saved: json.Json) -> Result<(json.Json, json.Json), str> {
+    let selected = match entity { .Some(id) => geom_manifest.record(saved, id)?, .None => json.Json.Null }
+    .Ok((saved, selected))
+}
+
+priv fn image_of(layout: project.layout.Layout, file: str, entity: Option<view str>, g: Given, move root: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let cache = inspection.cache.Lease.open(layout, .Some(root), [])?
+    defer inspection.cache.Lease.close(move cache)
+    let session = inspection.report.Session.empty()
+    inspection.image.geometry_image(file, root, entity, g.isolate, mut session, mut cache)?
+}

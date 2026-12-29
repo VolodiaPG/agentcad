@@ -1,0 +1,102 @@
+// part_rendering.py `saved_render_parts`: which sub-shape of a reloaded STEP each saved part is.
+namespace render.parts
+
+priv struct Member {
+    shape: i64,
+    faces: Vec<i64>,
+    metrics: json.Json,
+}
+
+/// Python's `math.isclose` with the tolerances of `_matches`, for a saved value that has to be a finite number.
+priv fn close(saved: Option<view json.Json>, measured: f64, relative: f64) -> bool {
+    match (if saved is .Some(v) { v.num() } else { Option<f64>.None }) {
+        .Some(a) if a.is_finite() => a == measured || ((a - measured).abs() <= (relative * a.abs().max(measured.abs())).max(2.0e-4))
+        _ => false
+    }
+}
+
+/// `==` between a saved value and a count.
+priv fn counts(saved: Option<view json.Json>, measured: Option<i64>) -> bool {
+    let value: Option<f64> = match saved {
+        .Some(.Bool(b)) => .Some((if b { 1i64 } else { 0 }).to_f64())
+        .Some(v) => v.num()
+        .None => .None
+    }
+    value.is_some()
+        && value == (if measured is .Some(m) { .Some(m.to_f64()) } else { .None })
+}
+
+priv fn matches(saved: json.Json, measured: json.Json) -> bool {
+    if !counts(saved.get("face_count"), matches_count(measured, "face_count"))
+        || !counts(saved.get("edge_count"), matches_count(measured, "edge_count")) { return false }
+    let i: u64 = 0
+    for axis in ["x", "y", "z"] {
+        let side: Option<view json.Json> = if saved.get("bounding_box") is .Some(b) { b.get(axis) } else { .None }
+        let k: u64 = 0
+        for key in ["low", "high"] {
+            if (!close(
+                if side is .Some(s) { seq.get(s.items(), k) } else { .None },
+                matches_number(measured, key, i),
+                1.0e-9,
+            )) { return false }
+            k += 1
+        }
+        if (!close(
+            if saved.get("center_of_mass") is .Some(c) { c.get(axis) } else { .None },
+            matches_number(measured, "center", i),
+            1.0e-9,
+        )) { return false }
+        i += 1
+    }
+    close(saved.get("volume"), matches_one(measured, "volume"), 1.0e-6)
+        && close(saved.get("surface_area"), matches_one(measured, "surface_area"), 1.0e-6)
+}
+
+priv fn matches_number(measured: json.Json, key: str, i: u64) -> f64 {
+    (if measured.get(key) is .Some(v) && seq.get(v.items(), i) is .Some(n) { n.num() } else { Option<f64>.None }) ?? std.f64.NAN
+}
+
+priv fn matches_one(measured: json.Json, key: str) -> f64 { measured.num_at(key) ?? std.f64.NAN }
+
+priv fn matches_count(measured: json.Json, key: str) -> Option<i64> { measured.int_at(key) }
+
+/// A complete, unambiguous mapping of the saved `parts` to shapes, or None. Each result has the part's own fields
+/// for the renderer; the entries are in the order of `parts`.
+pub fn saved_render_parts(shape: i64, parts: json.Json) -> Result<Option<Vec<render.scene.Part>>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let list = parts.items()
+    if (list.is_empty() || !seq.all(list, { p => p.is_obj() })) { return .Ok(.None) }
+    let answer = render.ask("view_members", [("shape", .Int(shape))])?
+    let faces = render.handle(answer, "faces")?
+    if faces == 0 { return .Ok(.None) }
+    let members: Vec<Member> = []
+    for m in answer.at("members").items() {
+        members.push(Member {
+            shape: render.handle(m, "shape")?,
+            faces: if m.get("faces") is .Some(f) { [found for v in f.items() if v.int() is .Some(found)] } else { [] },
+            metrics: m.at("metrics").to_owned(),
+        })
+    }
+    let used = Vec.filled(faces.to_u64() + 1, false)
+    let result: Vec<render.scene.Part> = []
+    for part in list {
+        let metrics: view json.Json = match part.get("metrics") {
+            .Some(m) if m.is_obj() => m
+            _ => return .Ok(.None)
+        }
+        let found: Vec<view Member> = [seq.lent(m) for m in members if matches(metrics, m.metrics)]
+        if found.len() != 1 { return .Ok(.None) }
+        for i in found[0].faces {
+            if used[i.to_u64()] { return .Ok(.None) }
+            used[i.to_u64()] = true
+        }
+        result.push(render.scene.Part {
+            shape: .Some(found[0].shape),
+            color: part.at("color").to_owned(),
+            material: part.str_at("material").cloned(),
+        })
+    }
+    if (!seq.all(seq.after_n(used, 1), { u => u })) { return .Ok(.None) }
+    let shapes: Vec<i64> = [found for p in result if p.shape is .Some(found)]
+    let covered = render.ask("view_covers", [("shape", .Int(shape)), ("parts", json.arr(shapes))])?.bool_at("covered") ?? false
+    .Ok(if covered { .Some(result) } else { .None })
+}

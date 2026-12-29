@@ -1,0 +1,158 @@
+// The few pieces of Python behavior that the clients rely on and `base` doesn't have.
+namespace cloud.python
+
+/// `c.isprintable()`, as near as the characters that matter here: controls, separators and the common invisible
+/// format characters are not printable.
+pub fn printable(c: u32) -> bool {
+    let n = c
+    if n < 32 || (n >= 127 && n < 161) || n == 0xad { return false }
+    if n == 32 { return true }
+    if text.is_space(c) { return false }
+    !((n >= 0x200b && n < 0x2010) || (n >= 0x2028 && n < 0x2030) || (n >= 0x2060 && n < 0x2070)
+        || (n >= 0xe000 && n < 0xf900) || n == 0xfeff || (n >= 0xfff9 && n < 0xfffc) || n >= 0xe0000)
+}
+
+/// `repr(str)`.
+pub fn repr_str(text_: str) -> str {
+    let quote_ = if text_.contains("'") && !text_.contains("\"") { '"' } else { '\'' }
+    let out = ""
+    out.push_scalar(quote_)
+    for c in text_.chars() {
+        if c == quote_ || c == '\\' {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\t' { out.push("\\t") } else if printable(c) { out.push_scalar(c) } else {
+            let n = c
+            if n < 256 { out.push("\\x${text.hex(n.to_u64(), 2)}") } else if n < 0x10000 { out.push("\\u${text.hex(n.to_u64(), 4)}") } else { out.push("\\U${text.hex(n.to_u64(), 8)}") }
+        }
+    }
+    out.push_scalar(quote_)
+    out
+}
+
+/// `repr` of a value that `json.loads` made.
+pub fn repr(value: json.Json) -> str {
+    match value {
+        .Null => "None"
+        .Bool(b) => if b { "True" } else { "False" }
+        .Int(v) => "${v}"
+        .Float(v) => if v.is_nan() { "nan" } else if v.is_infinite() { if v > 0.0 { "inf" } else { "-inf" } } else { pyfmt.float_repr(v) }
+        .Str(s) => repr_str(s)
+        .Arr(items) => {
+            let parts: Vec<str> = [repr(v) for v in items]
+            "[${text.join(parts, ", ")}]"
+        }
+        .Obj(items) => {
+            let parts: Vec<str> = ["${repr_str(k)}: ${repr(v)}" for (k, v) in items]
+            "{${text.join(parts, ", ")}}"
+        }
+    }
+}
+
+/// `str(value)`.
+pub fn str_of(value: json.Json) -> str { match value { .Str(s) => s.clone(), other => repr(other) } }
+
+pub fn finite(value: json.Json) -> bool {
+    match value {
+        .Float(v) => v.is_finite()
+        .Arr(items) => {
+            for item in items { if !finite(item) { return false } }
+            true
+        }
+        .Obj(items) => {
+            for (_, item) in items { if !finite(item) { return false } }
+            true
+        }
+        _ => true
+    }
+}
+
+/// `json.dumps(value, ensure_ascii=False, separators=(",", ":"))`, how httpx writes a JSON body.
+pub fn body_json(value: json.Json) -> str {
+    let out = ""
+    write(value, mut out)
+    out
+}
+
+priv fn write_text(text_: str, mut out: str) {
+    out.push("\"")
+    for c in text_.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            8 => out.push("\\b")
+            12 => out.push("\\f")
+            c if c < 32 => out.push("\\u${text.hex(c.to_u64(), 4)}")
+            c => out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+}
+
+priv fn write(value: json.Json, mut out: str) {
+    match value {
+        .Str(s) => write_text(s, mut out)
+        .Arr(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                write(items[i], mut out)
+            }
+            out.push("]")
+        }
+        .Obj(items) => {
+            out.push("{")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                write_text(items[i].0, mut out)
+                out.push(":")
+                write(items[i].1, mut out)
+            }
+            out.push("}")
+        }
+        other => out.push(other.dumps())
+    }
+}
+
+priv fn hex(c: u8) -> bool { std.text.is_ascii_hexdigit(c) }
+
+/// Whether every character is a lowercase hexadecimal digit, and there are `count` of them.
+pub fn is_hex(text_: str, count: u64) -> bool {
+    text_.len() == count && seq.all(text.bytes(text_), { c => hex(c) && !std.text.is_ascii_upper(c) })
+}
+
+/// Letters, digits and the listed characters only, from `low` to `high` of them.
+pub fn made_of(text_: str, extra: str, low: u64, high: u64) -> bool {
+    let n = text_.len()
+    n >= low && n <= high && {
+        let whole = true
+        for c in text_.chars() {
+            if !(text.is_ascii_alnum(c) || extra.contains(text.of_char(c))) {
+                whole = false
+                break
+            }
+        }
+        whole
+    }
+}
+
+/// A value read from a file or a response, or null.
+pub fn field(value: json.Json, key: str, null: json.Json = .Null) -> view json.Json from { value, null } { value.at(key, null) }
+
+/// `value.get(key) == text`.
+pub fn is_(value: json.Json, key: str, text_: str) -> bool { text.is(field(value, key).str(), text_) }
+
+pub fn env(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) { .Some(v.clone()) } else { .None }
+}
+
+/// `os.environ.get(name) or None`.
+pub fn env_set(name: str) -> Option<str> needs { std.sys.Env } {
+    match env(name) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+}

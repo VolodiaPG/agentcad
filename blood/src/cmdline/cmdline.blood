@@ -1,0 +1,209 @@
+// Command lines, parsed from data/texts/cli.json as Click parses them.
+//
+// `parse` accepts only what it is sure about. For every other line it returns `Parsed::Defer`, and the Python CLI,
+// which words the usage errors, takes over.
+namespace cmdline
+
+pub fn spec() -> json.Json { seq.sure(json.parse(texts.commands()).ok()) }
+
+/// The values of one command's parameters, by Python name.
+pub struct Args {
+    values: Vec<(str, json.Json)>,
+    given: Vec<str>,
+}
+
+pub fn Args.get(args: Args, name: str, null: json.Json = .Null) -> view json.Json from { args, null } {
+    for pair in args.values { if pair.0 == name { return pair.1 } }
+    null
+}
+
+pub fn Args.str(args: Args, name: str) -> Option<view str> from { args } {
+    for at in 0..args.values.len() { if args.values[at].0 == name { return args.values[at].1.str() } }
+    .None
+}
+
+pub fn Args.flag(args: Args, name: str) -> bool { args.get(name).bool() ?? false }
+
+pub fn Args.int(args: Args, name: str) -> Option<i64> { args.get(name).int() }
+
+pub fn Args.num(args: Args, name: str) -> Option<f64> { args.get(name).num() }
+
+pub fn Args.list(args: Args, name: str) -> Vec<str> { [found for v in args.get(name).items() if v.str().cloned() is .Some(found)] }
+
+/// Whether the option was on the command line, rather than a default.
+pub fn Args.given(args: Args, name: str) -> bool { seq.any(args.given, { g => g == name }) }
+
+pub enum Parsed {
+    /// The command's path without the program's name, and the arguments of each level.
+    Run { path: Vec<str>, levels: Vec<Args> },
+    Help { path: Vec<str>, text: str },
+    Defer,
+}
+
+priv fn matches(param: json.Json, key: str, word: str) -> bool {
+    if param.get(key) is .Some(v) { seq.any(v.items(), { o => text.is(o.str(), word) }) } else { false }
+}
+
+priv fn convert(param: json.Json, word: str) -> Option<json.Json> needs { std.sys.Fs } {
+    match param.str_at("type") ?? "text" {
+        "text" | "path" => {
+            // A path type that asks for an existing file has its own error text.
+            if param.has("exists") && !files.exists(word) { return .None }
+            .Some(.Str(text.copy(word)))
+        }
+        "int" => {
+            let v = text.int(word.trim_view())?
+            in_range(param, v.to_f64())?
+            .Some(.Int(v))
+        }
+        "float" => {
+            let v = text.float(word.trim_view())?
+            if !v.is_finite() { return .None }
+            in_range(param, v)?
+            .Some(.Float(v))
+        }
+        "choice" => {
+            let known = if param.get("choices") is .Some(c) { seq.any(c.items(), { o => text.is(o.str(), word) }) } else { false }
+            if known { .Some(.Str(text.copy(word))) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn in_range(param: json.Json, v: f64) -> Option<()> {
+    if param.num_at("min") is .Some(low) { if v < low || (in_range_open(param, "min_open") && v == low) { return .None } }
+    if param.num_at("max") is .Some(high) {
+        if v > high || (in_range_open(param, "max_open") && v == high) { return .None }
+    }
+    .Some(())
+}
+
+priv fn in_range_open(param: json.Json, key: str) -> bool { param.bool_at(key) ?? false }
+
+pub fn parse(spec: json.Json, argv: [str]) -> Parsed needs { std.sys.Env, std.sys.Fs } {
+    let path: Vec<str> = []
+    let levels: Vec<Args> = []
+    let command: view json.Json = spec
+    let rest = argv.to_vec()
+    loop {
+        let group = command.get("commands")
+        let (args, words, help): (Args, Vec<str>, bool) = match level(command, rest, group.is_some()) { .Some(x) => x, .None => return Parsed.Defer }
+        if help { return Parsed.Help { path, text: (command.str_at("help") ?? "").to_owned() } }
+        levels.push(args)
+        let .Some(commands) = group else { return Parsed.Run { path, levels } }
+        if words.is_empty() { return Parsed.Defer }
+        let .Some(next) = subcommand(commands, words[0]) else { return Parsed.Defer }
+        command = next
+        path.push(words[0].clone())
+        rest = words[1..].to_vec()
+    }
+}
+
+/// One command's own parameters, the words left for a subcommand, and whether help was asked for.
+priv fn level(command: json.Json, argv: [str], group: bool) -> Option<(Args, Vec<str>, bool)> needs { std.sys.Env, std.sys.Fs } {
+    let params = command.get("params")?.items()
+    let args = Args { values: [], given: [] }
+    for p in params {
+        let name = p.get("name")?.str()?
+        let many = (p.bool_at("multiple") ?? false) || seq.is(p.int_at("nargs"), -1)
+        args.values.push((name.to_owned(), if many { .Arr([]) } else { p.at("default").to_owned() }))
+    }
+    let words: Vec<str> = []
+    let help = false
+    let i: u64 = 0
+    while i < argv.len() {
+        let word = argv[i]
+        i += 1
+        if word == "--" {
+            for w in argv[i..] { words.push(w.clone()) }
+            break
+        }
+        if !word.starts_with("-") || word == "-" {
+            words.push(word.clone())
+            if group {
+                for w in argv[i..] { words.push(w.clone()) }
+                break
+            }
+            continue
+        }
+        // Click reads the whole line first, so an unknown option after `--help` is still an error.
+        if word == "--help" {
+            help = true
+            continue
+        }
+        if !word.starts_with("--") { return .None }
+        let (name, attached): (str, Option<str>) = match text.split_once(word, "=") {
+            .Some((n, v)) => (n, .Some(v.clone()))
+            .None => (word.clone(), .None)
+        }
+        let p = seq.find(params, { p => matches(p, "opts", name) || matches(p, "off", name) })?
+        let key = p.get("name")?.str()?.to_owned()
+        let value = if p.bool_at("flag") ?? false {
+            if attached.is_some() { return .None }
+            json.Json.Bool(!matches(p, "off", name))
+        } else {
+            if !seq.is(p.int_at("nargs"), 1) { return .None }
+            let word = match move attached {
+                .Some(v) => v
+                .None => {
+                    let v = seq.get(argv, i)?
+                    if v.starts_with("--") { return .None }
+                    i += 1
+                    v.to_owned()
+                }
+            }
+            convert(p, word)?
+        }
+        store(mut args, p, key, value)
+    }
+    if help { return .Some((args, words, true)) }
+    for p in params {
+        let key = p.get("name")?.str()?.to_owned()
+        if args.given(key) { continue }
+        let .Some(variable) = p.str_at("envvar") else { continue }
+        let value = match std.sys.Env.var(variable.to_owned()) { .Some(v) if !v.is_empty() => convert(p, v)?, _ => continue }
+        change(mut args, key) { mut slot => slot = value.clone() }
+    }
+    if !group {
+        let positions: Vec<view json.Json> = [seq.lent(p) for p in params if seq.is(p.bool_at("option"), false)]
+        let at: u64 = 0
+        for p in positions {
+            let key = p.get("name")?.str()?.to_owned()
+            if seq.is(p.int_at("nargs"), -1) {
+                while at < words.len() {
+                    let v = convert(p, words[at])?
+                    change(mut args, key) { mut slot => slot.push(v.clone()) }
+                    at += 1
+                }
+            } else if at < words.len() {
+                let v = convert(p, words[at])?
+                store(mut args, p, key, v)
+                at += 1
+            }
+        }
+        if at < words.len() { return .None }
+        words.clear()
+    }
+    for p in params {
+        let key = p.get("name")?.str()?
+        if seq.is(p.bool_at("required"), true) && !args.given(key.to_owned()) && args.get(key).items().is_empty() { return .None }
+    }
+    .Some((args, words, false))
+}
+
+priv fn store(mut args: Args, param: json.Json, key: str, move value: json.Json) {
+    let many = param.bool_at("multiple") ?? false
+    change(mut args, key) { mut slot => if many { slot.push(value.clone()) } else { slot = value.clone() } }
+    if !args.given(key) { args.given.push(text.copy(key)) }
+}
+
+/// Changes the value of an option, if the command has that option.
+priv fn change(mut args: Args, key: str, edit: |mut json.Json| -> ()) {
+    for at in 0..args.values.len() { if args.values[at].0 == key { edit(mut args.values[at].1) } }
+}
+
+/// The command of this name in a group's list.
+priv fn subcommand(commands: json.Json, name: str) -> Option<view json.Json> from { commands } {
+    if commands is .Arr(items) { for c in items { if text.is(c.str_at("name"), name) { return .Some(c) } } }
+    .None
+}

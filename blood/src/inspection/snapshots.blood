@@ -1,0 +1,230 @@
+// inspection_snapshots.py: bounded storage for complete inspection responses.
+namespace inspection.snapshots
+
+priv const UNAVAILABLE: str = "response_snapshot_unavailable"
+
+priv const EXPIRED: str = "response_snapshot_expired"
+
+priv const LIMIT: str = "response_snapshot_resource_limit"
+
+priv fn unavailable(move message: str) -> inspection.Failure { inspection.Failure.of("SnapshotUnavailable", message, UNAVAILABLE) }
+
+priv fn over(move message: str) -> inspection.Failure { inspection.Failure.of("SnapshotResourceLimit", message, LIMIT) }
+
+priv fn is_id(text_: str) -> bool {
+    if text.strip_prefix(text_, "delivery_") is .Some(h) { inspection.util.is_hex(h, 64) } else { false }
+}
+
+priv struct Entry {
+    created: f64,
+    name: str,
+    path: str,
+    size: i64,
+    expires: f64,
+}
+
+pub struct SnapshotStore {
+    directory: str,
+    max_age: i64,
+    max_bytes: i64,
+}
+
+priv fn utc(value: f64) -> str fails { inspection.Failure } {
+    match inspection.util.utc(value) { .Some(v) => v, .None => fail unavailable("Snapshot max_age_seconds produces an unsupported expiry timestamp.") }
+}
+
+pub fn SnapshotStore.new(layout: project.layout.Layout) -> SnapshotStore needs { std.sys.Fs } fails { inspection.Failure } {
+    let directory = layout.artifact_path(".agentcad/inspection_delivery") catch { e => fail inspection.Failure.from_fault(e) }
+    let (max_age, max_bytes) = match inspection.limits.retention(layout.project_root, "snapshots", 30 * 24 * 60 * 60, 64 * 1024 * 1024) { .Ok(v) => v, .Err(e) => fail unavailable(e) }
+    SnapshotStore { directory, max_age, max_bytes }
+}
+
+priv fn SnapshotStore.transaction(snapshot_store: SnapshotStore) -> host.Lock needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    inspection.util.mkdirs(snapshot_store.directory)?
+    let lock = paths.join(snapshot_store.directory, "retention.lock")
+    if inspection.util.is_link(lock) { fail unavailable("Snapshot retention lock must not be a symlink.") }
+    let held = match inspection.util.locked(lock, inspection.util.LOCK_WAIT_MS)? { .Some(v) => v, .None => fail over("Snapshot storage is busy; retry this read or delivery.") }
+    match (try snapshot_store.sweep()) {
+        .Ok(_) => held
+        .Err(e) => {
+            host.Lock.release(move held)
+            fail e
+        }
+    }
+}
+
+/// Removes what an interrupted write left behind.
+priv fn SnapshotStore.sweep(snapshot_store: SnapshotStore) needs { std.sys.Fs } fails { inspection.Failure } {
+    for name in move inspection.util.names(snapshot_store.directory) {
+        let left = if (if text.strip_prefix(name, ".delivery_") is .Some(r) && text.strip_suffix(r, ".tmp") is .Some(r) { text.split_once(r, ".json.") } else { Option<(str, str)>.None }) is .Some((id, token)) { inspection.util.is_hex(id, 64) && !token.is_empty() && !token.contains(".") } else { false }
+        if left {
+            let path = paths.join(snapshot_store.directory, name)
+            std.sys.Fs.remove(path) catch { e => fail inspection.util.io(e, path) }
+        }
+    }
+}
+
+priv fn SnapshotStore.timing(snapshot_store: SnapshotStore, body: json.Json, modified: f64) -> (f64, f64) fails { inspection.Failure } {
+    if !body.is_obj() { fail timing_bad() }
+    let none = json.obj([])
+    let timing: view json.Json = body.get("snapshot_retention") ?? none
+    if !timing.is_obj() { fail timing_bad() }
+    let created = match timing.get("created_at") {
+        .Some(v) => match timing_number(v) { .Some(v) => v, .None => fail timing_bad() }
+        .None => modified
+    }
+    if !created.is_finite() { fail timing_bad() }
+    let expires = match timing.get("expires_at") {
+        .Some(v) => match timing_number(v) { .Some(v) => v, .None => fail timing_bad() }
+        .None => created + snapshot_store.max_age.to_f64()
+    }
+    if !expires.is_finite() || expires < created { fail timing_bad() }
+    (created, expires.min(created + snapshot_store.max_age.to_f64()))
+}
+
+priv fn timing_bad() -> inspection.Failure { unavailable("Invalid snapshot retention evidence.") }
+
+priv fn timing_number(v: json.Json) -> Option<f64> {
+    match v {
+        .Int(_) | .Float(_) => if v.num() is .Some(n) && n.is_finite() { .Some(n) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn SnapshotStore.entries(snapshot_store: SnapshotStore) -> Vec<Entry> needs { std.sys.Fs } fails { inspection.Failure } {
+    let out: Vec<Entry> = []
+    for name in move inspection.util.names(snapshot_store.directory) {
+        if (!(if text.strip_suffix(name, ".json") is .Some(value) { is_id(value) } else { false })) { continue }
+        let path = paths.join(snapshot_store.directory, name)
+        if inspection.util.is_link(path) || !files.is_file(path) { fail unavailable("Snapshot must be a regular file: ${path.clone()}") }
+        let (time, size) = inspection.util.modified(path)?
+        let body: Option<json.Json> = if size <= snapshot_store.max_bytes {
+            if (try files.read_text(path)).ok() is .Some(t) { json.parse(t).ok() } else { .None }
+        } else { .Some(json.obj([])) }
+        let (created, expires): (f64, f64) = match (if body is .Some(b) {
+            Option<Result<(f64, f64), inspection.Failure>>.Some((try snapshot_store.timing(b, time)))
+        } else { Option<Result<(f64, f64), inspection.Failure>>.None }) {
+            .Some(.Ok(t)) => t
+            _ => (time, time + snapshot_store.max_age.to_f64())
+        }
+        out.push(Entry { created, name, path, size, expires })
+    }
+    out.sort_by { a, b => seq.order(a.created, b.created).then_with { => a.name.cmp(b.name) } }
+    out
+}
+
+priv fn SnapshotStore.prune(snapshot_store: SnapshotStore, move entries: Vec<Entry>, now: f64, reserve: i64, keep: Option<view str>) needs { std.sys.Fs } fails { inspection.Failure } {
+    let remaining: Vec<Entry> = []
+    for entry in move entries {
+        if entry.expires <= now && !prune_kept(keep, entry) { prune_remove(entry)? } else { remaining.push(entry) }
+    }
+    let size = {
+        let total: i64 = 0
+        for e in remaining { total += e.size }
+        total
+    } + reserve
+    if (reserve > snapshot_store.max_bytes || {
+        let total: i64 = 0
+        for e in remaining { if prune_kept(keep, e) { total += e.size } }
+        total
+    } + reserve > snapshot_store.max_bytes) {
+        fail over(
+            "Snapshot exceeds the ${snapshot_store.max_bytes}-byte response snapshot quota. Increase inspection.snapshots.max_bytes.",
+        )
+    }
+    for entry in remaining {
+        if size <= snapshot_store.max_bytes { break }
+        if !prune_kept(keep, entry) {
+            prune_remove(entry)?
+            size -= entry.size
+        }
+    }
+}
+
+priv fn prune_kept(keep: Option<view str>, e: Entry) -> bool { seq.is(keep, e.path) }
+
+priv fn prune_remove(e: Entry) needs { std.sys.Fs } fails { inspection.Failure } { std.sys.Fs.remove(e.path) catch { why => fail inspection.util.io(why, e.path) } }
+
+/// (body, reference, expiry)
+priv fn SnapshotStore.load(snapshot_store: SnapshotStore, path: str) -> (json.Json, json.Json, f64) needs { std.sys.Fs } fails { inspection.Failure } {
+    if inspection.util.is_link(path) { fail unavailable("Snapshot must not be a symlink.") }
+    if !files.exists(path) { fail load_missing() }
+    let (_, size) = inspection.util.modified(path)?
+    if size > snapshot_store.max_bytes {
+        fail over(
+            "Snapshot exceeds the ${snapshot_store.max_bytes}-byte response snapshot quota. Increase inspection.snapshots.max_bytes before reading.",
+        )
+    }
+    let raw = files.read(path) catch { e => fail inspection.util.io(e, path) }
+    let body = match (if text.utf8(raw) is .Some(t) { json.parse(t).ok() } else { Option<json.Json>.None }) { .Some(v) => v, .None => fail load_damaged() }
+    if !body.is_obj() { fail load_damaged() }
+    let stem = if paths.stem(path) is .Some(s) { s.to_owned() } else { "" }
+    let id = body.remove("id")
+    if (!text.is(if id is .Some(i) { i.str().cloned() } else { .None }, stem.clone())
+        || "delivery_${geom_manifest.digest(body)}" != stem || !seq.is(body.num_at("schema_version"), 1.0)) { fail load_damaged() }
+    let (_, expires) = snapshot_store.timing(body, inspection.util.modified(path)?.0)?
+    let retention = json.obj([
+        ("scope", .Str("response_snapshot")),
+        ("state", .Str("retained")),
+        ("expires_at", .Str(utc(expires)?)),
+        ("may_evict_earlier", .Bool(true)),
+        ("max_age_seconds", .Int(snapshot_store.max_age)),
+        ("max_bytes", .Int(snapshot_store.max_bytes)),
+    ])
+    let reference = json.obj([
+        ("id", .Str(stem)),
+        ("path", .Str(text.copy(path))),
+        ("sha256", .Str(geom_base.sha256(raw))),
+        ("retention", retention),
+    ])
+    (body, reference, expires)
+}
+
+priv fn load_missing() -> inspection.Failure {
+    unavailable(
+        "Response snapshot is missing or evicted. Request a fresh report for new evidence; the historical response cannot be regenerated.",
+    )
+}
+
+priv fn load_damaged() -> inspection.Failure { unavailable("Response snapshot integrity check failed.") }
+
+pub fn SnapshotStore.publish(snapshot_store: SnapshotStore, move body: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let now = inspection.util.now()
+    let _ = utc(now + snapshot_store.max_age.to_f64())?
+    body.set("snapshot_retention", json.obj([("created_at", .Float(now)), ("expires_at", .Float((now + snapshot_store.max_age.to_f64())))]))
+    let id = "delivery_${geom_manifest.digest(body)}"
+    let path = paths.join(snapshot_store.directory, "${id}.json")
+    let document = json.obj([("id", .Str(id))])
+    document.update(body)
+    let size = inspection.util.json_size(document)
+    if size > snapshot_store.max_bytes {
+        fail over(
+            "Snapshot needs ${size} bytes, above the ${snapshot_store.max_bytes}-byte response snapshot quota. Increase inspection.snapshots.max_bytes.",
+        )
+    }
+    let _held = snapshot_store.transaction()?
+    defer host.Lock.release(move _held)
+    let there = files.exists(path)
+    snapshot_store.prune(snapshot_store.entries()?, now, if there { 0 } else { size }, if there { .Some(path) } else { .None })?
+    if !files.exists(path) { inspection.util.write_json(path, document)? }
+    snapshot_store.load(path)?.1
+}
+
+pub fn SnapshotStore.read(snapshot_store: SnapshotStore, id: str) -> (json.Json, json.Json) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    if !is_id(id) { fail unavailable("Use the delivery snapshot ID returned by import or inspection.") }
+    let path = paths.join(snapshot_store.directory, "${id}.json")
+    let _held = snapshot_store.transaction()?
+    defer host.Lock.release(move _held)
+    let (body, reference, expires) = snapshot_store.load(path)?
+    let now = inspection.util.now()
+    if expires <= now {
+        std.sys.Fs.remove(path) catch { e => fail inspection.util.io(e, path) }
+        fail inspection.Failure.of(
+            "SnapshotExpired",
+            "Response snapshot expired. Request a fresh report for new evidence; the historical response cannot be regenerated.",
+            EXPIRED,
+        )
+    }
+    snapshot_store.prune(snapshot_store.entries()?, now, 0, .Some(path))?
+    (body, reference)
+}

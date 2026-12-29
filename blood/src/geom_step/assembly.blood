@@ -1,0 +1,102 @@
+// step_assembly.py: names, references, placements and geometry from STEP, without flattening the parts.
+namespace geom_step.assembly
+
+/// `StepAssembly`. `definitions` and `occurrences` have the field names of the Python data classes.
+pub struct Assembly {
+    shape: geom_base.Shape,
+    definitions: Vec<json.Json>,
+    definition_shapes: Vec<geom_base.Shape>,
+    occurrences: Vec<json.Json>,
+    source_length_units: Vec<str>,
+    hierarchy_status: str,
+}
+
+/// A label with a name that a person probably didn't write.
+priv fn name_status(name: Option<view str>) -> str {
+    let .Some(name) = name else { return "missing" }
+    let reference = if text.strip_prefix(name, "=>[") is .Some(r) && text.strip_suffix(r, "]") is .Some(r) { !r.is_empty() && !r.contains("]") } else { false }
+    let translator = if text.strip_prefix(name, "Open CASCADE STEP translator ") is .Some(r) { !r.contains("\n") } else { false }
+    if reference || translator { "generated_pattern" } else { "document_label" }
+}
+
+/// `read_step_assembly`. The error text is Python's `ValueError`.
+pub fn read(path: str) -> Result<Assembly, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shown = geom_step.posix(path)
+    if !files.is_file(shown) { return .Err("CAD file not found: ${shown}") }
+    let answer = match kernel.call("geom_assembly_read", json.obj([("path", .Str(shown.clone()))])) { .Ok(v) => v, .Err(e) => return .Err(read_fail(path, e)) }
+    if answer.str_at("failure") is .Some(why) { return .Err(read_fail(path, why.to_owned())) }
+    let definitions = {
+        let out: Vec<json.Json> = []
+        for d in geom_base.list(answer, "definitions") {
+            let name = read_field(d, "name")
+            out.push(json.obj([
+                ("source_id", read_field(d, "source_id")),
+                ("name_status", .Str(name_status(name.str()))),
+                ("name", name),
+                ("kind", .Str(if read_assembly(d) { "assembly" } else { "part" })),
+            ]))
+        }
+        out
+    }
+    let rows = geom_base.list(answer, "occurrences")
+    if rows.is_empty() { return .Err(read_fail(path, "file has no addressable assembly roots")) }
+    // A face that two occurrences own can't name either of them.
+    let owners: Map<i64, u64> = Map.new()
+    let shared = Vec.filled(rows.len(), false)
+    for i in 0..rows.len() {
+        for face in geom_base.list(rows[i], "face_ids") {
+            let id = face.int() ?? 0
+            match owners.get_view(id) {
+                .Some(first) => {
+                    let first = first
+                    shared[first] = true
+                    shared[i] = true
+                }
+                .None => owners.insert(id, i)
+            }
+        }
+    }
+    let occurrences = {
+        let out: Vec<json.Json> = []
+        for i in 0..rows.len() {
+            let name = read_field(rows[i], "name")
+            let status = if shared[i] { "shared_topology" } else if read_assembly(rows[i]) { "assembly" } else { "source_exact" }
+            out.push(json.obj([
+                ("source_id", read_field(rows[i], "source_id")),
+                ("definition_id", read_field(rows[i], "definition_id")),
+                ("parent_id", read_field(rows[i], "parent_id")),
+                ("name_status", .Str(name_status(name.str()))),
+                ("name", name),
+                ("placement", read_field(rows[i], "placement")),
+                ("solid_ids", read_field(rows[i], "solid_ids")),
+                ("face_ids", read_field(rows[i], "face_ids")),
+                ("edge_ids", read_field(rows[i], "edge_ids")),
+                ("mapping_status", .Str(status.clone())),
+            ]))
+        }
+        out
+    }
+    let nested = seq.any(definitions, { d => text.is(d.str_at("kind"), "assembly") })
+    .Ok(Assembly {
+        shape: geom_base.Shape { at0: (answer.int_at("shape") ?? 0) },
+        definitions,
+        occurrences,
+        definition_shapes: [geom_base.Shape { at0: (d.int_at("shape") ?? 0) } for d in geom_base.list(answer, "definitions")],
+        source_length_units: [found for u in geom_base.list(answer, "units") if u.str().cloned() is .Some(found)],
+        hierarchy_status: if nested { "assembly_structure" } else { "flat_roots" },
+    })
+}
+
+priv fn read_fail(path: str, move why: str) -> str { "Could not read STEP assembly ${geom_step.name(path)}: ${why}" }
+
+priv fn read_field(row: json.Json, key: str) -> json.Json { row.at(key).to_owned() }
+
+priv fn read_assembly(row: json.Json) -> bool { seq.is(row.bool_at("assembly"), true) }
+
+/// `write_step_assembly`: the retained document, with its names and tree.
+pub fn write(assembly: Assembly, path: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = kernel.call("geom_assembly_write", json.obj([("document", .Int(assembly.shape.at0)), ("path", .Str(text.copy(path)))]))?
+    if !seq.is(answer.bool_at("transfer"), true) { return .Err("STEP assembly transfer did not complete") }
+    if !seq.is(answer.bool_at("write"), true) { return .Err("STEP assembly write did not complete: ${text.copy(path)}") }
+    .Ok(())
+}

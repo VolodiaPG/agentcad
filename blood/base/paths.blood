@@ -1,0 +1,153 @@
+// Paths with `pathlib`'s meaning, and atomic writes.
+namespace paths
+
+pub fn cwd() -> str needs { std.sys.Fs } { (try std.sys.Fs.resolve(".")).unwrap_or("/") }
+
+/// `base / child`: an absolute child replaces the base.
+pub fn join(base: str, child: str) -> str {
+    if child.starts_with("/") || base.is_empty() { return text.copy(child) }
+    if base.ends_with("/") { "$base$child" } else { "$base/$child" }
+}
+
+/// The path without slashes at its end, and without `.` steps at its end.
+priv fn trimmed(path: str) -> view str {
+    let end = path.len()
+    while end > 1 {
+        if path.byte(end - 1) == '/' { end -= 1 } else if path.byte(end - 1) == '.' && path.byte(end - 2) == '/' { end -= 1 } else { break }
+    }
+    path[0..end]
+}
+
+/// The folder that a path is in. The root has none.
+pub fn parent(path: str) -> Option<view str> from { path } {
+    let path: view str = trimmed(path)
+    if path.is_empty() || path == "/" { return .None }
+    match text.rfind(path, "/") {
+        .Some(0) => .Some(path[0..1]),
+        .Some(at) => .Some(trimmed(path[0..at])),
+        .None => .Some(path[0..0]),
+    }
+}
+
+/// The folders above a path, nearest first.
+pub fn parents(path: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let at = path.clone()
+    while parent(at) is .Some(up) {
+        let next = up.to_owned()
+        found.push(next.clone())
+        at = next
+    }
+    found
+}
+
+/// The last step of a path. None for the root and for a path that ends in `..`.
+pub fn name(path: str) -> Option<view str> from { path } {
+    let path: view str = trimmed(path)
+    let start = match text.rfind(path, "/") {
+        .Some(at) => at + 1,
+        .None => 0,
+    }
+    let last: view str = path[start..path.len()]
+    if last.is_empty() || last == ".." || last == "." { .None } else { .Some(last) }
+}
+
+priv fn dot(name: str) -> Option<u64> { if text.rfind(name, ".") is .Some(at) && at > 0 { .Some(at) } else { .None } }
+
+/// The name without its last ending.
+pub fn stem(path: str) -> Option<view str> from { path } {
+    let .Some(name) = name(path) else { return .None }
+    .Some(name[0..dot(name) ?? name.len()])
+}
+
+/// The last ending of the name, without its point.
+pub fn extension(path: str) -> Option<view str> from { path } {
+    let .Some(name) = name(path) else { return .None }
+    let .Some(at) = dot(name) else { return .None }
+    .Some(name[at + 1..name.len()])
+}
+
+/// Another name in the same folder.
+pub fn beside(path: str, name: str) -> str { join(parent(path) ?? "", name) }
+
+/// The path with another ending. An empty one takes the ending away.
+pub fn with_extension(path: str, ending: str) -> str {
+    let .Some(stem) = stem(path) else { return path.clone() }
+    beside(path, if ending.is_empty() { stem.to_owned() } else { "$stem.$ending" })
+}
+
+/// Whether a path is `folder` or lies in it, by whole steps.
+pub fn within(path: str, folder: str) -> bool { below(path, folder).is_some() }
+
+/// The rest of a path in `folder`, or None if it lies elsewhere.
+pub fn below(path: str, folder: str) -> Option<view str> from { path } {
+    let folder: view str = trimmed(folder)
+    if !path.starts_with(folder) { return .None }
+    let rest: view str = path[folder.len()..path.len()]
+    if rest.is_empty() { return .Some(rest) }
+    if folder.ends_with("/") || folder.is_empty() { return .Some(rest) }
+    if rest.starts_with("/") { .Some(text.trim_start_matches(rest, "/")) } else { .None }
+}
+
+/// `Path(p).resolve()`: absolute, with every link followed, also one whose target is missing. Names keep the case
+/// that they were written in.
+pub fn resolve(path: str) -> str needs { std.sys.Fs } {
+    let whole = if path.starts_with("/") { path.clone() } else { join(cwd(), path) }
+    let parts: Vec<str> = []
+    for part in std.text.split_views(whole, "/") { parts.push(part.to_owned()) }
+    parts.reverse()
+    let done = "/"
+    let links = 0u64
+    while parts.try_pop() is .Some(part) {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            done = (parent(done) ?? "/").to_owned()
+            continue
+        }
+        let next = join(done, part)
+        let target: Option<str> = try std.sys.Fs.read_link(next)
+        match move target {
+            .Some(target) if links < 40 => {
+                links += 1
+                if target.starts_with("/") { done = "/" }
+                let pieces = std.text.split_views(target, "/")
+                for back in 0..pieces.len() { parts.push(pieces[pieces.len() - 1 - back].to_owned()) }
+            }
+            _ => done = next,
+        }
+    }
+    done
+}
+
+/// `path.relative_to(root).as_posix()`, or None if it lies elsewhere.
+pub fn relative_to(path: str, root: str) -> Option<str> {
+    if path == root { return .Some(".") }
+    text.strip_prefix(path, if root.ends_with("/") { root.clone() } else { "$root/" }).cloned()
+}
+
+pub fn is_relative_to(path: str, root: str) -> bool { relative_to(path, root).is_some() }
+
+/// `os.path.relpath(path, start)` for two resolved paths.
+pub fn relpath(path: str, start: str) -> str {
+    let a: Vec<view str> = [part.clone() for part in std.text.split_views(path, "/") if !part.is_empty()]
+    let b: Vec<view str> = [part.clone() for part in std.text.split_views(start, "/") if !part.is_empty()]
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    let out: Vec<str> = [".." for _ in same..b.len()]
+    for i in same..a.len() { out.push(a[i].to_owned()) }
+    if out.is_empty() { "." } else { text.join(out, "/") }
+}
+
+/// Writes beside the target, syncs, then renames over it, so a reader sees the old file or the new one.
+pub fn write_atomic(path: str, data: [u8]) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let temporary = beside(path, ".${name(path) ?? ""}.${std.sys.Process.pid()}.tmp")
+    // Private, as the temporary files are that Python renames into place.
+    let result = try replace(path, temporary, data)
+    if result.is_err() { let _ = try std.sys.Fs.remove(temporary) }
+    result?
+}
+
+priv fn replace(path: str, temporary: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    files.write_with(temporary, data, .Truncate, 0o600, true)?
+    std.sys.Fs.rename(temporary, path)?
+}

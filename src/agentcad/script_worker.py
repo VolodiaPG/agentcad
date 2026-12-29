@@ -1,4 +1,4 @@
-"""Run one user script for the native agentcad (rattle/) and hand its geometry over as files.
+"""Run one user script for the native agentcad (blood/) and hand its geometry over as files.
 
 The native program does everything around a script. The script itself needs Python, build123d and the injected
 helpers, so it runs here: in a forked child of the daemon, which has them loaded, or in a fresh process that

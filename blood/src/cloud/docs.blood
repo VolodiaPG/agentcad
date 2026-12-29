@@ -1,0 +1,80 @@
+// cloud_docs.py: the public guides. No account or key is read.
+namespace cloud.docs
+
+priv const MAX_BYTES: u64 = 1024 * 1024
+
+priv fn guide_id(text_: str) -> bool {
+    !text_.is_empty() && seq.all(std.text.split_views(text_, "-"), { part => !part.is_empty()
+        && seq.all(text.bytes(part), { c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) }) })
+}
+
+priv const UNREACHABLE: str = "Could not reach the documentation service. Retry or read https://agentcad.dev/docs/cloud."
+
+priv const UNSUPPORTED: str = "The documentation service returned an unsupported response. Retry or use the website."
+
+priv fn fetch(site: str, page: Option<view str>) -> Result<json.Json, (str, str)> needs { host.C } {
+    if page is .Some(p) {
+        if std.text.char_count(p) > 100 || !guide_id(p) { return .Err(("invalid_guide", "Use a guide ID returned by agentcad cloud docs.")) }
+    }
+    let lost = ("docs_unavailable", UNREACHABLE.clone())
+    let bad = ("invalid_docs_response", UNSUPPORTED.clone())
+    let path = match page { .Some(p) => "/api/docs/cloud/${p}", .None => "/api/docs/cloud" }
+    let request = cloud.http.Request {
+        method: "GET",
+        url: "${site}${path}",
+        body: .None,
+        timeout: 15.0,
+        headers: [("Accept", "application/json"), ("Cache-Control", "no-cache"), ("User-Agent", cloud.client.agent())],
+    }
+    let response = match (try cloud.http.send(request)) { .Ok(v) => v, .Err(_) => return .Err(lost) }
+    defer cloud.http.Response.close(move response)
+    if response.status == 404 {
+        return .Err(("guide_not_found", "Guide not found. Run agentcad cloud docs to list available guides."))
+    }
+    if response.status != 200 {
+        return .Err((
+            "docs_unavailable",
+            "The documentation service is unavailable. Retry or read https://agentcad.dev/docs/cloud.",
+        ))
+    }
+    let raw = match (match (try response.body(MAX_BYTES)) { .Ok(v) => v, .Err(_) => return .Err(lost) }) { .Some(v) => v, .None => return .Err(bad) }
+    let result = match cloud.client.loads(raw) { .Some(v) => v, .None => return .Err(bad) }
+    let valid = result.is_obj()
+        && ((if cloud.python.field(result, "schema_version").num() is .Some(first) { Option<f64>.Some(first) } else { if cloud.python.field(result, "schema_version").bool() is .Some(b) { Option<f64>.Some(if b { 1.0 } else { 0.0 }) } else { Option<f64>.None } }) is .Some(v) && v == 1.0)
+    match page {
+        .Some(p) => valid = valid && text.is(cloud.python.field(result, "id").str(), p)
+            && (if cloud.python.field(result, "content").str() is .Some(c) { !c.trim_view().is_empty() } else { false })
+        .None => valid = valid && cloud.python.field(result, "pages") is .Arr(_) && seq.all(cloud.python.field(result, "pages").items(), { item => item.is_obj()
+            && (if cloud.python.field(item, "id").str() is .Some(i) { std.text.char_count(i) <= 100 && guide_id(i) } else { false }) && seq.all(["title", "url", "availability"], { k => cloud.python.field(item, k).str().is_some() }) })
+    }
+    if valid { .Ok(result) } else { .Err(bad) }
+}
+
+pub fn read(page: Option<view str>) -> json.Json needs { host.C, std.sys.Env } {
+    let chosen = cloud.python.env_set("AGENTCAD_DOCS_URL") ?? cloud.account.DEFAULT_SITE.clone()
+    let outcome: Result<json.Json, (str, str)> = match (try cloud.account.origin(.Str(chosen))) {
+        .Ok(site) => fetch(site, page).map_err { move lost =>
+            let (reason, message) = lost
+            (reason.clone(), message.clone())
+        }
+        .Err(error) => .Err((error.reason, error.message))
+    }
+    match move outcome {
+        .Ok(result) => {
+            result.set("command", .Str("cloud"))
+            result.set("operation", .Str("docs"))
+            result.set("mode", .Str("cloud"))
+            result.set("status", .Str("success"))
+            result
+        }
+        .Err((reason, message)) => json.obj([
+            ("command", .Str("cloud")),
+            ("operation", .Str("docs")),
+            ("mode", .Str("cloud")),
+            ("status", .Str("error")),
+            ("reason", .Str(reason)),
+            ("message", .Str(message)),
+            ("more_at", .Str("https://agentcad.dev/docs/cloud")),
+        ])
+    }
+}

@@ -1,0 +1,746 @@
+// The versioned records of change_contract.py. Every record that leaves here has sorted keys, as Python's
+// `json.loads(_json(record))` returns it.
+namespace changes_core.contract
+
+priv const SCOPE: [str; 3] = ["candidate", "target_id", "policy"]
+
+priv const STATES: [str; 4] = ["pass", "fail", "pending", "unavailable"]
+
+priv fn fields(kind: str) -> Option<(bool, str)> {
+    match kind {
+        "candidate" => .Some((
+            false,
+            "revision_id parent_revision_id inputs model target_policies deliverables promotion_mode model_fingerprint requested_change metadata",
+        ))
+        "target_policy" => .Some((false, "target_id policy_id version checks required_reviews change"))
+        "check_result" => .Some((true, "check_id definition_version definition_sha256 state settings observed evidence actions"))
+        "change_receipt" => .Some((
+            true,
+            "checks validation_state review_states promotion_ready blockers warnings candidate_retained promoted_revision_id artifacts",
+        ))
+        "promotion_request" => .Some((true, "project_id request_key selection_generation promotion_mode expected_promoted_revision_id"))
+        "promotion_receipt" => .Some((
+            true,
+            "project_id request_key request_sha256 promotion_mode lifecycle outcome validation_state promoted_revision_before promoted_revision_after candidate_retained blockers warnings reason_codes operation_diagnostics check_receipt_sha256 review_states verified_artifacts",
+        ))
+        "operation_status" => .Some((true, "project_id request_key request_sha256 promotion_mode lifecycle outcome jobs"))
+        _ => .None
+    }
+}
+
+/// `value.get(name) == other.get(name)`.
+pub fn same_at(a: json.Json, b: json.Json, name: str) -> bool { json.same(a.at(name), b.at(name)) }
+
+pub fn sorted(value: json.Json) -> json.Json {
+    match value {
+        .Obj(items) => {
+            let out: Vec<(str, json.Json)> = [(k.clone(), sorted(v)) for (k, v) in items]
+            out.sort_by { a, b => text.bytes(a.0).cmp(text.bytes(b.0)) }
+            .Obj(out)
+        }
+        .Arr(items) => .Arr([sorted(v) for v in items])
+        other => other.clone()
+    }
+}
+
+priv fn quote_utf8(text_: str, mut out: str) {
+    out.push("\"")
+    // Runs without an escape are copied whole.
+    let bytes = text.bytes(text_)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 32 || b == '"' || b == '\\' {
+            out.push(text_[start..i])
+            match b {
+                '"' => out.push("\\\"")
+                '\\' => out.push("\\\\")
+                '\n' => out.push("\\n")
+                '\r' => out.push("\\r")
+                '\t' => out.push("\\t")
+                8 => out.push("\\b")
+                12 => out.push("\\f")
+                _ => out.push("\\u${text.hex(b.to_u64(), 4)}")
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(text_[start..])
+    out.push("\"")
+}
+
+priv fn write(value: json.Json, mut out: str, without: str) fails { versioning.Error } {
+    match value {
+        .Str(s) => quote_utf8(s, mut out)
+        .Float(v) => {
+            if !v.is_finite() { fail versioning.Error.value("JSON numbers must be finite.") }
+            out.push(pyfmt.float_repr(v))
+        }
+        .Arr(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                write(items[i], mut out, "")?
+            }
+            out.push("]")
+        }
+        .Obj(items) => {
+            let order: Vec<u64> = [i for i in (0..items.len()) if items[i].0 != without]
+            order.sort_by { a, b => text.bytes(items[a].0).cmp(text.bytes(items[b].0)) }
+            out.push("{")
+            for i in 0..order.len() {
+                if i > 0 { out.push(",") }
+                quote_utf8(items[order[i]].0, mut out)
+                out.push(":")
+                write(items[order[i]].1, mut out, "")?
+            }
+            out.push("}")
+        }
+        other => out.push(other.dumps())
+    }
+}
+
+/// The SHA-256 of the sorted, compact UTF-8 JSON (`ensure_ascii=False`).
+pub fn digest(value: json.Json) -> str fails { versioning.Error } {
+    let out = ""
+    write(value, mut out, "")?
+    versioning.sha256_hex(text.bytes(out))
+}
+
+/// The digest of a record without its own `content_sha256`.
+pub fn body_digest(record: json.Json) -> str fails { versioning.Error } {
+    let out = ""
+    write(record, mut out, "content_sha256")?
+    versioning.sha256_hex(text.bytes(out))
+}
+
+priv fn require(condition: bool, message: str) fails { versioning.Error } { if condition {} else { fail versioning.Error.value(message) } }
+
+priv fn text(value: json.Json, field: str) fails { versioning.Error } {
+    require(if value.str() is .Some(s) { !s.trim_view().is_empty() } else { false }, "${field} must be a non-empty string.")?
+}
+
+priv fn integer(value: json.Json, field: str, minimum: i64) fails { versioning.Error } {
+    require(if value.int() is .Some(v) { v >= minimum } else { false }, "${field} must be an integer >= ${minimum}.")?
+}
+
+pub fn is_hex(value: str, size: u64) -> bool {
+    value.len() == size
+        && seq.all(text.bytes(value), { b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+priv fn hash(value: json.Json, field: str) fails { versioning.Error } {
+    require(if value.str() is .Some(s) { is_hex(s, 64) } else { false }, "${field} must be a lowercase SHA-256 digest.")?
+}
+
+priv fn keys_are(value: json.Json, names: str) -> bool {
+    value.is_obj() && value.entries().len() == std.text.split_views(names, " ").len()
+        && seq.all(std.text.split_views(names, " "), { n => value.has(n) })
+}
+
+priv fn policy_reference(value: json.Json) fails { versioning.Error } {
+    require(keys_are(value, "policy_id version sha256"), "Invalid pinned policy reference.")?
+    text(value.at("policy_id"), "policy_id")?
+    integer(value.at("version"), "policy version", 1)?
+    hash(value.at("sha256"), "policy.sha256")?
+}
+
+priv fn candidate_reference(value: json.Json) fails { versioning.Error } {
+    require(keys_are(value, "revision_id model_fingerprint content_sha256"), "Invalid pinned candidate reference.")?
+    text(value.at("revision_id"), "candidate.revision_id")?
+    hash(value.at("model_fingerprint"), "candidate.model_fingerprint")?
+    hash(value.at("content_sha256"), "candidate.content_sha256")?
+}
+
+priv fn operation_snapshot(value: json.Json, observed: bool) fails { versioning.Error } {
+    require(
+        keys_are(value, "candidate policy selection_generation promoted_revision_id"),
+        "Operation context needs candidate, policy, selection generation, and accepted revision.",
+    )?
+    if !value.at("candidate").is_null() || !observed { candidate_reference(value.at("candidate"))? }
+    if !value.at("policy").is_null() || !observed { policy_reference(value.at("policy"))? }
+    integer(value.at("selection_generation"), "operation selection_generation", 0)?
+    if !value.at("promoted_revision_id").is_null() { text(value.at("promoted_revision_id"), "operation promoted_revision_id")? }
+}
+
+priv fn copied(from: json.Json, names: [str]) -> Vec<(str, json.Json)> { [(n.clone(), from.at(n).to_owned()) for n in names] }
+
+priv fn operation_diagnostic(value: json.Json, receipt: json.Json) fails { versioning.Error } {
+    require(
+        keys_are(value, "reason requested observed actions"),
+        "Operation diagnostics need a reason, requested/observed snapshots, and actions.",
+    )?
+    text(value.at("reason"), "operation diagnostic reason")?
+    operation_snapshot(value.at("requested"), false)?
+    operation_snapshot(value.at("observed"), true)?
+    let actions = value.at("actions")
+    require(actions is .Arr(_) && actions.truthy(), "Operation diagnostics need reconciliation actions.")?
+    for action in actions.items() {
+        require(action.is_obj(), "Operation actions must be objects.")?
+        text(action.at("action"), "operation action")?
+    }
+    let requested = value.at("requested")
+    require(
+        same_at(requested, receipt, "candidate") && same_at(requested, receipt, "policy"),
+        "Operation diagnostic identifies a different promotion request.",
+    )?
+    let body = json.Json.Obj(
+        copied(receipt, ["candidate", "policy", "target_id", "project_id", "request_key", "promotion_mode"]),
+    )
+    body.set("schema_version", .Int(1))
+    body.set("kind", .Str("promotion_request"))
+    body.set("selection_generation", requested.at("selection_generation").to_owned())
+    body.set("expected_promoted_revision_id", requested.at("promoted_revision_id").to_owned())
+    require(
+        digest(body)? == (receipt.at("request_sha256").str() ?? ""),
+        "Requested conflict context does not match the original promotion request.",
+    )?
+}
+
+priv fn artifact(item: json.Json) fails { versioning.Error } {
+    require(item.is_obj(), "Each input artifact must be an object.")?
+    for field in ["name", "role", "path"] { text(item.at(field), "artifact.${field}")? }
+    require(
+        match item.at("role").str() ?? "" { "source" | "geometry" | "collision_geometry" | "input" => true, _ => false },
+        "Unknown input artifact role.",
+    )?
+    let path: str = (item.at("path").str() ?? "").to_owned()
+    let drive = seq.is({
+        let found: Option<u32> = .None
+        let at: u64 = 0
+        for inner in path.chars() {
+            if at == 1 {
+                found = .Some(inner)
+                break
+            }
+            at += 1
+        }
+        found
+    }, ':')
+    require(!path.starts_with("/") && !drive && !path.contains("\\")
+        && seq.all(std.text.split(path, "/"), { p => !(p == "" || p == "." || p == "..") }), "Artifact paths must be relative snapshot paths without traversal.")?
+    hash(item.at("sha256"), "artifact.sha256")?
+    integer(item.at("size_bytes"), "artifact.size_bytes", 0)?
+}
+
+priv fn model_fingerprint(model: json.Json, inputs: [json.Json]) -> str fails { versioning.Error } {
+    let identities: Vec<json.Json> = [json.Json.Obj(copied(a, ["name", "role", "sha256", "size_bytes"])) for a in inputs]
+    identities.sort_by { a, b => model_fingerprint_order(a).cmp(model_fingerprint_order(b)) }
+    digest(json.obj([("schema_version", .Int(1)), ("model", model.clone()), ("inputs", .Arr(identities))]))?
+}
+
+priv fn model_fingerprint_order(a: json.Json) -> (str, str) { ((a.at("role").str() ?? "").to_owned(), (a.at("name").str() ?? "").to_owned()) }
+
+priv fn list(value: json.Json) -> bool { value is .Arr(_) }
+
+priv fn unique(items: [str]) -> bool {
+    {
+        let whole = true
+        for i in (0..items.len()) {
+            if !!text.among(items[i], items[..i]) {
+                whole = false
+                break
+            }
+        }
+        whole
+    }
+}
+
+priv fn mode(value: json.Json) -> bool { match value.str() { .Some("automatic") | .Some("staged") => true, _ => false } }
+
+priv fn validation_state(value: json.Json) -> bool {
+    match value.str() { .Some("valid") | .Some("invalid") | .Some("pending") | .Some("unknown") => true, _ => false }
+}
+
+/// `validate_document`: schema and integrity. Returns a detached copy.
+pub fn validate(record: json.Json, expected: Option<view str>) -> json.Json fails { versioning.Error } {
+    check(record, expected)?
+    sorted(record)
+}
+
+/// The checks of `validate` alone.
+pub fn check(record: json.Json, expected: Option<view str>) fails { versioning.Error } {
+    require(record.is_obj(), "A change record must be a JSON object.")?
+    require(seq.is(record.at("schema_version").int(), 1), "Unsupported change-record schema version.")?
+    let kind = (record.at("kind").str() ?? "").to_owned()
+    let (scoped, names): (bool, str) = match fields(kind) {
+        .Some(f) => f
+        .None => fail versioning.Error.value("Unknown change-record kind.")
+    }
+    if expected is .Some(expected) { require(kind == expected, "Expected a ${expected} record.")? }
+    let all: Vec<str> = [item.to_owned() for item in std.text.split_views(names, " ")]
+    if scoped { for n in SCOPE { all.push(n.clone()) } }
+    for n in ["schema_version", "kind", "content_sha256"] { all.push(n.clone()) }
+    require(
+        record.entries().len() == all.len() && seq.all(all, { n => record.has(n) }),
+        "Record fields do not match its schema; use the documented fields and schema version.",
+    )?
+    require(
+        text.is(record.at("content_sha256").str(), body_digest(record)?),
+        "Record integrity check failed; use the original snapshot.",
+    )?
+    if kind != "candidate" && kind != "target_policy" {
+        text(record.at("target_id"), "target_id")?
+        candidate_reference(record.at("candidate"))?
+        policy_reference(record.at("policy"))?
+    }
+    if record.has("promotion_mode") {
+        require(mode(record.at("promotion_mode")), "promotion_mode must be automatic or staged.")?
+    }
+    for field in ["project_id", "request_key"] { if record.has(field) { text(record.at(field), field)? } }
+    for field in ["request_sha256", "check_receipt_sha256"] { if record.has(field) { hash(record.at(field), field)? } }
+    for field in ["blockers", "warnings", "reason_codes", "verified_artifacts"] { if record.has(field) { require(list(record.at(field)), "${field} must be a list.")? } }
+    if record.has("validation_state") { require(validation_state(record.at("validation_state")), "Unknown validation state.")? }
+    if record.has("review_states") { require(record.at("review_states").is_obj(), "review_states must be an object.")? }
+    for field in [
+        "promoted_revision_id",
+        "expected_promoted_revision_id",
+        "promoted_revision_before",
+        "promoted_revision_after",
+    ] { if record.has(field) && !record.at(field).is_null() { text(record.at(field), field)? } }
+    match kind {
+        "candidate" => {
+            text(record.at("revision_id"), "revision_id")?
+            let parent = record.at("parent_revision_id")
+            if !parent.is_null() {
+                text(parent, "parent_revision_id")?
+                require(!json.same(parent, record.at("revision_id")), "A revision cannot be its own parent.")?
+            }
+            require(mode(record.at("promotion_mode")), "promotion_mode must be automatic or staged.")?
+            require(record.at("model").is_obj(), "model must be a JSON object.")?
+            require(record.at("metadata").is_obj(), "metadata must be a JSON object.")?
+            require(record.at("requested_change").str().is_some(), "requested_change must be a string.")?
+            let policies = record.at("target_policies")
+            require(policies.is_obj() && policies.truthy(), "Candidate must pin named target policies.")?
+            for (target, reference) in policies.entries() {
+                text(.Str(target.clone()), "target_id")?
+                policy_reference(reference)?
+            }
+            require(list(record.at("inputs")), "inputs must be a list of pinned artifacts.")?
+            let inputs = record.at("inputs").items()
+            for i in 0..inputs.len() {
+                artifact(inputs[i])?
+                for other in inputs[..i] {
+                    if same_at(other, inputs[i], "path")
+                        && !(same_at(other, inputs[i], "sha256") && same_at(other, inputs[i], "size_bytes")) {
+                        fail versioning.Error.value(
+                            "Snapshot path ${versioning.py_repr(inputs[i].at("path"))} declares conflicting content hashes or sizes.",
+                        )
+                    }
+                }
+            }
+            let deliverables = record.at("deliverables")
+            require(deliverables.is_obj() && deliverables.entries().len() == policies.entries().len()
+                && seq.all(policies.entries(), { pair => deliverables.has(pair.0) }), "Declare deliverables for each pinned target.")?
+            for (_, artifacts) in deliverables.entries() {
+                require(list(artifacts), "Target deliverables must be lists of pinned artifacts.")?
+                for item in artifacts.items() {
+                    artifact(item)?
+                    require(
+                        seq.any(inputs, { a => json.same(a, item) }),
+                        "Deliverables must reference exact artifacts available in the snapshot.",
+                    )?
+                }
+            }
+            let names: Vec<str> = ["${versioning.py_repr(a.at("role"))}\n${versioning.py_repr(a.at("name"))}" for a in inputs]
+            require(unique(names), "Input role/name pairs must be unique.")?
+            require(
+                text.is(record.at("model_fingerprint").str(), model_fingerprint(record.at("model"), inputs)?),
+                "Model fingerprint does not match its pinned inputs.",
+            )?
+        }
+        "target_policy" => {
+            text(record.at("target_id"), "target_id")?
+            text(record.at("policy_id"), "policy_id")?
+            integer(record.at("version"), "policy version", 1)?
+            require(list(record.at("checks")) && record.at("checks").truthy(), "A policy needs explicit check definitions.")?
+            let ids: Vec<str> = []
+            for spec in record.at("checks").items() {
+                require(spec.is_obj(), "Each check definition must be an object.")?
+                text(spec.at("check_id"), "check_id")?
+                ids.push((spec.at("check_id").str() ?? "").to_owned())
+                integer(spec.at("definition_version"), "definition_version", 1)?
+                require(spec.at("settings").is_obj(), "Check settings must be an object.")?
+                for flag in ["require_completion", "blocks_on_failure"] { require(spec.at(flag).bool().is_some(), "${flag} must be a boolean.")? }
+                require(
+                    !spec.at("blocks_on_failure").truthy() || spec.at("require_completion").truthy(),
+                    "Blocking checks must require completion.",
+                )?
+            }
+            require(unique(ids), "Policy check IDs must be unique.")?
+            require(list(record.at("required_reviews")), "required_reviews must be a list.")?
+            let reviews_: Vec<str> = []
+            for id in record.at("required_reviews").items() {
+                text(id, "review ID")?
+                reviews_.push((id.str() ?? "").to_owned())
+            }
+            require(unique(reviews_), "Required review IDs must be unique.")?
+            let change = record.at("change")
+            if seq.is(record.at("version").int(), 1) { require(change.is_null(), "An initial policy has no predecessor.")? } else {
+                require(
+                    keys_are(change, "previous_policy actor rationale requirements_diff"),
+                    "A successor policy needs its predecessor, actor, rationale, and requirement diff.",
+                )?
+                let previous = change.at("previous_policy")
+                policy_reference(previous)?
+                require(same_at(previous, record, "policy_id")
+                    && (if previous.at("version").int() is .Some(v) { num.checked_add(v, 1) } else { Option<i64>.None }) == record.at("version").int(), "A successor must follow the preceding version of the same policy.")?
+                text(change.at("actor"), "policy change actor")?
+                text(change.at("rationale"), "policy change rationale")?
+                let diff = change.at("requirements_diff")
+                require(keys_are(diff, "checks required_reviews"), "Invalid requirement diff.")?
+                for key in ["checks", "required_reviews"] {
+                    let part = diff.at(key)
+                    require(
+                        keys_are(part, "before after") && list(part.at("before")) && json.same(part.at("after"), record.at(key)),
+                        "Requirement diff must identify the actual before/after requirements.",
+                    )?
+                }
+            }
+        }
+        "check_result" => {
+            require(seq.any(STATES, { s => text.is(record.at("state").str(), s) }), "Unknown check state.")?
+            text(record.at("check_id"), "check_id")?
+            integer(record.at("definition_version"), "definition_version", 1)?
+            hash(record.at("definition_sha256"), "definition_sha256")?
+            require(record.at("settings").is_obj(), "Check settings must be an object.")?
+            require(list(record.at("evidence")) && list(record.at("actions")), "Check evidence and actions must be lists.")?
+            require(
+                seq.all(seq.joined([seq.lent(item) for item in record.at("evidence").items()], [seq.lent(item) for item in record.at("actions").items()]), { v => v.is_obj() }),
+                "Evidence and action references must be objects.",
+            )?
+        }
+        "change_receipt" => {
+            require(validation_state(record.at("validation_state")), "Unknown validation state.")?
+            require(record.at("promotion_ready").bool().is_some(), "promotion_ready must be a boolean.")?
+            require(list(record.at("blockers")) && list(record.at("warnings")), "Blockers and warnings must be lists.")?
+            let ready = record.at("promotion_ready").truthy()
+            require(ready == !record.at("blockers").truthy(), "Promotion readiness disagrees with its blockers.")?
+            require(
+                !ready || text.is(record.at("validation_state").str(), "valid"),
+                "An unsatisfied model cannot be ready for promotion.",
+            )?
+            require(list(record.at("checks")) && record.at("review_states").is_obj(), "Invalid check or review evidence.")?
+            for checked in record.at("checks").items() {
+                check(checked, .Some("check_result"))?
+                require(seq.all(SCOPE, { k => same_at(record, checked, k) }), "Nested check evidence has a different scope.")?
+            }
+            require(seq.is(record.at("candidate_retained").bool(), true), "Attempts remain retained regardless of validation.")?
+            require(list(record.at("artifacts")), "artifacts must be a list.")?
+            for item in record.at("artifacts").items() { artifact(item)? }
+        }
+        "promotion_request" => {
+            for field in ["project_id", "request_key", "target_id"] { text(record.at(field), field)? }
+            integer(record.at("selection_generation"), "selection_generation", 0)?
+        }
+        "operation_status" => {
+            require(
+                match record.at("lifecycle").str() { .Some("pending") | .Some("running") => true, _ => false },
+                "In-progress lifecycle must be pending or running.",
+            )?
+            require(record.at("outcome").is_null(), "An in-progress operation has no terminal outcome.")?
+            require(list(record.at("jobs")), "jobs must be a list.")?
+        }
+        _ => {
+            require(list(record.at("operation_diagnostics")), "operation_diagnostics must be a list.")?
+            for diagnostic in record.at("operation_diagnostics").items() { operation_diagnostic(diagnostic, record)? }
+            for reason in record.at("reason_codes").items() { text(reason, "operation reason code")? }
+            require(
+                match record.at("outcome").str() { .Some("promoted") | .Some("not_promoted") => true, _ => false },
+                "Unknown terminal promotion outcome.",
+            )?
+            require(text.is(record.at("lifecycle").str(), "completed"), "A terminal receipt must have completed lifecycle.")?
+            require(seq.is(record.at("candidate_retained").bool(), true), "Promotion must retain the candidate.")?
+            for item in record.at("verified_artifacts").items() { artifact(item)? }
+            if text.is(record.at("outcome").str(), "promoted") {
+                require(
+                    !record.at("operation_diagnostics").truthy(),
+                    "A successful promotion cannot contain operation failure diagnostics.",
+                )?
+                require(record.at("verified_artifacts").truthy(), "A promoted target must identify its deliverable artifacts.")?
+                require(
+                    text.is(record.at("validation_state").str(), "valid") && !record.at("blockers").truthy(),
+                    "A promoted receipt cannot contain unsatisfied requirements.",
+                )?
+                require(
+                    json.same(record.at("promoted_revision_after"), record.at("candidate").at("revision_id")),
+                    "Promotion must identify its exact candidate.",
+                )?
+            } else {
+                require(same_at(record, record, "promoted_revision_after")
+                    && json.same(record.at("promoted_revision_after"), record.at("promoted_revision_before")), "A refused attempt cannot advance the accepted target.")?
+                require(
+                    record.at("blockers").truthy() || record.at("reason_codes").truthy(),
+                    "A refusal must explain its blockers or reason.",
+                )?
+            }
+        }
+    }
+}
+
+priv fn seal(kind: str, move fields: json.Json) -> json.Json fails { versioning.Error } {
+    fields.set("schema_version", .Int(1))
+    fields.set("kind", .Str(text.copy(kind)))
+    let digest = digest(fields)?
+    fields.set("content_sha256", .Str(digest))
+    validate(fields, .Some(kind))?
+}
+
+priv fn policy_ref(policy: json.Json) -> json.Json {
+    json.obj([
+        ("policy_id", policy.at("policy_id").to_owned()),
+        ("version", policy.at("version").to_owned()),
+        ("sha256", policy.at("content_sha256").to_owned()),
+    ])
+}
+
+priv fn scope_(candidate: json.Json, policy: json.Json) -> json.Json fails { versioning.Error } {
+    check(candidate, .Some("candidate"))?
+    check(policy, .Some("target_policy"))?
+    let reference = policy_ref(policy)
+    let target: view str = policy.at("target_id").str() ?? ""
+    require(
+        json.same(candidate.at("target_policies").at(target), reference),
+        "Candidate does not pin this target's exact policy; create a successor.",
+    )?
+    json.obj([
+        ("candidate", .Obj(copied(candidate, ["revision_id", "model_fingerprint", "content_sha256"]))),
+        ("target_id", .Str(target.to_owned())),
+        ("policy", reference),
+    ])
+}
+
+/// `previous` carries the predecessor with the actor and rationale of the change.
+pub fn make_policy(target: str, policy_id: str, version: i64, move checks: Vec<json.Json>, move previous: Option<(view json.Json, json.Json, json.Json)>) -> json.Json fails { versioning.Error } {
+    let change = match move previous {
+        .Some((old, actor, rationale)) => {
+            let old = validate(old, .Some("target_policy"))?
+            require(text.is(old.at("target_id").str(), target), "A successor policy cannot switch deliverable targets.")?
+            json.obj([
+                ("previous_policy", policy_ref(old)),
+                ("actor", actor),
+                ("rationale", rationale),
+                (
+                    "requirements_diff",
+                    json.obj([
+                        ("checks", json.obj([("before", old.at("checks").to_owned()), ("after", .Arr(checks.clone()))])),
+                        (
+                            "required_reviews",
+                            json.obj([("before", old.at("required_reviews").to_owned()), ("after", .Arr([]))]),
+                        ),
+                    ]),
+                ),
+            ])
+        }
+        .None => json.Json.Null
+    }
+    seal("target_policy", json.obj([
+        ("target_id", .Str(text.copy(target))),
+        ("policy_id", .Str(text.copy(policy_id))),
+        ("version", .Int(version)),
+        ("checks", .Arr(checks)),
+        ("required_reviews", .Arr([])),
+        ("change", change),
+    ]))?
+}
+
+/// A candidate for one policy, whose deliverables are its geometry inputs.
+pub fn make_candidate(revision: str, move parent: json.Json, move inputs: Vec<json.Json>, model: json.Json, policy: json.Json, move requested: json.Json, move mode: json.Json, move metadata: json.Json) -> json.Json fails { versioning.Error } {
+    for item in inputs { artifact(item)? }
+    let _ = validate(policy, .Some("target_policy"))?
+    let target = (policy.at("target_id").str() ?? "").to_owned()
+    let geometry: Vec<json.Json> = [a.clone() for a in inputs if text.is(a.at("role").str(), "geometry")]
+    let fingerprint = model_fingerprint(model, inputs)?
+    seal("candidate", json.obj([
+        ("revision_id", .Str(text.copy(revision))),
+        ("parent_revision_id", parent),
+        ("inputs", .Arr(inputs)),
+        ("model", model.clone()),
+        ("target_policies", .Obj([(target.clone(), policy_ref(policy))])),
+        ("deliverables", .Obj([(target, .Arr(geometry))])),
+        ("promotion_mode", mode),
+        ("model_fingerprint", .Str(fingerprint)),
+        ("requested_change", requested),
+        ("metadata", metadata),
+    ]))?
+}
+
+pub fn make_check_result(candidate: json.Json, policy: json.Json, check_id: str, state: str, move observed: json.Json, move evidence: Vec<json.Json>, move actions: Vec<json.Json>) -> json.Json fails { versioning.Error } {
+    let record = scope_(candidate, policy)?
+    let none: Vec<json.Json> = []
+    let checks = policy.at("checks").items(none)
+    let spec = match seq.find(checks, { s => text.is(s.at("check_id").str(), check_id) }) { .Some(v) => v, .None => fail undefined_check(check_id) }
+    record.set("check_id", .Str(text.copy(check_id)))
+    record.set("definition_version", spec.at("definition_version").to_owned())
+    record.set("definition_sha256", .Str(digest(spec)?))
+    record.set("state", .Str(text.copy(state)))
+    record.set("settings", spec.at("settings").to_owned())
+    record.set("observed", observed)
+    record.set("evidence", .Arr(evidence))
+    record.set("actions", .Arr(actions))
+    seal("check_result", record)?
+}
+
+priv fn blocker(result: json.Json, reason: str) -> json.Json {
+    let out = result.clone()
+    let _ = out.remove("schema_version")
+    let _ = out.remove("kind")
+    let _ = out.remove("content_sha256")
+    out.set("check_result_sha256", result.at("content_sha256").to_owned())
+    out.set("reason", .Str(text.copy(reason)))
+    out
+}
+
+pub fn make_change_receipt(candidate: json.Json, policy: json.Json, checks: [json.Json], move promoted: json.Json) -> json.Json fails { versioning.Error } {
+    let record = scope_(candidate, policy)?
+    let found: Vec<(str, json.Json)> = []
+    for result in checks {
+        check(result, .Some("check_result"))?
+        require(
+            seq.all(SCOPE, { k => same_at(result, record, k) }),
+            "Check evidence belongs to another candidate, target, or policy.",
+        )?
+        let id = (result.at("check_id").str() ?? "").to_owned()
+        require(
+            !seq.any(found, { pair => pair.0 == id }),
+            "One receipt cannot silently choose between duplicate check results.",
+        )?
+        let none: Vec<json.Json> = []
+        let checks = policy.at("checks").items(none)
+        let spec = match seq.find(checks, { s => text.is(s.at("check_id").str(), id) }) { .Some(v) => v, .None => fail undefined_check(id) }
+        require(text.is(result.at("definition_sha256").str(), digest(spec)?) && same_at(result, spec, "definition_version")
+            && same_at(result, spec, "settings"), "Check definition/settings changed; rerun for the pinned policy.")?
+        found.push((id, result.clone()))
+    }
+    let (blockers, warnings, complete): (Vec<json.Json>, Vec<json.Json>, Vec<json.Json>) = ([], [], [])
+    let (invalid, pending, unknown) = (false, false, false)
+    for spec in policy.at("checks").items() {
+        let id: view str = spec.at("check_id").str() ?? ""
+        let result = match (seq.find(found, { pair => pair.0 == id })) {
+            .Some(pair) => pair.1.clone()
+            .None => make_check_result(candidate, policy, id.to_owned(), "unavailable", json.Json.Null, [], [])?
+        }
+        complete.push(result.clone())
+        let state: view str = result.at("state").str() ?? ""
+        if spec.at("blocks_on_failure").truthy() && state == "fail" {
+            invalid = true
+            blockers.push(blocker(result, "required_check_failed"))
+        } else if spec.at("require_completion").truthy() && (state == "pending" || state == "unavailable") {
+            if state == "pending" { pending = true } else { unknown = true }
+            blockers.push(blocker(result, if state == "pending" { "required_check_pending" } else { "required_evidence_unavailable" }))
+        } else if !spec.at("blocks_on_failure").truthy() && state != "pass" { warnings.push(result.clone()) }
+    }
+    let target: view str = policy.at("target_id").str() ?? ""
+    let artifacts = candidate.at("deliverables").at(target).to_owned()
+    if !artifacts.truthy() {
+        unknown = true
+        blockers.push(json.obj([("reason", .Str("required_artifacts_missing")), ("target_id", .Str(target.to_owned()))]))
+    }
+    let verdict = if invalid { "invalid" } else if pending { "pending" } else if unknown { "unknown" } else { "valid" }
+    for id in policy.at("required_reviews").items() {
+        blockers.push(json.obj([("review_id", id.clone()), ("state", .Str("missing")), ("reason", .Str("required_review_missing"))]))
+    }
+    record.set("checks", .Arr(complete))
+    record.set("validation_state", .Str(verdict.clone()))
+    record.set("review_states", .Obj([]))
+    record.set("promotion_ready", .Bool(blockers.is_empty()))
+    record.set("blockers", .Arr(blockers))
+    record.set("warnings", .Arr(warnings))
+    record.set("candidate_retained", .Bool(true))
+    record.set("promoted_revision_id", promoted)
+    record.set("artifacts", artifacts)
+    seal("change_receipt", record)?
+}
+
+pub fn make_promotion_request(candidate: json.Json, policy: json.Json, project_id: str, request_key: str, move generation: json.Json, move expected: json.Json) -> json.Json fails { versioning.Error } {
+    let record = scope_(candidate, policy)?
+    record.set("project_id", .Str(text.copy(project_id)))
+    record.set("request_key", .Str(text.copy(request_key)))
+    record.set("selection_generation", generation)
+    record.set("promotion_mode", candidate.at("promotion_mode").to_owned())
+    record.set("expected_promoted_revision_id", expected)
+    seal("promotion_request", record)?
+}
+
+pub fn validate_replay(original: json.Json, retry: json.Json) fails { versioning.Error } {
+    check(original, .Some("promotion_request"))?
+    check(retry, .Some("promotion_request"))?
+    require(
+        seq.all(["project_id", "target_id", "request_key"], { k => same_at(original, retry, k) }),
+        "Requests do not share a project, target, and request key.",
+    )?
+    require(json.same(original, retry), "Request key already binds different inputs; use a new key for a new attempt.")?
+}
+
+priv const BOUND: [str; 6] = ["request_key", "project_id", "candidate", "target_id", "policy", "promotion_mode"]
+
+pub fn make_operation_status(request: json.Json, lifecycle: str, move jobs: Vec<json.Json>) -> json.Json fails { versioning.Error } {
+    let request = validate(request, .Some("promotion_request"))?
+    let record = json.Json.Obj(copied(request, BOUND))
+    record.set("request_sha256", request.at("content_sha256").to_owned())
+    record.set("lifecycle", .Str(text.copy(lifecycle)))
+    record.set("outcome", json.Json.Null)
+    record.set("jobs", .Arr(jobs))
+    seal("operation_status", record)?
+}
+
+/// Each diagnostic has `reason`, `observed` and `actions`.
+pub fn make_promotion_receipt(request: json.Json, checked: json.Json, outcome: str, move after: json.Json, move diagnostics: Vec<json.Json>) -> json.Json fails { versioning.Error } {
+    let request = validate(request, .Some("promotion_request"))?
+    let checked = validate(checked, .Some("change_receipt"))?
+    let complete: Vec<json.Json> = []
+    let codes: Vec<str> = []
+    for diagnostic in move diagnostics {
+        require(
+            keys_are(diagnostic, "reason observed actions"),
+            "Provide an operation reason, observed snapshot, and actions; requested context comes from the request.",
+        )?
+        text(diagnostic.at("reason"), "operation diagnostic reason")?
+        let reason = (diagnostic.at("reason").str() ?? "").to_owned()
+        if !text.among(reason, codes) { codes.push(reason) }
+        diagnostic.set("requested", json.obj([
+            ("candidate", request.at("candidate").to_owned()),
+            ("policy", request.at("policy").to_owned()),
+            ("selection_generation", request.at("selection_generation").to_owned()),
+            ("promoted_revision_id", request.at("expected_promoted_revision_id").to_owned()),
+        ]))
+        complete.push(diagnostic)
+    }
+    require(
+        seq.all(SCOPE, { k => same_at(request, checked, k) }),
+        "Promotion request and checked evidence identify different inputs.",
+    )?
+    let before = checked.at("promoted_revision_id").to_owned()
+    if outcome == "promoted" {
+        require(checked.at("artifacts").truthy(), "No deliverable artifacts are available for this target.")?
+        require(checked.at("promotion_ready").truthy(), "Required evidence or reviews are unsatisfied.")?
+        require(
+            json.same(request.at("expected_promoted_revision_id"), before),
+            "Accepted target changed; reconcile before another promotion.",
+        )?
+        require(json.same(after, request.at("candidate").at("revision_id")), "Promotion must name the exact requested candidate.")?
+    } else {
+        require(json.same(after, before), "A refused attempt cannot advance the accepted target.")?
+        require(checked.at("blockers").truthy() || !codes.is_empty(), "A refusal must explain its blockers or reason.")?
+    }
+    let record = json.Json.Obj(copied(request, BOUND))
+    record.set("request_sha256", request.at("content_sha256").to_owned())
+    record.set("lifecycle", .Str("completed"))
+    record.set("outcome", .Str(text.copy(outcome)))
+    record.set("validation_state", checked.at("validation_state").to_owned())
+    record.set("promoted_revision_before", before)
+    record.set("promoted_revision_after", after)
+    record.set("candidate_retained", .Bool(true))
+    record.set("blockers", checked.at("blockers").to_owned())
+    record.set("warnings", checked.at("warnings").to_owned())
+    record.set("reason_codes", json.arr(codes))
+    record.set("operation_diagnostics", .Arr(complete))
+    record.set("check_receipt_sha256", checked.at("content_sha256").to_owned())
+    record.set("review_states", checked.at("review_states").to_owned())
+    record.set("verified_artifacts", if outcome == "promoted" { checked.at("artifacts").to_owned() } else { .Arr([]) })
+    seal("promotion_receipt", record)?
+}
+
+priv fn undefined_check(check_id: str) -> versioning.Error { versioning.Error.value("Check ${versioning.quoted(check_id)} is not defined by the pinned policy.") }

@@ -1,4 +1,4 @@
-"""The script worker that the native agentcad (rattle/) uses."""
+"""The script worker that the native agentcad (blood/) uses."""
 from __future__ import annotations
 
 import json

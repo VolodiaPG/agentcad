@@ -1,0 +1,212 @@
+// One request, read as Python's `http.server` reads it, and one response.
+namespace viewer_server.http
+
+priv const MAX_LINE: u64 = 65536
+
+/// How long a client may keep the service waiting, for each read and each write.
+priv const QUIET_MS: i32 = 5000
+
+pub struct Request {
+    pub method: str,
+    pub target: str,
+    /// A request line without a version: the answer is the body alone.
+    pub bare: bool,
+    priv headers: Vec<(str, str)>,
+}
+
+/// The first header of that name, whatever its case.
+pub fn Request.header(request: Request, name: str) -> Option<view str> from { request } {
+    if seq.find(request.headers, { h => std.text.eq_ignore_ascii_case(h.0, name) }) is .Some(found) { .Some(found.1) } else { .None }
+}
+
+/// Why there is no request: the status to refuse it with, or a client that has gone or stays silent.
+pub enum Unread {
+    Refuse(i64),
+    Close,
+}
+
+pub linear struct Connection {
+    priv socket: std.os.Fd,
+    priv buffer: std.bytes.Bytes,
+}
+
+/// Takes over a socket that never waits by itself.
+pub fn Connection.new(move socket: std.os.Fd) -> Connection { Connection { socket, buffer: std.bytes.Bytes.new() } }
+
+pub fn Connection.close(move connection: Connection) needs { std.sys.Net } {
+    let Connection { socket, buffer: _ } = move connection
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn Connection.wait(connection: Connection, write: bool) -> bool needs { host.C } { host.C.socket_wait(connection.socket.borrow().raw_fd(), if write { 1 } else { 0 }, QUIET_MS) != 0 }
+
+/// Reads what has come. False at the end of the stream.
+priv fn Connection.fill(mut connection: Connection) -> bool needs { host.C, std.sys.Net } fails { Unread } {
+    loop {
+        let count = std.sys.Net.recv_upto(connection.socket, mut connection.buffer, 65536) catch { e => {
+            if e.kind != .WouldBlock || !connection.wait(false) { fail Unread.Close }
+            continue
+        } }
+        return count > 0
+    }
+}
+
+/// The first `count` bytes that have come.
+priv fn Connection.take(mut connection: Connection, count: u64) -> Vec<u8> {
+    let out = connection.buffer.view_range(0, count).to_vec()
+    connection.buffer.consume(count)
+    out
+}
+
+/// A line with its end, or what is left at the end of the stream. None if it is too long.
+priv fn Connection.line(mut connection: Connection) -> Option<Vec<u8>> needs { host.C, std.sys.Net } fails { Unread } {
+    let seen: u64 = 0
+    loop {
+        while seen < connection.buffer.len() {
+            if connection.buffer.byte(seen) == '\n' { return if seen + 1 > MAX_LINE { .None } else { .Some(connection.take(seen + 1)) } }
+            seen += 1
+        }
+        if seen > MAX_LINE { return .None }
+        if !connection.fill()? { return .Some(connection.take(seen)) }
+    }
+}
+
+priv fn latin1(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in data { let _ = out.push_scalar(b.to_u32()) }
+    out.into_str_lossy()
+}
+
+pub fn Connection.request(mut connection: Connection) -> Request needs { host.C, std.sys.Net } fails { Unread } {
+    let .Some(first) = connection.line()? else { fail Unread.Refuse(414) }
+    let first = latin1(first)
+    let words: Vec<str> = [w.to_owned() for w in text.split_at_chars(first, pyfmt.is_space) if !w.is_empty()]
+    if words.is_empty() { fail Unread.Close }
+    if words.len() >= 3 {
+        match major_version(words[words.len() - 1]) {
+            .Some(major) => if major >= 2 { fail Unread.Refuse(505) }
+            .None => fail Unread.Refuse(400)
+        }
+    }
+    if words.len() < 2 || words.len() > 3 { fail Unread.Refuse(400) }
+    let bare = words.len() == 2
+    if bare && words[0] != "GET" { fail Unread.Refuse(400) }
+    let target = if words[1].starts_with("//") { "/${text.trim_start_matches(words[1], "/")}" } else { words[1].clone() }
+
+    let block: Vec<u8> = []
+    let count: u64 = 0
+    loop {
+        let .Some(line) = connection.line()? else { fail Unread.Refuse(431) }
+        count += 1
+        if count > 100 { fail Unread.Refuse(431) }
+        if line.is_empty() || (line.len() == 1 && line[0] == '\n') || (line.len() == 2 && line[0] == '\r' && line[1] == '\n') { break }
+        seq.append(mut block, line)
+    }
+    Request { method: words[0].clone(), target, bare, headers: headers(latin1(block)) }
+}
+
+/// The first number of `HTTP/<number>.<number>`.
+priv fn major_version(word: str) -> Option<u64> {
+    let (major, minor) = text.split_once(text.strip_prefix(word, "HTTP/")?, ".")?
+    let _ = version_number(minor)?
+    version_number(major)
+}
+
+priv fn version_number(word: str) -> Option<u64> { if word.len() <= 10 && digits(word) { text.u64(word) } else { .None } }
+
+pub fn digits(word: str) -> bool { !word.is_empty() && !text.any_char(word, { c => !text.is_digit(c) }) }
+
+/// As the email parser: a bare CR ends a line too, and the first line that is no header ends the headers.
+priv fn headers(block: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let block = block.replace("\r\n", "\n").replace("\r", "\n")
+    for line in std.text.split(block, "\n") {
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if !out.is_empty() {
+                let last = out.len() - 1
+                out[last].1.push("\n${line}")
+            }
+            continue
+        }
+        let .Some((name, value)) = text.split_once(line, ":") else { break }
+        if text.any_char(name, { c => c < '!' || c > '~' }) { break }
+        out.push((name, text.trim_start_matches_by(value, { c => c == ' ' || c == '\t' }).to_owned()))
+    }
+    out
+}
+
+/// `rfile.read(length)`: shorter only if the client stops sending.
+pub fn Connection.body(mut connection: Connection, length: u64) -> Vec<u8> needs { host.C, std.sys.Net } fails { Unread } {
+    while connection.buffer.len() < length { if !connection.fill()? { break } }
+    connection.take(std.num.min(length, connection.buffer.len()))
+}
+
+/// Sends an answer. A client that has gone or that stops reading is not an error.
+pub fn Connection.reply(connection: Connection, bare: bool, status: i64, kind: str, body: [u8]) needs { host.C, std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    if !bare {
+        out.push_str("HTTP/1.0 $status ${phrase(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n")
+        out.push_str("X-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nConnection: close\r\n\r\n")
+    }
+    out.push_bytes(body)
+    let sent: u64 = 0
+    while sent < out.len() {
+        sent += std.sys.Net.send_from(connection.socket, out, sent) catch { e => {
+            if e.kind != .WouldBlock || !connection.wait(true) { return }
+            0
+        } }
+    }
+}
+
+priv fn phrase(status: i64) -> str {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        400 => "Bad Request"
+        403 => "Forbidden"
+        404 => "Not Found"
+        414 => "Request-URI Too Long"
+        431 => "Request Header Fields Too Large"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        505 => "HTTP Version Not Supported"
+        _ => ""
+    }
+}
+
+/// The path and query of `urlsplit(target)`.
+pub fn split(target: str) -> (str, str) {
+    let clean = text.trim_start_matches_by(target, { c => c <= ' ' }).to_owned().replace("\t", "").replace("\r", "").replace("\n", "")
+    let rest: view str = clean
+    if text.find(rest, ":") is .Some(at) {
+        let scheme = rest[..at]
+        if text.starts_char(scheme, text.is_ascii_alpha) && !text.any_char(scheme, { c => !(text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.') }) { rest = rest[at + 1..] }
+    }
+    if text.strip_prefix(rest, "//") is .Some(after) { rest = after[text.find_char(after, { c => c == '/' || c == '?' || c == '#' }) ?? after.len()..] }
+    let rest = text.first_part(rest, "#") ?? rest
+    text.split_once(rest, "?") ?? (rest.to_owned(), "")
+}
+
+priv fn decode(word: str) -> str {
+    let data = text.bytes(word)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == '%' && i + 2 < data.len() && text.is_hex(data[i + 1].to_u32()) && text.is_hex(data[i + 2].to_u32()) {
+            out.push(text.u8_radix(word[i + 1..i + 3], 16) ?? 0)
+            i += 3
+            continue
+        }
+        out.push(if data[i] == '+' { ' ' } else { data[i] })
+        i += 1
+    }
+    text.lossy(out)
+}
+
+/// The first value of `key` in `parse_qs(query)`, which drops blank values.
+pub fn query_value(query: str, key: str) -> Option<str> {
+    for pair in std.text.split(query, "&") {
+        if text.split_once(pair, "=") is .Some((k, v)) && !v.is_empty() && decode(k) == key { return .Some(decode(v)) }
+    }
+    .None
+}

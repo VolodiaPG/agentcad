@@ -1,0 +1,35 @@
+namespace num
+
+/// A whole power, by repeated squares, as the compiler's own function for it does.
+pub fn powi(x: f64, n: i32) -> f64 {
+    let out = 1.0
+    let base = x
+    let left = n.abs()
+    loop {
+        if left % 2 == 1 { out = out * base }
+        left = left / 2
+        if left == 0 { break }
+        base = base * base
+    }
+    if n < 0 { 1.0 / out } else { out }
+}
+
+pub fn radians(degrees: f64) -> f64 { degrees * (std.f64.PI / 180.0) }
+pub fn degrees(radians: f64) -> f64 { radians * (180.0 / std.f64.PI) }
+
+pub fn saturating_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+pub fn saturating_add(a: u64, b: u64) -> u64 { if b > std.u64.MAX - a { std.u64.MAX } else { a + b } }
+pub fn saturating_mul(a: u64, b: u64) -> u64 { if b != 0 && a > std.u64.MAX / b { std.u64.MAX } else { a * b } }
+
+/// The sum, or None if it doesn't fit.
+pub fn checked_add(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > std.i64.MAX - b || b < 0 && a < std.i64.MIN - b { .None } else { .Some(a + b) }
+}
+
+/// The difference, or None if it doesn't fit.
+pub fn checked_sub(a: i64, b: i64) -> Option<i64> {
+    if b < 0 && a > std.i64.MAX + b || b > 0 && a < std.i64.MIN + b { .None } else { .Some(a - b) }
+}
+
+/// Whether `i` is a place in a list of `n` items. A `match` guard can't convert the number itself.
+pub fn inside(i: i64, n: u64) -> bool { i >= 0 && i.to_u64() < n }

@@ -1,0 +1,93 @@
+// One HTTP request through native/cloud_http.c. No redirect is followed, and a failure says nothing about the
+// request, so no header or address can reach a message.
+namespace cloud.http
+
+pub struct Request {
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Option<Vec<u8>>,
+    /// Seconds of silence after which the request has failed.
+    timeout: f64,
+}
+
+/// The response was not received, or not completely.
+@derive(Copy)
+pub enum Lost { Lost }
+
+/// An open transfer. `close` ends it.
+pub linear struct Response {
+    priv handle: u64,
+    status: i32,
+    priv headers: Vec<(str, str)>,
+}
+
+pub fn send(request: Request) -> Response needs { host.C } fails { Lost } {
+    let words: Vec<str> = []
+    for (name, value) in request.headers {
+        // A line break would start another header.
+        if text.any_char(value, { c => c == '\r' || c == '\n' || c == 0 }) { fail Lost.Lost }
+        words.push("$name: $value")
+    }
+    if text.any_char(request.url, { c => c == 0 }) { fail Lost.Lost }
+    let none: Vec<u8> = []
+    let body: [u8] = match request.body { .Some(b) => b, .None => none }
+    let millis = (request.timeout * 1000.0).to_i64()
+    let handle = host.C.http_open(host.terminated(request.method), host.terminated(request.url), host.packed(words), words.len(), body,
+        if request.body.is_some() { 1 } else { 0 }, millis)
+    if handle == 0 { fail Lost.Lost }
+    let status = host.C.http_status(handle)
+    if status < 0 {
+        host.C.http_close(handle)
+        fail Lost.Lost
+    }
+    let nothing: Vec<u8> = []
+    let raw: Vec<u8> = Vec.filled(host.C.http_headers(handle, mut nothing), 0)
+    let _ = host.C.http_headers(handle, mut raw)
+    let headers: Vec<(str, str)> = []
+    let shown = text.lossy(raw)
+    for line in std.text.split_views(shown, "\n") {
+        if text.split_once(line, ":") is .Some((name, value)) { headers.push((std.text.ascii_lower_str(name), value.trim_view().to_owned())) }
+    }
+    Response { handle, status, headers }
+}
+
+pub fn Response.close(move response: Response) needs { host.C } {
+    let Response { handle, .. } = move response
+    host.C.http_close(handle)
+}
+
+pub fn Response.header(response: Response, name: str) -> Option<str> {
+    let values: Vec<str> = [value.clone() for (key, value) in response.headers if key == name]
+    if values.is_empty() { .None } else { .Some(text.join(values, ", ")) }
+}
+
+/// Fills the start of `buffer`; 0 at the end of the body.
+pub fn Response.read(response: Response, mut buffer: Vec<u8>) -> u64 needs { host.C } fails { Lost } {
+    let got = host.C.http_read(response.handle, mut buffer)
+    if got < 0 { fail Lost.Lost }
+    got.to_u64()
+}
+
+/// The whole body, or None if it is longer than `limit`.
+pub fn Response.body(response: Response, limit: u64) -> Option<Vec<u8>> needs { host.C } fails { Lost } {
+    let all: Vec<u8> = []
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let got = response.read(mut part)?
+        if got == 0 { return .Some(all) }
+        seq.append(mut all, part[0..got])
+        if all.len() > limit { return .None }
+    }
+}
+
+pub fn hex(data: [u8]) -> str { text.join([text.hex(b.to_u64(), 2) for b in data], "") }
+
+/// `str(uuid.uuid4())`.
+pub fn uuid4() -> str needs { host.C } {
+    let b = host.random(16)
+    b[6] = b[6] & 0x0f | 0x40
+    b[8] = b[8] & 0x3f | 0x80
+    let h = hex(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}

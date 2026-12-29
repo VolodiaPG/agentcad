@@ -1,0 +1,106 @@
+// `_emit_non_tier0`: the answer for a file that import doesn't take.
+namespace cmd_import.refusals
+
+priv fn answer(status: str, move fields: Vec<(str, json.Json)>) -> json.Json {
+    let payload = json.obj([("command", .Str("import")), ("status", .Str(text.copy(status)))])
+    payload.update(json.obj(fields))
+    payload
+}
+
+pub fn not_tier0(file: str, detection: json.Json) -> json.Json {
+    let category: view str = detection.at("category").str() ?? ""
+    let format = detection.at("format").to_owned()
+    let name = versioning.py_str(format)
+    let extension = detection.at("extension").to_owned()
+    let size = detection.at("size_bytes").to_owned()
+    match category {
+        "missing" => answer("error", [
+            ("format_detected", json.Json.Null),
+            ("message", .Str("File '${file}' not found.")),
+            (
+                "suggestion",
+                .Str("Check the path — the file does not exist at this location. If you expected it from a download, verify the source returned the file."),
+            ),
+        ])
+        "not_a_file" => {
+            let reason: view str = detection.at("reason").str() ?? "not_a_regular_file"
+            answer("error", [
+                ("format_detected", json.Json.Null),
+                ("message", .Str("Path '${file}' is not a regular file (${reason}).")),
+                ("suggestion", .Str("Pass a path to a real CAD file.")),
+            ])
+        }
+        "empty" => answer("empty", [
+            ("format_detected", format.clone()),
+            ("extension", extension.clone()),
+            ("size_bytes", .Int(0)),
+            ("message", .Str("File '${file}' is empty.")),
+            ("suggestion", .Str("Re-export from your CAD tool; the file may be a failed write.")),
+        ])
+        "malformed" => {
+            let expected = detection.at("expected_format").to_owned()
+            let wanted = versioning.py_str(expected)
+            let (message, suggestion) = if text.is(format.str(), "html") {
+                (
+                    "Extension is .${wanted} but content is HTML — likely a failed download (error page saved instead of the file).",
+                    "Re-download the file; verify the source URL returns the CAD file, not HTML.",
+                )
+            } else {
+                (
+                    "Extension claims '${wanted}' but content looks like '${name}'. File appears mislabeled or corrupted.",
+                    "Re-export as ${wanted} from your CAD tool, or rename to match the real format.",
+                )
+            }
+            answer("malformed", [
+                ("format_detected", format.clone()),
+                ("expected_format", expected),
+                ("extension", extension.clone()),
+                ("size_bytes", size.clone()),
+                ("message", .Str(message)),
+                ("suggestion", .Str(suggestion)),
+            ])
+        }
+        "unknown_format" => not_tier0_measured(format, extension, size, "unknown_format", [
+            (
+                "message",
+                .Str("agentcad doesn't recognize extension '${versioning.py_str(extension)}' for import."),
+            ),
+            (
+                "suggestion",
+                .Str("agentcad imports STEP / STP / BREP files. If this is a CAD file, re-export as STEP."),
+            ),
+        ])
+        "display_format" => not_tier0_measured(format, extension, size, "display_format", [
+            (
+                "message",
+                .Str("${name.upper()} is an export/display format, not a CAD source file. agentcad's edit pipeline operates on B-rep (STEP/BREP)."),
+            ),
+            ("suggestion", .Str("Ask the original tool to export STEP — agentcad imports STEP losslessly.")),
+        ])
+        "tier2_recognized" => not_tier0_measured(format, extension, size, "recognized_deferred", [
+            ("message", .Str("Format '${name}' is recognized but not in agentcad's v0 import scope.")),
+            (
+                "suggestion",
+                .Str("Convert to STEP (lossless for B-rep formats) or run `agentcad feedback` if support would unblock you."),
+            ),
+        ])
+        "tier1_mesh" => not_tier0_measured(format, extension, size, "limited", [
+            ("editable", .Bool(false)),
+            (
+                "message",
+                .Str("Can't import an STL — agentcad's edit pipeline is B-rep only. STL files describe shapes as triangle meshes, which can't be filleted, shelled, or have faces selected."),
+            ),
+            (
+                "suggestion",
+                .Str("Recreate the part parametrically (run `agentcad docs patterns` for examples), or ask the original tool to export STEP."),
+            ),
+        ])
+        _ => answer("error", [("format_detected", format.clone()), ("message", .Str("Unhandled file category '${category}'."))])
+    }
+}
+
+priv fn not_tier0_measured(format: json.Json, extension: json.Json, size: json.Json, status: str, move rest: Vec<(str, json.Json)>) -> json.Json {
+    let fields: Vec<(str, json.Json)> = [("format_detected", format.clone()), ("extension", extension.clone()), ("size_bytes", size.clone())]
+    fields.append_move(rest)
+    answer(status, fields)
+}

@@ -1,0 +1,619 @@
+// validation.py: named layers, one runner, one report. `validation_worker.py` and `mesh_validation_worker.py`
+// run in a forked copy of the program (worker.blood).
+namespace geom_validation
+
+pub const EVIDENCE_LIMIT: u64 = 20
+
+priv const MESH_INPROCESS_FACE_LIMIT: i64 = 500
+
+pub const ROUND_TRIP_FULL_FACE_LIMIT: i64 = 500
+
+pub const ROUND_TRIP_SKIP_REASON: str = "Not run on the in-memory source above 500 faces; the reloaded STEP runs this layer and its verdict gates."
+
+pub const VALIDATION_WORKER_MIN_BYTES: u64 = 1_000_000
+
+/// `LAYERS`: name, and whether it gates.
+pub const LAYERS: [(str, bool); 7] = [
+    ("file_parse", true),
+    ("kernel_load", true),
+    ("brep_check", true),
+    ("shell_closure", true),
+    ("mesh_manifold", true),
+    ("structure", false),
+    ("advisory", false),
+]
+
+/// The keyword arguments of `validate_shape`.
+pub struct Options {
+    profile: str,
+    in_process: bool,
+    mesh_parallel: Option<bool>,
+    mesh_timeout_s: Option<f64>,
+    evidence_limit: u64,
+    skip_layers: Vec<str>,
+    skip_reason: Option<str>,
+    shape_metrics: Option<json.Json>,
+    /// A file that gets a line for every finished layer, in place of `on_layer`.
+    stream: Option<str>,
+}
+
+pub fn Options.new(profile: str) -> Options {
+    Options {
+        profile: text.copy(profile),
+        in_process: false,
+        mesh_parallel: .None,
+        mesh_timeout_s: .None,
+        evidence_limit: EVIDENCE_LIMIT,
+        skip_layers: [],
+        skip_reason: .None,
+        shape_metrics: .None,
+        stream: .None,
+    }
+}
+
+priv fn elapsed_ms(started: u64) -> i64 needs { std.sys.Clock } { pyfmt.round((std.sys.Clock.now() - started).to_f64() / 1.0e9 * 1000.0, 0).to_i64() }
+
+priv fn skipped(move message: str) -> json.Json { json.obj([("status", .Str("skipped")), ("message", .Str(message))]) }
+
+priv fn passed() -> json.Json { json.obj([("status", .Str("pass")), ("duration_ms", .Int(0))]) }
+
+priv fn status(entry: json.Json) -> view str { entry.str_at("status") ?? "" }
+
+priv fn append_line(path: str, line: json.Json) needs { std.sys.Fs } { let _ = try files.append(path, "${line.dumps()}\n") }
+
+/// `validate_shape`: runs every layer of the profile and returns the report. The error is Python's `ValueError`.
+pub fn validate_shape(shape: geom_base.Shape, options: Options) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let profile = options.profile
+    if profile != "deliverable" && profile != "kernel" { return .Err("Unknown validation profile: ${profile}") }
+    let unknown: Vec<str> = [s.clone() for s in options.skip_layers if !seq.any(LAYERS, { l => l.0 == s })]
+    unknown.sort()
+    if !unknown.is_empty() { return .Err("Unknown validation layers: ${geom_base.py_list(json.arr(unknown).items())}") }
+    let parallel = options.mesh_parallel ?? (if std.sys.Env.var("_AGENTCAD_DAEMON_CHILD") is .Some(v) { v != "1" } else { true })
+    let layers = json.obj([("file_parse", passed()), ("kernel_load", passed())])
+    let blocked: Option<str> = .None
+    let undetermined: Option<str> = .None
+    let skipped_gating: Option<str> = .None
+    // The first two passed, or there would be no shape.
+    for i in 2..LAYERS.len() {
+        let (name, gates) = LAYERS[i]
+        if profile == "kernel" && (name == "shell_closure" || name == "mesh_manifold") {
+            layers.set(name, skipped("Not run under the kernel profile."))
+            continue
+        }
+        if (seq.any(options.skip_layers, { s => s == name })) {
+            layers.set(name, skipped(
+                if options.skip_reason is .Some(r) && !r.is_empty() { r.clone() } else { "Not run on this shape at the caller's request." },
+            ))
+            if gates && skipped_gating.is_none() { skipped_gating = .Some(name.clone()) }
+            continue
+        }
+        if gates {
+            if (if blocked.is_some() { blocked.clone() } else { undetermined.clone() }) is .Some(reason) {
+                layers.set(name, skipped("Not run after ${reason} did not pass."))
+                continue
+            }
+        }
+        let started = std.sys.Clock.now()
+        let limit = options.evidence_limit
+        let result = match name {
+            "brep_check" => brep_check(shape, limit)
+            "shell_closure" => shell_closure(shape, limit)
+            "mesh_manifold" => mesh_layer(shape, options, parallel)
+            "structure" => structure(shape, limit, seq.as_view(options.shape_metrics))
+            _ => advisory(shape)
+        }
+        // A layer must never take the report down.
+        let entry = match move result {
+            .Ok(e) => e
+            .Err(why) => json.obj([("status", .Str("error")), ("message", .Str(why))])
+        }
+        if !entry.has("duration_ms") { entry.set("duration_ms", .Int(elapsed_ms(started))) }
+        if options.stream is .Some(path) { append_line(path, json.obj([("layer", .Str(name.clone())), ("entry", entry.clone())])) }
+        if gates {
+            if status(entry) == "fail" && blocked.is_none() { blocked = .Some(name.clone()) } else if (status(entry) == "timeout" || status(entry) == "error") && undetermined.is_none() { undetermined = .Some(name.clone()) }
+        }
+        layers.set(name, entry)
+    }
+    if blocked.is_none() && undetermined.is_none() { undetermined = skipped_gating }
+    .Ok(assemble(profile, layers, seq.as_view(blocked), seq.as_view(undetermined)))
+}
+
+/// `round_trip_skip_layers`: what `run` leaves out on a large in-memory source.
+pub fn round_trip_skip_layers(shape: geom_base.Shape) -> Result<Vec<str>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    .Ok(if face_count(shape)? <= ROUND_TRIP_FULL_FACE_LIMIT { [] } else { ["brep_check", "mesh_manifold"] })
+}
+
+/// `load_failure_report`: the report for a file that never became a shape.
+pub fn load_failure_report(layer_name: str, message: str, profile: str) -> json.Json {
+    let layers = json.obj([])
+    for (name, _) in LAYERS {
+        let entry = if name == layer_name {
+            json.obj([("status", .Str("fail")), ("duration_ms", .Int(0)), ("message", .Str(text.copy(message)))])
+        } else if (name == "file_parse" || name == "kernel_load") && name < layer_name { passed() } else { skipped("Not run after ${layer_name} failed.") }
+        layers.set(name, entry)
+    }
+    if layer_name == "kernel_load" { layers.set("file_parse", passed()) }
+    assemble(profile, layers, .Some(layer_name), .None)
+}
+
+/// `_assemble`: the verdict, the explanation, the guidance and the repairs.
+pub fn assemble(profile: str, move layers: json.Json, first_failure: Option<view str>, undetermined: Option<view str>) -> json.Json {
+    let is_valid = if first_failure.is_some() { json.Json.Bool(false) } else if undetermined.is_some() { json.Json.Null } else { json.Json.Bool(true) }
+    let report = json.obj([
+        ("profile", .Str(text.copy(profile))),
+        ("is_valid", is_valid),
+        ("first_failure", json.of(first_failure.cloned())),
+        ("undetermined_layer", json.of(undetermined.cloned())),
+        ("layers", layers),
+    ])
+    let (message, suggestion) = explain(report)
+    report.set("message", .Str(message))
+    if suggestion is .Some(s) { report.set("suggestion", .Str(s)) }
+    if geom_validation.guidance.diagnostic_guidance(report) is .Some(guidance) {
+        let checks: Vec<str> = [found.to_owned() for c in geom_base.list(guidance, "next_checks") if c.str() is .Some(found)]
+        let joined = text.join(checks, " ")
+        report.set("guidance", guidance.clone())
+        report.set("suggestion", .Str(joined))
+    }
+    let repairs = geom_validation.guidance.repair_guidance(report)
+    report.set("repairs", repairs)
+    report
+}
+
+priv fn face_count(shape: geom_base.Shape) -> Result<i64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok((geom_base.ask("geom_face_count", shape, [])?.int_at("faces") ?? 0)) }
+
+priv fn pick(items: [json.Json], limit: u64) -> json.Json { .Arr([item.clone() for item in seq.first_n(items, limit)]) }
+
+priv fn brep_check(shape: geom_base.Shape, limit: u64) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_brep_check", shape, [])?
+    let ok = seq.is(answer.bool_at("valid"), true)
+    let entities = geom_base.list(answer, "entities")
+    .Ok(json.obj([
+        ("status", .Str(if ok { "pass" } else { "fail" })),
+        ("errors", .Arr(geom_base.list(answer, "errors").to_vec())),
+        ("entities", pick(entities, limit)),
+        ("entity_count", .Int(entities.len().to_i64())),
+        ("evidence_truncated", .Bool((entities.len() > limit))),
+    ]))
+}
+
+priv fn shell_closure(shape: geom_base.Shape, limit: u64) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_shells", shape, [])?
+    let loose = geom_base.list(answer, "loose")
+    let free = {
+        let out: Vec<json.Json> = []
+        for e in geom_base.list(answer, "free_edges") {
+            out.push(json.obj([
+                ("id", .Int((e.int_at("id") ?? 0))),
+                ("length", .Float(geom_base.round4(geom_base.num(e, "length")))),
+                (
+                    "endpoints",
+                    json.arr([geom_base.xyz4(geom_base.point(e.get("first"))), geom_base.xyz4(geom_base.point(e.get("last")))]),
+                ),
+                ("face_ids", .Arr(geom_base.list(e, "face_ids").to_vec())),
+            ]))
+        }
+        out
+    }
+    free.sort_by_key { e => (e.int_at("id") ?? 0) }
+    let ids: Vec<json.Json> = [json.Json.Int((e.int_at("id") ?? 0)) for e in seq.first_n(free, limit)]
+    let open = (answer.int_at("open") ?? 0)
+    .Ok(json.obj([
+        ("status", .Str(if open == 0 && loose.is_empty() { "pass" } else { "fail" })),
+        ("closed_shell_count", .Int((answer.int_at("closed") ?? 0))),
+        ("open_shell_count", .Int(open)),
+        ("loose_face_count", .Int(loose.len().to_i64())),
+        ("loose_face_ids", pick(loose, limit)),
+        ("free_edge_count", .Int(free.len().to_i64())),
+        ("free_edge_ids", .Arr(ids)),
+        ("free_edges", pick(free, limit)),
+        ("evidence_truncated", .Bool((free.len() > limit || loose.len() > limit))),
+    ]))
+}
+
+priv fn mesh_layer(shape: geom_base.Shape, options: Options, parallel: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let deflection = deflection_for_shape(shape)?
+    if options.in_process || face_count(shape)? <= MESH_INPROCESS_FACE_LIMIT {
+        let entry = geom_validation.mesh.report(shape, deflection, options.evidence_limit, parallel)?
+        entry.set("worker", .Str("in_process"))
+        return .Ok(entry)
+    }
+    bounded_mesh_manifold(shape, deflection, options.mesh_timeout_s, options.evidence_limit)
+}
+
+priv fn structure(shape: geom_base.Shape, limit: u64, shape_metrics: Option<view json.Json>) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let counts = geom_base.ask("geom_structure", shape, [])?
+    let solid_count = (counts.int_at("solids") ?? 0)
+    let covers = seq.is(counts.bool_at("covers"), true)
+    let cached: Option<(json.Json, json.Json)> = if shape_metrics is .Some(value) { saved_size(value) } else { .None }
+    // The only faces, edges and vertices are in this one solid, so the shape's own box and volume are the solid's.
+    let solids: Vec<json.Json> = if covers && cached is .Some(pair) {
+        [json.obj([("id", .Int(1)), ("volume", pair.0.clone()), ("bbox", pair.1.clone())])]
+    } else { geom_topo.solid_entries(shape, .Some(limit.to_i64()))? }
+    .Ok(json.obj([
+        ("status", .Str("pass")),
+        ("solid_count", .Int(solid_count)),
+        ("shell_count", .Int((counts.int_at("shells") ?? 0))),
+        ("face_count", .Int((counts.int_at("faces") ?? 0))),
+        ("edge_count", .Int((counts.int_at("edges") ?? 0))),
+        ("faces_outside_solids", .Int((counts.int_at("loose") ?? 0))),
+        ("solids", .Arr(solids)),
+        ("evidence_truncated", .Bool((solid_count > limit.to_i64()))),
+    ]))
+}
+
+priv fn saved_size(m: json.Json) -> Option<(json.Json, json.Json)> { .Some((m.get("volume")?.to_owned(), m.get("bounding_box")?.to_owned())) }
+
+priv fn advisory(shape: geom_base.Shape) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_advisory", shape, [])?
+    let area = answer.num_at("min_area") ?? 0.0
+    let tolerance = geom_base.num(answer, "max_tolerance")
+    let flags: Vec<str> = []
+    if area < 0.001 { flags.push("sliver_face") }
+    if tolerance > 0.1 { flags.push("loose_tolerance") }
+    .Ok(json.obj([
+        ("status", .Str("pass")),
+        ("min_face_area_mm2", .Float(geom_base.round4(area))),
+        ("max_tolerance_mm", .Float(pyfmt.round(tolerance, 6))),
+        ("flags", json.arr(flags)),
+    ]))
+}
+
+/// `deflection_for_shape`: a thousandth of the loose box's diagonal, within 0.005 to 0.5 mm.
+pub fn deflection_for_shape(shape: geom_base.Shape) -> Result<f64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_loose_box", shape, [])?
+    if !answer.has("low") { return .Ok(0.005) }
+    let diagonal = geom_base.dist(geom_base.point(answer.get("low")), geom_base.point(answer.get("high")))
+    .Ok(std.f64.fma(0.001, diagonal, 0.0).max(0.005).min(0.5))
+}
+
+/// A time limit from a variable: None for no limit, the default for an unusable value.
+priv fn timeout_seconds(explicit: Option<f64>, variable: str, default: f64) -> Option<f64> needs { std.sys.Env } {
+    if explicit is .Some(v) { return if v <= 0.0 { .None } else { .Some(v) } }
+    let .Some(raw) = std.sys.Env.var(variable) else { return .Some(default) }
+    match text.float(raw.trim_view()) {
+        .Some(v) if v.is_finite() && v >= 0.0 => if v == 0.0 { .None } else { .Some(v) }
+        _ => .Some(default)
+    }
+}
+
+/// `bounded_mesh_manifold`: the mesh layer in a forked copy under a time limit.
+pub fn bounded_mesh_manifold(shape: geom_base.Shape, deflection: f64, timeout_s: Option<f64>, evidence_limit: u64) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let budget = timeout_seconds(timeout_s, "AGENTCAD_MESH_VALIDATION_TIMEOUT_S", 60.0)
+    let temp = match (try geom_validation.worker.scratch("agentcad-mesh-")) { .Ok(v) => v, .Err(e) => return .Err("OSError: ${files.reason(e)}") }
+    let entry = mesh_in_worker(shape, deflection, budget, evidence_limit, temp)
+    let _ = try files.remove_all(temp)
+    entry
+}
+
+priv fn worker_error(move message: str) -> json.Json {
+    json.obj([("status", .Str("error")), ("worker", .Str("subprocess")), ("message", .Str(message))])
+}
+
+priv fn mesh_in_worker(shape: geom_base.Shape, deflection: f64, budget: Option<f64>, evidence_limit: u64, temp: str) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let brep = paths.join(temp, "shape.brep")
+    let result = paths.join(temp, "result.json")
+    let failed = paths.join(temp, "error.txt")
+    let written = geom_base.ask("geom_write_brep", shape, [("path", .Str(brep.clone()))])?
+    if !seq.is(written.bool_at("written"), true) { return .Ok(worker_error("Could not serialize the shape for the mesh worker.")) }
+    let started = std.sys.Clock.now()
+    let child = geom_validation.worker.split()
+    if child < 0 { return .Ok(worker_error("Could not start the mesh worker: fork failed")) }
+    if child == 0 {
+        let outcome: Result<(), str> = match (match (geom_step.load(brep.clone(), .None).map_err { move e => "ValueError: ${e}" }) { .Ok(loaded) => geom_validation.mesh.report(loaded, deflection, evidence_limit, true), .Err(e) => Result<json.Json, str>.Err(e) }) { .Ok(entry) => (try files.write(result, entry.dumps())).map_err { move e => "OSError: ${files.reason(e)}" }, .Err(e) => .Err(e) }
+        let code: i32 = match move outcome {
+            .Ok(_) => 0
+            .Err(why) => {
+                let _ = try files.write(failed, why)
+                1
+            }
+        }
+        geom_validation.worker.leave(code)
+    }
+    let .Some(code) = geom_validation.worker.wait(child, budget) else {
+        let shown = pyfmt.general(budget ?? 0.0)
+        return .Ok(json.obj([
+            ("status", .Str("timeout")),
+            ("worker", .Str("subprocess")),
+            ("budget_s", json.of(budget)),
+            ("deflection_mm", .Float(pyfmt.round(deflection, 6))),
+            ("duration_ms", .Int(elapsed_ms(started))),
+            ("message", .Str("Mesh validation exceeded its ${shown}s budget.")),
+        ]))
+    }
+    if code != 0 || !files.exists(result) {
+        let detail = tail(files.read_text(failed) ?? "")
+        return .Ok(worker_error("Mesh worker failed: ${if detail.is_empty() { "${code}" } else { detail }}"))
+    }
+    let text_ = files.read_text(result) ?? ""
+    .Ok(match json.parse(text_) {
+        .Ok(entry) => {
+            entry.set("worker", .Str("subprocess"))
+            entry.set("budget_s", json.of(budget))
+            entry
+        }
+        .Err(why) => worker_error("Mesh worker returned an invalid result: ${why}")
+    })
+}
+
+/// The last 400 characters, trimmed.
+priv fn tail(text_: str) -> str {
+    let chars = text.scalars(text_.trim_view())
+    let from: u64 = if chars.len() > 400 { chars.len() - 400 } else { 0 }
+    {
+        let out = ""
+        for item in chars[from..] { out.push_scalar(item) }
+        out
+    }
+}
+
+/// `validate_file`: loads and validates in this process. A file that can't be read gives a report too.
+pub fn validate_file(path: str, profile: str, evidence_limit: u64) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let started = std.sys.Clock.now()
+    let shape = match geom_step.load(path, .None) {
+        .Ok(s) => s
+        .Err(why) => {
+            let report = load_failure_report("file_parse", "ValueError: ${why}", profile)
+            report.set("timings", json.obj([("reload_ms", .Int(elapsed_ms(started)))]))
+            return .Ok(report)
+        }
+    }
+    let reload = elapsed_ms(started)
+    let started = std.sys.Clock.now()
+    let options = Options.new(profile)
+    options.evidence_limit = evidence_limit
+    let report = validate_shape(shape, options)?
+    report.set("timings", json.obj([("reload_ms", .Int(reload)), ("delivered_validation_ms", .Int(elapsed_ms(started)))]))
+    .Ok(report)
+}
+
+/// `validation_worker.main`: streams each finished layer, then the report.
+priv fn file_worker(source: str, result: str, profile: str, evidence_limit: u64) -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let started = std.sys.Clock.now()
+    let shape = match geom_step.load(source, .None) {
+        .Ok(s) => s
+        .Err(why) => {
+            let report = load_failure_report("file_parse", "ValueError: ${why}", profile)
+            report.set("timings", json.obj([("reload_ms", .Int(elapsed_ms(started)))]))
+            append_line(result, json.obj([("report", report)]))
+            return .Ok(())
+        }
+    }
+    let reload = elapsed_ms(started)
+    for name in ["file_parse", "kernel_load"] { append_line(result, json.obj([("layer", .Str(name.clone())), ("entry", passed())])) }
+    let started = std.sys.Clock.now()
+    let options = Options.new(profile)
+    options.in_process = true
+    options.evidence_limit = evidence_limit
+    options.stream = .Some(text.copy(result))
+    let report = validate_shape(shape, options)?
+    report.set("timings", json.obj([("reload_ms", .Int(reload)), ("delivered_validation_ms", .Int(elapsed_ms(started)))]))
+    append_line(result, json.obj([("report", report)]))
+    .Ok(())
+}
+
+/// `bounded_validate_file`: a large file is validated in a forked copy, so that a stalled kernel check ends in
+/// `is_valid: null` with every finished layer kept.
+pub fn bounded_validate_file(path: str, profile: str, timeout_s: Option<f64>, evidence_limit: u64) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let budget = timeout_seconds(timeout_s, "AGENTCAD_VALIDATION_TIMEOUT_S", 120.0)
+    let size = (try files.stat(path)).map { move m => m.len }.unwrap_or(0)
+    let budget = match budget {
+        .Some(b) if size >= VALIDATION_WORKER_MIN_BYTES => b
+        _ => {
+            let report = validate_file(path, profile, evidence_limit)?
+            report.set("worker", .Str("in_process"))
+            return .Ok(report)
+        }
+    }
+    let temp = geom_validation.worker.scratch("agentcad-validate-") catch { e => return .Ok(worker_failure(profile, "Could not start the validation worker: ${files.reason(e)}")) }
+    let result = paths.join(temp, "layers.jsonl")
+    let failed = paths.join(temp, "error.txt")
+    let started = std.sys.Clock.now()
+    let child = geom_validation.worker.split()
+    if child < 0 {
+        let _ = try files.remove_all(temp)
+        return .Ok(worker_failure(profile, "Could not start the validation worker: fork failed"))
+    }
+    if child == 0 {
+        let code: i32 = match file_worker(path, result, profile, evidence_limit) {
+            .Ok(_) => 0
+            .Err(why) => {
+                let _ = try files.write(failed, "ValueError: ${why}")
+                1
+            }
+        }
+        geom_validation.worker.leave(code)
+    }
+    let code = geom_validation.worker.wait(child, .Some(budget))
+    let elapsed = elapsed_ms(started)
+    let text_ = files.read_text(result) ?? ""
+    let detail = tail(files.read_text(failed) ?? "")
+    let _ = try files.remove_all(temp)
+    let lines: Vec<json.Json> = [found for l in std.text.lines_views(text_) if json.parse(l).ok() is .Some(found)]
+    if code.is_some() && seq.find(lines, { line => line.has("report") }) is .Some(line) {
+        let report = line.at("report").to_owned()
+        report.set("worker", .Str("subprocess"))
+        report.set("budget_s", .Float(budget))
+        return .Ok(report)
+    }
+    let partial = json.obj([])
+    for line in lines {
+        if line.str_at("layer") is .Some(name) && line.get("entry") is .Some(entry) { partial.set(name.to_owned(), entry.to_owned()) }
+    }
+    let why: Option<str> = if code is .Some(c) {
+        .Some("Validation worker failed: ${if detail.is_empty() { "exit status ${c}" } else { detail.clone() }}")
+    } else { .None }
+    .Ok(assemble_partial(profile, partial, budget, elapsed, seq.as_view(why)))
+}
+
+priv fn worker_failure(profile: str, message: str) -> json.Json {
+    let layers = json.obj([])
+    for (name, _) in LAYERS {
+        layers.set(name, if name == "kernel_load" { json.obj([("status", .Str("error")), ("message", .Str(text.copy(message)))]) } else { skipped("Not run after the validation worker failed.") })
+    }
+    layers.set("file_parse", passed())
+    let report = assemble(profile, layers, .None, .Some("kernel_load"))
+    report.set("worker", .Str("subprocess"))
+    report
+}
+
+/// The report from the layers a worker finished. `error` is None for a timeout.
+priv fn assemble_partial(profile: str, partial: json.Json, budget: f64, elapsed: i64, error: Option<view str>) -> json.Json {
+    let layers = json.obj([])
+    let stalled: Option<str> = .None
+    let first: Option<str> = .None
+    for (name, gates) in LAYERS {
+        if partial.get(name) is .Some(entry) {
+            if gates && first.is_none() && status(entry) == "fail" { first = .Some(name.clone()) }
+            layers.set(name, entry.to_owned())
+            continue
+        }
+        if profile == "kernel" && (name == "shell_closure" || name == "mesh_manifold") {
+            layers.set(name, skipped("Not run under the kernel profile."))
+            continue
+        }
+        if first is .Some(f) {
+            if gates {
+                layers.set(name, skipped("Not run after ${f} did not pass."))
+                continue
+            }
+        }
+        match stalled {
+            .None => {
+                stalled = .Some(name.clone())
+                layers.set(name, match error {
+                    .None => json.obj([
+                        ("status", .Str("timeout")),
+                        ("budget_s", .Float(budget)),
+                        ("duration_ms", .Int(elapsed)),
+                        ("message", .Str("Validation exceeded its ${pyfmt.general(budget)}s budget during ${name}.")),
+                    ])
+                    .Some(why) => json.obj([("status", .Str("error")), ("message", .Str(why.to_owned()))])
+                })
+            }
+            .Some(s) => layers.set(name, skipped("Not reached after ${s} did not complete."))
+        }
+    }
+    let report = assemble(profile, layers, seq.as_view(first), if first.is_some() { .None } else { seq.as_view(stalled) })
+    report.set("worker", .Str("subprocess"))
+    report.set("budget_s", .Float(budget))
+    if error.is_none() { report.set("timed_out_layer", json.of(stalled)) }
+    report
+}
+
+priv fn explain(report: json.Json) -> (str, Option<str>) {
+    let empty = json.obj([])
+    let .Some(first) = word_of(report, "first_failure") else {
+        if word_of(report, "undetermined_layer") is .Some(found) {
+            let name = found.to_owned()
+            let entry = layer_of(report, empty, name)
+            let detail = if entry.get("message") is .Some(m) && m.truthy() { geom_base.py_str(m) } else { status(entry).to_owned() }
+            return (
+                "Validation could not finish: ${name.replace("_", " ")} ended with ${status(entry)} (${detail}). The shape was not classified as invalid.",
+                .Some("Rerun with a larger budget, or inspect the earlier layers, which did pass."),
+            )
+        }
+        if text.is(word_of(report, "profile"), "kernel") {
+            return (
+                "The shape passed the kernel consistency check; shell closure and mesh checks were not run under the kernel profile.",
+                .None,
+            )
+        }
+        return ("The shape passed every deliverable validation layer.", .None)
+    }
+    let entry = layer_of(report, empty, first)
+    match first {
+        "structure" => {
+            let detail = {
+                let out: Vec<str> = []
+                for c in geom_base.list(entry, "expectations") {
+                    if seq.is(c.bool_at("passed"), false) {
+                        let part = if c.get("part_id") is .Some(id) { "part ${geom_base.py_str(id)}: " } else { "" }
+                        out.push("${part}${shown_or_empty(c, "expectation")} expected ${shown_or_empty(c, "expected")}, got ${shown_or_empty(c, "actual")}")
+                    }
+                }
+                out
+            }
+            (
+                "Structure expectation failed: ${text.join(detail, "; ")}.",
+                .Some("Inspect the per-solid volumes and bounds, then restore the intended body count."),
+            )
+        }
+        "file_parse" => (
+            "The file could not be read as CAD: ${shown_or_empty(entry, "message")}".trim_view().to_owned(),
+            .Some("Re-export from the source tool. Do not repair CAD by editing the file text."),
+        )
+        "kernel_load" => (
+            "The kernel produced no usable shape: ${shown_or_empty(entry, "message")}".trim_view().to_owned(),
+            .Some("Re-export the model; the file parsed but contains no geometry."),
+        )
+        "brep_check" => {
+            let errors: Vec<str> = [found.to_owned() for e in geom_base.list(entry, "errors") if e.str() is .Some(found)]
+            let joined = text.join(errors, ", ")
+            (
+                "The kernel consistency check failed: ${if joined.is_empty() { "unspecified kernel error" } else { joined }}.",
+                .Some("Repair the reported entities in the source geometry before retrying."),
+            )
+        }
+        "shell_closure" => {
+            let parts: Vec<str> = []
+            if field_of(entry, "open_shell_count").is_some() { parts.push("${shown_or_empty(entry, "open_shell_count")} open shell(s)") }
+            if field_of(entry, "loose_face_count").is_some() { parts.push("${shown_or_empty(entry, "loose_face_count")} loose face(s)") }
+            let ids = geom_base.list(entry, "free_edge_ids")
+            let edges = if ids.is_empty() { "" } else { "; free edges ${geom_base.py_list(ids)}" }
+            (
+                "The shape is not watertight: ${text.join(parts, " and ")} with ${(entry.int_at("free_edge_count") ?? 0)} free edge(s)${edges}.",
+                .Some("Close the profile before extruding, add the missing face, or remove the loose face. The listed free edges include their endpoints so you can see where the gap is."),
+            )
+        }
+        "mesh_manifold" => {
+            let defect: view json.Json = if entry.get("defect") is .Some(d) && d.truthy() { d } else { empty }
+            let kind: view str = defect.str_at("kind") ?? "mesh defect"
+            let location = if defect.get("location") is .Some(l) && l.truthy() { " near (${shown_or_empty(l, "x")}, ${shown_or_empty(l, "y")}, ${shown_or_empty(l, "z")})" } else { "" }
+            let faces = geom_base.list(defect, "face_ids")
+            let face_text = if faces.is_empty() { "" } else { " on faces ${geom_base.py_list(faces)}" }
+            match kind {
+                "non_manifold_edge" => (
+                    "The tessellated surface has an edge shared by ${shown_or_none(defect, "triangle_count")} triangles${location}${face_text}; a printer or grader cannot tell inside from outside there.",
+                    .Some("Overlap the bodies by at least 0.01 mm before fusing, keep them as separate bodies with show_assembly([a, b]), or rebuild the profile without the self-crossing."),
+                )
+                "open_edge" => (
+                    "The tessellated surface has ${shown_or_none(defect, "count")} open edge(s)${location}${face_text} although the B-rep shells report closed.",
+                    .Some("Check the faces listed for gaps or tolerance mismatches at their shared edges; re-export or sew the shell."),
+                )
+                "pinch_vertex" => (
+                    "Two surface sheets meet at a single point${location}${face_text}.",
+                    .Some("Separate the bodies at that vertex or overlap them before fusing."),
+                )
+                "triangle_ceiling" => (
+                    "The tessellation needs more than ${shown_or_none(defect, "ceiling")} triangles at the gate deflection.",
+                    .Some("Simplify the model or its tiny features; downstream meshers apply the same ceiling."),
+                )
+                "empty_mesh" => with_reason("The tessellation produced no surface triangles.", "The shape has no area to mesh; check that it contains real faces.")
+                "missing_triangulation" => (
+                    "${shown_or_none(defect, "count")} face(s) could not be tessellated: ${shown_or_none(defect, "face_ids")}.",
+                    .Some("Rebuild or simplify the listed faces; a downstream mesher will fail on them too."),
+                )
+                _ => ("The tessellated surface failed the manifold check (${kind})${location}.", .None)
+            }
+        }
+        _ => ("Validation failed at ${first}.", .None)
+    }
+}
+
+priv fn layer_of(report: json.Json, empty: json.Json, name: str) -> view json.Json {
+    (if report.get("layers") is .Some(l) { l.get(name) } else { Option<view json.Json>.None }) ?? empty
+}
+
+priv fn word_of(report: json.Json, key: str) -> Option<view str> { report.str_at(key) }
+
+priv fn with_reason(a: str, b: str) -> (str, Option<str>) { (text.copy(a), .Some(text.copy(b))) }
+
+priv fn field_of(entry: json.Json, key: str) -> Option<view json.Json> {
+    if entry.get(key) is .Some(v) && v.truthy() { .Some(v) } else { .None }
+}
+
+priv fn shown_or_empty(entry: json.Json, key: str) -> str { if entry.get(key) is .Some(v) { geom_base.py_str(v) } else { "" } }
+
+priv fn shown_or_none(defect: json.Json, key: str) -> str { if defect.get(key) is .Some(v) { geom_base.py_str(v) } else { "None" } }
+

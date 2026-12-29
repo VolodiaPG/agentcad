@@ -1,0 +1,631 @@
+// written_mesh.py: reads back an STL, OBJ or GLB that was just written, and checks it. It never repairs.
+namespace geom_export.written
+
+priv const MAX_BYTES: u64 = 128 * 1024 * 1024
+
+priv const MAX_TRIANGLES: u64 = 1_000_000
+
+priv const MAX_VERTICES: u64 = 3 * MAX_TRIANGLES
+
+/// The three numbers of a plain `vertex x y z` line. None leaves the line to the slow path, which words the errors.
+priv fn vertex(line: [u8]) -> Option<[f64; 3]> {
+    if !seq.starts_with(line, text.bytes("vertex ")) { return .None }
+    let out: [f64; 3] = [0.0; 3]
+    let at: u64 = 7
+    for k in 0..3 {
+        while at < line.len() && line[at] == ' ' { at += 1 }
+        let end = std.bytes.find_byte(line, at, line.len(), ' ')
+        if end == at { return .None }
+        let .Some(number) = (try std.num.parse_f64_bytes(line[at..end])).ok() else { return .None }
+        out[k] = number
+        at = end
+    }
+    if at == line.len() { .Some(out) } else { .None }
+}
+
+/// Lines of a text mesh, without the empty ones and without the blanks around them.
+priv fn lines_of(data: [u8]) -> Vec<[u8]> {
+    let lines: Vec<[u8]> = []
+    let start: u64 = 0
+    while start < data.len() {
+        let end = std.bytes.find_byte(data, start, data.len(), 10)
+        let line = trimmed(data[start..end])
+        if !line.is_empty() { lines.push(line) }
+        start = end + 1
+    }
+    lines
+}
+
+/// The pieces of `data` between bytes that `cut` accepts, without the empty ones. The library's string splitting is
+/// too slow for a text mesh of some megabytes.
+priv fn pieces(data: [u8], cut: (u8) -> bool) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    let start: u64 = 0
+    let size = data.len()
+    let i: u64 = 0
+    while i < size {
+        if cut(data[i]) {
+            if i > start {
+                let piece = data[start..i]
+                out.push(piece)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if size > start {
+        let piece = data[start..size]
+        out.push(piece)
+    }
+    out
+}
+
+priv fn blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn trimmed(line: [u8]) -> [u8] {
+    let (from, to): (u64, u64) = (0, line.len())
+    while from < to && blank(line[from]) { from += 1 }
+    while to > from && blank(line[to - 1]) { to -= 1 }
+    line[from..to]
+}
+
+priv fn shown(word: [u8]) -> str { text.lossy(word).clone() }
+
+/// Why a mesh wasn't read or checked: unknown (a limit or an unsupported feature) or definitely broken.
+priv enum Bad {
+    Unsupported(str),
+    Invalid(str, str),
+}
+
+priv fn unsupported(why: str) -> Bad { .Unsupported(text.copy(why)) }
+
+priv fn invalid(why: str) -> Bad { .Invalid("ValueError", text.copy(why)) }
+
+priv fn key_error(key: str) -> Bad { .Invalid("KeyError", "'${key}'") }
+
+priv struct Mesh {
+    vertices: Vec<[f64; 3]>,
+    faces: Vec<[i64; 3]>,
+}
+
+priv fn soup(move vertices: Vec<[f64; 3]>) -> Mesh {
+    let faces = {
+        let out: Vec<[i64; 3]> = []
+        for i in (0..vertices.len() / 3) {
+            let at = i.to_i64() * 3
+            out.push([at, at + 1, at + 2])
+        }
+        out
+    }
+    Mesh { vertices, faces }
+}
+
+priv fn u32_at(data: [u8], at: u64) -> u32 { std.bytes.load_u32_le(data, at) }
+
+priv fn f32_at(data: [u8], at: u64) -> f64 { std.f32.from_bits(u32_at(data, at)).to_f64() }
+
+priv fn float(token: [u8]) -> f64 fails { Bad } {
+    match (if text.utf8(token) is .Some(t) { text.float(t) } else { Option<f64>.None }) { .Some(v) => v, .None => fail invalid("could not convert string to float: '${shown(token)}'") }
+}
+
+priv fn stl(data: [u8]) -> Vec<Mesh> fails { Bad } {
+    if data.len() >= 84 {
+        let count = u32_at(data, 80).to_u64()
+        if data.len() == 84 + count * 50 {
+            if count > MAX_TRIANGLES { fail unsupported("Triangle limit exceeded.") }
+            let vertices: Vec<[f64; 3]> = []
+            for record in 0..count {
+                for corner in 0..3 {
+                    let at = 84 + record * 50 + 12 + corner * 12
+                    vertices.push([f32_at(data, at), f32_at(data, at + 4), f32_at(data, at + 8)])
+                }
+            }
+            return [soup(vertices)]
+        }
+    }
+    let at: u64 = 0
+    while at < data.len() && data[at] < 128 { at += 1 }
+    if at < data.len() {
+        fail .Invalid(
+            "UnicodeDecodeError",
+            "'ascii' codec can't decode byte 0x${text.hex(data[at].to_u64(), 2)} in position ${at}: ordinal not in range(128)",
+        )
+    }
+    let lines = lines_of(data)
+    if lines.is_empty() || !seq.starts_with(lines[0], text.bytes("solid"))
+        || !seq.starts_with(lines[lines.len() - 1], text.bytes("endsolid")) { fail invalid("Incomplete STL header, triangle records, or footer.") }
+    let vertices: Vec<[f64; 3]> = []
+    let i: u64 = 1
+    while i + 1 < lines.len() {
+        let facet = lines[i..std.num.min((i + 7), lines.len())]
+        if facet.len() != 7 || !seq.starts_with(facet[0], text.bytes("facet normal "))
+            || facet[1] != text.bytes("outer loop") || facet[5] != text.bytes("endloop") || facet[6] != text.bytes("endfacet") { fail invalid("Malformed ASCII STL facet.") }
+        for line in facet[2..5] {
+            // The footer follows every facet line, so `strtod` stays inside the file.
+            if vertex(line) is .Some(point) {
+                vertices.push(point)
+                continue
+            }
+            let tokens = pieces(line, blank)
+            if tokens.len() != 4 || tokens[0] != text.bytes("vertex") { fail invalid("Malformed ASCII STL vertex.") }
+            vertices.push([float(tokens[1])?, float(tokens[2])?, float(tokens[3])?])
+        }
+        if vertices.len() > MAX_VERTICES { fail unsupported("Triangle limit exceeded.") }
+        i += 7
+    }
+    if i + 1 != lines.len() { fail invalid("Incomplete ASCII STL facet.") }
+    [soup(vertices)]
+}
+
+priv fn obj(data: [u8]) -> Vec<Mesh> fails { Bad } {
+    if text.invalid_at(data) is .Some(at) { fail Bad.Invalid("UnicodeDecodeError", "'utf-8' codec can't decode byte in position $at") }
+    let mesh = Mesh { vertices: [], faces: [] }
+    for line in lines_of(data) {
+        let size: u64 = 0
+        while size < line.len() && line[size] != '#' { size += 1 }
+        let fields = pieces(line[..size], blank)
+        if fields.is_empty() { continue }
+        if fields[0] == text.bytes("v") {
+            if fields.len() != 4 { fail unsupported("Only XYZ OBJ vertices are supported.") }
+            mesh.vertices.push([float(fields[1])?, float(fields[2])?, float(fields[3])?])
+        } else if fields[0] == text.bytes("f") {
+            if fields.len() != 4 { fail unsupported("Only triangle OBJ faces are supported.") }
+            let indices: [i64; 3] = [0i64; 3]
+            for i in 0..3 {
+                let size: u64 = 0
+                while size < fields[i + 1].len() && fields[i + 1][size] != '/' { size += 1 }
+                let word = shown(fields[i + 1][..size])
+                indices[i] = match text.int(word) { .Some(v) => v, .None => fail invalid("invalid literal for int() with base 10: '${word}'") }
+            }
+            if (seq.any(indices, { i => i == 0 })) { fail invalid("OBJ vertex index zero is invalid.") }
+            let count = mesh.vertices.len().to_i64()
+            mesh.faces.push([obj_at(count, indices[0]), obj_at(count, indices[1]), obj_at(count, indices[2])])
+        } else if (seq.any(["l", "p", "curv", "surf"], { k => fields[0] == text.bytes(k) })) { fail unsupported("Non-triangle OBJ geometry is not supported.") }
+        if mesh.vertices.len() > MAX_VERTICES || mesh.faces.len() > MAX_TRIANGLES { fail unsupported("Mesh size limit exceeded.") }
+    }
+    [mesh]
+}
+
+priv fn obj_at(count: i64, i: i64) -> i64 { if i > 0 { i - 1 } else { count + i } }
+
+priv fn multiply(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let out: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    for r in 0..4 { for c in 0..4 { for k in 0..4 { out[r][c] += a[r][k] * b[k][c] } } }
+    out
+}
+
+priv fn need(value: json.Json, key: str) -> view json.Json fails { Bad } { match value.get(key) { .Some(v) => v, .None => fail key_error(key) } }
+
+priv fn indexed(items: json.Json, index: json.Json) -> view json.Json from { items } fails { Bad } {
+    let at = index.int() ?? -1
+    match items {
+        .Arr(found) => {
+            if at < 0 || at.to_u64() >= found.len() { fail invalid("GLB index out of bounds.") }
+            found[at.to_u64()]
+        }
+        _ => fail invalid("GLB index out of bounds.")
+    }
+}
+
+priv fn numbers(node: json.Json, key: str, fallback: [f64]) -> Vec<f64> {
+    if node.get(key) is .Some(v) { [x.num() ?? std.f64.NAN for x in v.items()] } else { fallback.to_vec() }
+}
+
+priv fn transform(node: json.Json) -> [[f64; 4]; 4] fails { Bad } {
+    let matrix: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    if node.has("matrix") {
+        let m = numbers(node, "matrix", [])
+        if m.len() != 16 { fail invalid("cannot reshape array into shape (4,4)") }
+        for r in 0..4 { for c in 0..4 { matrix[r][c] = m[c * 4 + r] } }
+    } else {
+        let q = numbers(node, "rotation", [0.0, 0.0, 0.0, 1.0])
+        let s = numbers(node, "scale", [1.0, 1.0, 1.0])
+        let t = numbers(node, "translation", [0.0, 0.0, 0.0])
+        if q.len() != 4 || s.len() != 3 || t.len() != 3 { fail invalid("Invalid GLB affine transform.") }
+        let (x, y, z, w) = (q[0], q[1], q[2], q[3])
+        let length = x * x + y * y + z * z + w * w
+        // `math.isclose(length, 1, abs_tol=1e-5)`.
+        if !((length - 1.0).abs() <= (1.0e-9 * length.abs().max(1.0)).max(1.0e-5)) { fail invalid("Invalid GLB rotation quaternion.") }
+        let rotation: [[f64; 3]; 3] = [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ]
+        for r in 0..3 {
+            for c in 0..3 { matrix[r][c] = rotation[r][c] * s[c] }
+            matrix[r][3] = t[r]
+        }
+        matrix[3][3] = 1.0
+    }
+    if (seq.any(matrix, { row => seq.any(row, { v => !v.is_finite() }) }) || matrix[3] != [0.0, 0.0, 0.0, 1.0]) { fail invalid("Invalid GLB affine transform.") }
+    matrix
+}
+
+/// The rows of an accessor: positions as three floats, or indices in the first place.
+priv fn accessor(doc: json.Json, binary: [u8], index: json.Json, position: bool) -> Vec<[f64; 3]> fails { Bad } {
+    let acc = indexed(need(doc, "accessors")?, index)?
+    if (acc.has("sparse") || (if acc.get("normalized") is .Some(v) { v.truthy() } else { false })) { fail unsupported("Sparse/normalized accessors are unsupported.") }
+    let kind: view str = need(acc, "type")?.str() ?? ""
+    let component = need(acc, "componentType")?.int() ?? 0
+    let size: i64 = match (position, component) {
+        (true, 5126) => 4
+        (false, 5121) => 1
+        (false, 5123) => 2
+        (false, 5125) => 4
+        _ => 0
+    }
+    if (kind != (if position { "VEC3" } else { "SCALAR" }) || size == 0) { fail unsupported("Unsupported position or index accessor.") }
+    let count = match need(acc, "count")?.int() {
+        .Some(c) if num.inside(c, MAX_VERTICES + 1) => c
+        _ => fail unsupported("Accessor size limit exceeded.")
+    }
+    let shown = indexed(need(doc, "bufferViews")?, need(acc, "bufferView")?)?
+    if (if shown.get("buffer") is .Some(b) { !seq.is(b.num(), 0.0) } else { false }) { fail invalid("Invalid GLB buffer reference.") }
+    let width: i64 = if position { 3 } else { 1 }
+    let stride = accessor_field(shown, "byteStride", size * width)
+    let start = accessor_field(shown, "byteOffset", 0)
+    let local = accessor_field(acc, "byteOffset", 0)
+    let length = need(shown, "byteLength")?.int() ?? 0
+    let end = if count > 0 {
+        std.i64.saturating_add(std.i64.saturating_add(std.i64.saturating_mul((count - 1), stride), local), size * width)
+    } else { local }
+    if start < 0 || local < 0 || stride < size * width || end > length
+        || std.i64.saturating_add(start, length) > binary.len().to_i64() { fail invalid("GLB accessor exceeds its buffer view.") }
+    let rows: Vec<[f64; 3]> = []
+    for i in 0..count {
+        let at = (start + local + i * stride).to_u64()
+        let row: [f64; 3] = [0.0; 3]
+        for k in 0..width.to_u64() {
+            let from = at + k * size.to_u64()
+            row[k] = match component {
+                5126 => f32_at(binary, from)
+                5121 => binary[from].to_f64()
+                5123 => std.bytes.load_u16_le(binary, from).to_f64()
+                _ => u32_at(binary, from).to_f64()
+            }
+        }
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn accessor_field(row: json.Json, key: str, fallback: i64) -> i64 { row.int_at(key) ?? fallback }
+
+priv struct Scene {
+    meshes: Vec<Mesh>,
+    triangles: u64,
+    vertices: u64,
+    seen: Set<i64>,
+}
+
+priv fn Scene.visit(mut this: Scene, doc: json.Json, binary: [u8], index: json.Json, parent: [[f64; 4]; 4]) fails { Bad } {
+    if this.seen.len() >= 4096 { fail unsupported("Scene node limit exceeded.") }
+    let id = index.int() ?? -1
+    if this.seen.contains(id) { fail invalid("Repeated/cyclic GLB scene node.") }
+    let _ = this.seen.insert(id)
+    let node = indexed(need(doc, "nodes")?, index)?
+    let world = multiply(parent, transform(node)?)
+    if node.get("mesh") is .Some(mesh) {
+        let out = Mesh { vertices: [], faces: [] }
+        for primitive in need(indexed(need(doc, "meshes")?, mesh)?, "primitives")?.items() {
+            if ((if primitive.get("mode") is .Some(m) { !seq.is(m.num(), 4.0) } else { false })
+                || visit_set(primitive, "targets") || visit_set(primitive, "extensions")) { fail unsupported("Only uncompressed triangle GLB primitives are supported.") }
+            let positions = accessor(doc, binary, need(need(primitive, "attributes")?, "POSITION")?, true)?
+            this.vertices += positions.len()
+            if this.vertices > MAX_VERTICES { fail unsupported("Scene vertex limit exceeded.") }
+            let indices = match primitive.get("indices") {
+                .Some(i) => [r[0].to_i64() for r in accessor(doc, binary, i, false)?]
+                .None => [i.to_i64() for i in 0..positions.len()]
+            }
+            if (indices.len() % 3 != 0 || seq.any(indices, { i => i >= positions.len().to_i64() })) { fail invalid("Invalid GLB triangle indices.") }
+            this.triangles += indices.len() / 3
+            if this.triangles > MAX_TRIANGLES { fail unsupported("Triangle limit exceeded.") }
+            let w = world
+            let det = w[0][0] * (w[1][1] * w[2][2] - w[1][2] * w[2][1]) - w[0][1] * (w[1][0] * w[2][2] - w[1][2] * w[2][0]) + w[0][2] * (w[1][0] * w[2][1] - w[1][1] * w[2][0])
+            let offset = out.vertices.len().to_i64()
+            let t: u64 = 0
+            while t < indices.len() {
+                // A mirrored transform flips glTF's front face.
+                let (b, c) = if det < 0.0 { (indices[t + 2], indices[t + 1]) } else { (indices[t + 1], indices[t + 2]) }
+                out.faces.push([indices[t] + offset, b + offset, c + offset])
+                t += 3
+            }
+            for p in positions {
+                let moved: [f64; 3] = [0.0; 3]
+                for r in 0..3 { moved[r] = p[0] * w[r][0] + p[1] * w[r][1] + p[2] * w[r][2] + w[r][3] }
+                out.vertices.push(moved)
+            }
+            if out.vertices.len() > MAX_VERTICES { fail unsupported("Vertex limit exceeded.") }
+        }
+        this.meshes.push(out)
+    }
+    if node.get("children") is .Some(children) { for child in children.items() { this.visit(doc, binary, child, world)? } }
+}
+
+priv fn visit_set(primitive: json.Json, key: str) -> bool { if primitive.get(key) is .Some(v) { v.truthy() } else { false } }
+
+priv fn glb(data: [u8]) -> Vec<Mesh> fails { Bad } {
+    if data.len() < 20 || data[..4] != text.bytes("glTF") || u32_at(data, 4) != 2
+        || u32_at(data, 8).to_u64() != data.len() { fail invalid("Invalid or truncated GLB header.") }
+    let chunks: Vec<([u8], [u8])> = []
+    let offset: u64 = 12
+    while offset < data.len() {
+        if offset + 8 > data.len() { fail .Invalid("error", "unpack_from requires a buffer of at least 8 bytes") }
+        let size = u32_at(data, offset).to_u64()
+        let kind = data[offset + 4..offset + 8]
+        offset += 8
+        if (size % 4 != 0 || offset + size > data.len() || seq.any(chunks, { c => c.0 == kind })) { fail invalid("Invalid GLB chunk bounds.") }
+        chunks.push((kind, data[offset..offset + size]))
+        offset += size
+    }
+    let header = match glb_chunk(chunks, text.bytes("JSON")) { .Some(v) => v, .None => fail Bad.Invalid("KeyError", "b'JSON'") }
+    let doc = match json.parse(text.lossy(header)) { .Ok(v) => v, .Err(e) => fail Bad.Invalid("JSONDecodeError", e) }
+    let binary = glb_chunk(chunks, text.bytes("BIN\u{0}")) ?? []
+    if glb_set(doc, "extensionsRequired") || glb_set(doc, "animations") || glb_set(doc, "skins") { fail unsupported("Only static, uncompressed GLB triangles are supported.") }
+    let buffers = if doc.get("buffers") is .Some(b) { b.items().to_vec() } else { [] }
+    if buffers.len() != 1 || buffers[0].has("uri") {
+        fail unsupported("Only an embedded GLB buffer is supported; external files are not read.")
+    }
+    let length = need(buffers[0], "byteLength")?.int() ?? -1
+    if length < 0 || length.to_u64() > binary.len() { fail invalid("Invalid GLB buffer length.") }
+    let zero = json.Json.Int(0)
+    let scene: view json.Json = indexed(need(doc, "scenes")?, doc.get("scene") ?? zero)?
+    let identity: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    for i in 0..4 { identity[i][i] = 1.0 }
+    let body = binary[..length.to_u64()]
+    let walk = Scene { meshes: [], triangles: 0, vertices: 0, seen: Set.new() }
+    if scene.get("nodes") is .Some(nodes) { for index in nodes.items() { walk.visit(doc, body, index, identity)? } }
+    walk.meshes
+}
+
+priv fn glb_chunk(chunks: Vec<([u8], [u8])>, name: [u8]) -> Option<[u8]> {
+    if (seq.find_copy(chunks, { c => c.0 == name })) is .Some(c) { .Some(c.1) } else { .None }
+}
+
+priv fn glb_set(doc: json.Json, key: str) -> bool { if doc.get(key) is .Some(v) { v.truthy() } else { false } }
+
+priv fn check(meshes: [Mesh]) -> json.Json fails { Bad } {
+    let ids = geom_validation.mesh.Table.new()
+    let nodes = geom_validation.mesh.Table.new()
+    let points: Vec<[f64; 3]> = []
+    let triangles: Vec<[u64; 3]> = []
+    let (degenerate, duplicate) = (0i64, 0i64)
+    for mesh_id in 0..meshes.len() {
+        if (seq.any(meshes[mesh_id].vertices, { v => seq.any(v, { c => !c.is_finite() }) })) { fail invalid("Mesh contains non-finite or malformed coordinates.") }
+        let seen: Set<(u64, u64, u64)> = Set.new()
+        for face in meshes[mesh_id].faces {
+            if (seq.any(face, { i => (i < 0 || i >= meshes[mesh_id].vertices.len().to_i64()) })) { fail invalid("Triangle vertex index out of bounds.") }
+            let corners: [[f64; 3]; 3] = [
+                meshes[mesh_id].vertices[face[0].to_u64()],
+                meshes[mesh_id].vertices[face[1].to_u64()],
+                meshes[mesh_id].vertices[face[2].to_u64()],
+            ]
+            let keys: [u64; 3] = [0u64; 3]
+            for k in 0..3 {
+                // Two numbers make the key: the node's x and y folded with its z and mesh.
+                let xy = ids.entry(check_bits(corners[k][0]), check_bits(corners[k][1]), ids.values.len())
+                keys[k] = nodes.entry((mesh_id << 40) | xy, check_bits(corners[k][2]), points.len())
+                if keys[k] == points.len() { points.push(corners[k]) }
+            }
+            let a = corners[0]
+            let b = corners[1]
+            let c = corners[2]
+            let ab: [f64; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+            let ac: [f64; 3] = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+            let cross: [f64; 3] = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]]
+            if (seq.any(cross, { v => !v.is_finite() })) { fail unsupported("Triangle geometry exceeds the numeric validation range.") }
+            let signature = keys
+            signature.sort()
+            if (signature[0] == signature[1] || signature[1] == signature[2] || seq.all(cross, { v => v == 0.0 })) { degenerate += 1 }
+            // A set of corners, so two equal corners count once.
+            if signature[0] == signature[1] { signature[1] = signature[2] }
+            if signature[1] == signature[2] { signature[2] = std.u64.MAX }
+            let corner_set = (signature[0], signature[1], signature[2])
+            if seen.contains(corner_set) { duplicate += 1 } else { seen.insert(corner_set) }
+            triangles.push(keys)
+        }
+    }
+    let edges = geom_validation.mesh.Edges.new()
+    let components = geom_validation.mesh.UnionFind.new()
+    for i in 0..triangles.len() {
+        let a = triangles[i][0]
+        let b = triangles[i][1]
+        let c = triangles[i][2]
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let first = edges.add(i, u, v)
+            components.union(i, first)
+        }
+    }
+    let open: u64 = {
+        let count: u64 = 0
+        for u in edges.uses { if u.len() == 1 { count += 1 } }
+        count
+    }
+    let many: u64 = {
+        let count: u64 = 0
+        for u in edges.uses { if u.len() > 2 { count += 1 } }
+        count
+    }
+    let winding: u64 = {
+        let count: u64 = 0
+        for u in edges.uses { if u.len() == 2 && u[0].1 == u[1].1 { count += 1 } }
+        count
+    }
+    // Duplicate and degenerate triangles are defects of the written bytes, even if a reader would heal them.
+    let pinch: Option<(u64, Vec<u64>)> = if degenerate > 0 || many > 0 { .None } else { geom_validation.mesh.find_pinch(triangles, Set.new(), edges) }
+    let watertight = !triangles.is_empty() && open == 0 && many == 0
+    let manifold = watertight && winding == 0 && pinch.is_none() && degenerate == 0 && duplicate == 0
+    let parts: Set<u64> = Set.new()
+    for i in 0..triangles.len() { let _ = parts.insert(components.find(i)) }
+    let count = parts.len()
+    json.obj([
+        ("status", .Str(if manifold { "pass" } else { "fail" })),
+        ("triangle_count", .Int(triangles.len().to_i64())),
+        ("vertex_count", .Int(points.len().to_i64())),
+        ("watertight", .Bool(watertight)),
+        ("manifold", .Bool(manifold)),
+        ("winding_consistent", .Bool((winding == 0))),
+        ("component_count", .Int(count.to_i64())),
+        ("closed_component_count", if manifold { .Int(count.to_i64()) } else { json.Json.Null }),
+        ("open_edge_count", .Int(open.to_i64())),
+        ("non_manifold_edge_count", .Int(many.to_i64())),
+        ("inconsistent_winding_edge_count", .Int(winding.to_i64())),
+        ("degenerate_triangle_count", .Int(degenerate)),
+        ("duplicate_triangle_count", .Int(duplicate)),
+        ("pinch_vertex", match move pinch { .Some((v, _)) => json.arr(points[v]), .None => json.Json.Null }),
+    ])
+}
+
+priv fn check_bits(v: f64) -> u64 { std.f64.to_bits((v + 0.0)) }
+
+priv fn initial(path: str) -> json.Json {
+    json.obj([
+        ("checked_file", .Str(text.copy(path))),
+        ("status", .Str("error")),
+        ("is_valid", json.Json.Null),
+        ("sha256", json.Json.Null),
+        ("triangle_count", json.Json.Null),
+        ("watertight", json.Json.Null),
+        ("manifold", json.Json.Null),
+        ("first_failure", json.Json.Null),
+        ("undetermined_layer", json.Json.Null),
+        ("layers", json.obj([])),
+        ("welding", .Str("exact stored coordinates within each GLB node; global for STL/OBJ")),
+        (
+            "scope",
+            .Str("Closed, consistently wound manifold surface; no self-intersection, dimension, material, or printability checks. No mesh repair is performed."),
+        ),
+    ])
+}
+
+priv fn set_layer(mut report: json.Json, name: str, move entry: json.Json) { report.edit_at("layers") { mut layers => layers.set(name, entry.clone()) } }
+
+priv fn save(report: json.Json, output: str) needs { std.sys.Fs } {
+    let temporary = paths.with_extension(output, "tmp")
+    if (try files.write(temporary, report.dumps())).is_ok() { let _ = try std.sys.Fs.rename(temporary, output) }
+}
+
+priv fn read_and_check(path: str, output: str, mut report: json.Json, mut stage: str) needs { std.sys.Fs } fails { Bad } {
+    let data = files.read_head(path, MAX_BYTES + 1) catch { e => fail read_and_check_io(e) }
+    if data.len() > MAX_BYTES { fail .Unsupported("File exceeds ${MAX_BYTES} byte validation limit.") }
+    report.set("sha256", .Str(geom_base.sha256(data)))
+    let extension = if paths.extension(path) is .Some(e) { e.lower() } else { "" }
+    let meshes = match extension {
+        "stl" => stl(data)?
+        "obj" => obj(data)?
+        "glb" => glb(data)?
+        _ => fail unsupported("Unsupported written mesh format.")
+    }
+    report.set("triangle_count", .Int({
+        let total: u64 = 0
+        for m in meshes { total += m.faces.len() }
+        total
+    }.to_i64()))
+    set_layer(mut report, "file_parse", json.obj([("status", .Str("pass"))]))
+    save(report, output)
+    stage = "mesh_manifold"
+    let mesh = check(meshes)?
+    set_layer(mut report, "mesh_manifold", mesh.clone())
+    for key in ["triangle_count", "watertight", "manifold", "status"] { report.set(key, mesh.at(key).to_owned()) }
+    let good = text.is(mesh.str_at("status"), "pass")
+    report.set("is_valid", .Bool(good))
+    report.set("first_failure", if good { json.Json.Null } else { .Str("mesh_manifold") })
+    let issues = {
+        let out: Vec<str> = []
+        for pair in [
+            ("open_edge_count", "open edge(s)"),
+            ("non_manifold_edge_count", "edge(s) shared by more than two triangles"),
+            ("inconsistent_winding_edge_count", "edge(s) with inconsistent winding"),
+            ("degenerate_triangle_count", "degenerate triangle(s)"),
+            ("duplicate_triangle_count", "duplicate triangle(s)"),
+        ] {
+            if read_and_check_count(mesh, pair.0) != 0 { out.push("${read_and_check_count(mesh, pair.0)} ${pair.1}") }
+        }
+        out
+    }
+    if mesh.get("pinch_vertex") is .Some(pinch) && !pinch.is_null() { issues.push("a pinched vertex at ${geom_base.py_repr(pinch)}") }
+    if read_and_check_count(mesh, "triangle_count") == 0 { issues.push("no surface triangles") }
+    let message = if good { "Written mesh is a closed, consistently wound manifold surface." } else {
+        "Written mesh failed the closed-manifold check: ${text.join(issues, "; ")}. The file was retained, but should not be handed off as a validated mesh."
+    }
+    report.set("message", .Str(message))
+}
+
+priv fn read_and_check_io(move e: std.sys.IoError) -> Bad { .Unsupported(files.reason(e)) }
+
+priv fn read_and_check_count(mesh: json.Json, key: str) -> i64 { (mesh.int_at(key) ?? 0) }
+
+/// `_validate`: the report, saved to `output` after each finished layer.
+priv fn validate(path: str, output: str) needs { std.sys.Fs } {
+    let report = initial(path)
+    let stage = "file_parse"
+    match (try read_and_check(path, output, mut report, mut stage)) {
+        .Ok(_) => {}
+        .Err(.Unsupported(why)) => {
+            report.set("status", .Str("error"))
+            report.set("is_valid", json.Json.Null)
+            report.set("undetermined_layer", .Str(stage.clone()))
+            report.set("message", .Str(why.clone()))
+            set_layer(mut report, stage, json.obj([("status", .Str("error")), ("message", .Str(why))]))
+        }
+        .Err(.Invalid(kind, why)) => {
+            let message = "Invalid written mesh: ${kind}: ${why}"
+            report.set("status", .Str("fail"))
+            report.set("is_valid", .Bool(false))
+            report.set("first_failure", .Str(stage.clone()))
+            report.set("message", .Str(message.clone()))
+            set_layer(mut report, stage, json.obj([("status", .Str("fail")), ("message", .Str(message))]))
+        }
+    }
+    save(report, output)
+}
+
+/// `validate_written_mesh`: the check in a forked copy under a time limit (30 seconds when `timeout_s` is None).
+pub fn validate_written_mesh(path: str, timeout_s: Option<f64>) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let started = std.sys.Clock.now()
+    let budget = timeout_s ?? 30.0
+    let state: Option<(str, str)> = .None
+    let found: Option<json.Json> = .None
+    match (try geom_validation.worker.scratch("agentcad-written-mesh-")) {
+        .Ok(temp) => {
+            let output = paths.join(temp, "report.json")
+            let full = paths.resolve(path).clone()
+            let child = geom_validation.worker.split()
+            if child == 0 {
+                validate(full, output)
+                geom_validation.worker.leave(0)
+            }
+            if child < 0 { state = .Some(("error", "Could not start written-mesh worker: fork failed")) } else {
+                match geom_validation.worker.wait(child, .Some(budget)) {
+                    .None => { state = .Some(("timeout", "Written-mesh validation exceeded ${pyfmt.general(budget)}s; validity is unknown.")) }
+                    .Some(0) => {}
+                    .Some(code) => { state = .Some(("error", "Written-mesh worker exited ${code}.")) }
+                }
+            }
+            found = project.read_json(output).ok()
+            let _ = try files.remove_all(temp)
+        }
+        .Err(e) => { state = .Some(("error", "Could not start written-mesh worker: ${files.reason(e)}")) }
+    }
+    let report = match move found {
+        .Some(r) => r
+        .None => {
+            if state.is_none() { state = .Some(("error", "Written-mesh worker returned no readable report.")) }
+            initial(path)
+        }
+    }
+    if state is .Some((status, detail)) {
+        let parsed = text.is(report.at("layers").at("file_parse").str_at("status"), "pass")
+        let layer = if parsed { "mesh_manifold" } else { "file_parse" }
+        report.set("status", .Str(status.clone()))
+        report.set("is_valid", json.Json.Null)
+        report.set("first_failure", json.Json.Null)
+        report.set("undetermined_layer", .Str(layer.clone()))
+        report.set("message", .Str(detail.clone()))
+        set_layer(mut report, layer, json.obj([("status", .Str(status)), ("message", .Str(detail))]))
+    }
+    report.set("checked_file", .Str(text.copy(path)))
+    report.set("budget_s", match timeout_s { .Some(t) => .Float(t), .None => .Int(30) })
+    report.set("duration_ms", .Int(pyfmt.round((std.sys.Clock.now() - started).to_f64() / 1.0e9 * 1000.0, 0).to_i64()))
+    report
+}

@@ -1,0 +1,191 @@
+// The `cloud ...` commands (commands/cloud.py). All network behavior is in `cloud`.
+namespace cmd_cloud
+
+/// These responses carry no project fields, and Python leaves no line in the session log for them.
+priv fn emit_result(move result: json.Json) needs { std.sys.Stdio } fails { project.Stop } {
+    project.say(result.dumps())
+    if (match result.str_at("status") { .Some("error") | .Some("failed") => true, _ => false }) { fail .Exit(1) }
+}
+
+/// Calls an operation with the named parameters of the command line, under the method's argument names.
+priv fn emit(operation: str, args: cmdline.Args, names: [(str, str)], move extra: Vec<(str, json.Json)>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let given = json.Json.Obj([])
+    for (argument, parameter) in names { given.set(argument, args.get(parameter).to_owned()) }
+    for (key, value) in move extra { given.set(key, value) }
+    emit_result(cloud.client.cloud_call(operation, "remote_cli", given))?
+}
+
+priv fn plain(operation: str, args: cmdline.Args, names: [str]) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let pairs: Vec<(str, str)> = [(n.clone(), n.clone()) for n in names]
+    emit(operation, args, pairs, [])?
+}
+
+pub fn projects_create(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("create_project", args, ["name", "runtime"])? }
+
+pub fn projects_list(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("projects", args, [])? }
+
+pub fn projects_get(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("project", args, ["project"])? }
+
+pub fn run(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let glb = text.is(args.str("mesh_format"), "glb")
+    emit("run", args, [
+        ("project", "project"),
+        ("script", "script"),
+        ("label", "label"),
+        ("idempotency_key", "idempotency_key"),
+        ("cwd", "cwd"),
+    ], [("export_glb", .Bool(glb))])?
+}
+
+pub fn import(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("import_step", args, ["project", "file", "idempotency_key", "cwd"])? }
+
+pub fn measure(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("measure", args, ["project", "version"])? }
+
+pub fn inspect(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    plain("inspect", args, ["project", "version", "ids", "summary", "limit", "validate_only", "idempotency_key"])?
+}
+
+pub fn check_spec(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("check_spec", args, ["project", "version", "spec_file", "idempotency_key", "cwd"])? }
+
+pub fn render(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("render", args, ["project", "version", "idempotency_key"])? }
+
+pub fn diff(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("diff", args, ["project", "from_version", "to_version", "idempotency_key"])? }
+
+pub fn export(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let given = (args.str("formats") ?? "").to_owned()
+    let formats: Vec<str> = [f.trim_view().to_owned() for f in std.text.split_views(given, ",")]
+    emit(
+        "export",
+        args,
+        [("project", "project"), ("version", "version"), ("idempotency_key", "idempotency_key")],
+        [("formats", json.arr(formats))],
+    )?
+}
+
+pub fn job(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let seconds: i64 = args.int("wait_seconds") ?? (if args.flag("wait") { 30 } else { 0 })
+    emit(
+        "job",
+        args,
+        [("project", "project"), ("job", "job"), ("experimental_changes", "experimental_changes")],
+        [("wait_seconds", .Int(seconds))],
+    )?
+}
+
+pub fn download(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    plain("download", args, ["project", "destination", "job", "kind", "version", "path", "overwrite", "cwd"])?
+}
+
+pub fn activity(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("activity", args, ["limit", "cursor"])? }
+
+/// Click drops ANSI escape sequences when the output is not a terminal.
+priv fn without_styles(shown: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < shown.len() {
+        let next = match text.find(shown[at..], "\u{1b}[") { .Some(i) => at + i, .None => shown.len() }
+        out.push(shown[at..next])
+        if next == shown.len() { break }
+        let after = next + 2
+        let end = after + (text.find_char(shown[after..], { c => !(text.is_digit(c) || c == ';' || c == '?') }) ?? shown.len() - after)
+        // The letter ends the sequence. Without one, the text stays as it is.
+        at = if end < shown.len() && text.starts_char(shown[end..], { c => text.is_ascii_alpha(c) }) { end + 1 } else {
+            out.push(shown[next..after])
+            after
+        }
+    }
+    out
+}
+
+pub fn docs(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Env, std.sys.Stdio } fails { project.Stop } {
+    let result = cloud.docs.read(args.str("page"))
+    if text.is(result.str_at("status"), "error") || !text.is(args.str("output_format"), "markdown") { return emit_result(result)? }
+    let content = match result.str_at("content") {
+        .Some(c) => c.to_owned()
+        .None => {
+            let pages = {
+                let out: Vec<str> = []
+                for item in result.at("pages").items() {
+                    out.push("- ${docs_text(item, "id")}: ${docs_text(item, "title")} (${docs_text(item, "availability")})\n  ${docs_text(item, "url")}")
+                }
+                out
+            }
+            "# Cloud guides\n\n${text.join(pages, "\n")}"
+        }
+    }
+    let shown = if host.C.stdout_is_terminal() != 0 { content.clone() } else { without_styles(content) }
+    if !content.ends_with("\n") { shown.push("\n") }
+    host.print(shown)
+}
+
+priv fn docs_text(item: json.Json, k: str) -> str { (item.str_at(k) ?? "").to_owned() }
+
+pub fn billing_prices(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("billing_prices", args, [])? }
+
+pub fn billing_status(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("billing", args, [])? }
+
+pub fn billing_statement(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("billing_statement", args, ["limit", "before"])? }
+
+pub fn billing_top_up(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let given = json.obj([
+        ("amount_usd", args.get("amount_usd").to_owned()),
+        ("idempotency_key", args.get("idempotency_key").to_owned()),
+        ("accepted_credit_terms_version", args.get("accept_credit_terms").to_owned()),
+        ("test_mode", args.get("test_mode").to_owned()),
+    ])
+    let result = cloud.client.cloud_call("billing_top_up", "remote_cli", given)
+    if text.is(result.str_at("status"), "success") {
+        let link: Option<str> = if result.str_at("checkout_url") is .Some(u) { .Some(u.to_owned()) } else { .None }
+        let open_now = !args.flag("no_browser") && text.is(result.str_at("checkout_state"), "open")
+        let opened = match move link { .Some(l) => open_now && browser.open(l), .None => false }
+        result.set("browser_opened", .Bool(opened))
+    }
+    emit_result(result)?
+}
+
+pub fn billing_top_up_status(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("billing_top_up_status", args, ["top_up_id", "test_mode"])? }
+
+pub fn changes_run(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    plain("stage", args, [
+        "project",
+        "script",
+        "label",
+        "idempotency_key",
+        "requirements_file",
+        "experimental_changes",
+        "cwd",
+    ])?
+}
+
+pub fn changes_show(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("change", args, ["project", "revision", "experimental_changes"])? }
+
+pub fn changes_download(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    plain(
+        "change_download",
+        args,
+        ["project", "revision", "destination", "kind", "experimental_changes", "overwrite", "cwd"],
+    )?
+}
+
+pub fn retention_status(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { plain("retention", args, [])? }
+
+priv fn duration(args: cmdline.Args) -> json.Json {
+    match args.str("after") {
+        .Some("1h") => .Int(3600)
+        .Some("1d") => .Int(86400)
+        .Some("7d") => .Int(604800)
+        .Some("30d") => .Int(2592000)
+        _ => json.Json.Null
+    }
+}
+
+pub fn retention_preview(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { emit("retention_preview", args, [], [("delete_after_seconds", duration(args))])? }
+
+pub fn retention_set(mut _: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    emit(
+        "retention_set",
+        args,
+        [("expected_revision", "revision"), ("confirmation", "confirm")],
+        [("delete_after_seconds", duration(args))],
+    )?
+}

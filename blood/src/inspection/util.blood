@@ -1,0 +1,147 @@
+// What the retention stores share.
+namespace inspection.util
+
+pub fn now() -> f64 needs { std.sys.Clock } { clock.now_ns().to_f64() / 1.0e9 }
+
+/// `datetime.fromtimestamp(value, timezone.utc).isoformat()` with "Z". None outside the years of `datetime`.
+pub fn utc(value: f64) -> Option<str> {
+    if !(value >= -62135596800.0 && value < 253402300800.0) { return .None }
+    let whole = value.floor()
+    let micros = geom_base.round_even((value - whole) * 1.0e6).to_i64()
+    let total = whole.to_i64() * 1_000_000 + micros
+    if total.abs() < 9_000_000_000_000_000 {
+        let text_ = clock.iso(total * 1000)
+        return .Some("${text.strip_suffix(text_, "+00:00") ?? text_}Z")
+    }
+    // Beyond what nanoseconds hold, only the date matters, and it repeats every 400 years.
+    let cycle = 146097 * 86400
+    let cycles = whole.to_i64() / cycle
+    let text_ = clock.iso((whole.to_i64() - cycles * cycle) * 1_000_000_000)
+    let year = text.int(std.text.get_view(text_, 0, 4)?)?
+    .Some("${text.zeros(year + cycles * 400, 4)}${text.strip_suffix(std.text.get_view(text_, 4, text_.len())?, "+00:00")?}Z")
+}
+
+/// The time of `datetime.fromisoformat(text)` with "Z" for the offset.
+pub fn from_iso(text_: str) -> Option<(f64, bool)> {
+    let bytes = text.bytes(text_)
+    if !std.text.is_ascii(text_) || bytes.len() < 10 { return .None }
+    let (y, m, d): (i64, i64, i64) = (from_iso_number(text_, 0, 4)?, from_iso_number(text_, 5, 7)?, from_iso_number(text_, 8, 10)?)
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    let lengths: [i64; 12] = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if bytes[4] != '-' || bytes[7] != '-' || y < 1 || m < 1 || m > 12 || d < 1 || d > lengths[(m - 1).to_u64()] { return .None }
+    let march: i64 = if m > 2 { y } else { y - 1 }
+    let day: i64 = 365 * march + march / 4 - march / 100 + march / 400 + (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1 - 719468
+    let seconds = (day * 86400).to_f64()
+    let rest: view str = text_[10..]
+    let aware = false
+    if !rest.is_empty() {
+        let zone: Option<u64> = if (text.find_char(rest[1..], { c => c == 'Z' || c == '+' || c == '-' })) is .Some(i) { .Some(i + 1) } else { .None }
+        let (clock_, zone): (str, str) = match zone {
+            .Some(i) => (rest[1..i].clone(), rest[i..].clone())
+            .None => (rest[1..].clone(), "")
+        }
+        let fields = text.splitn(clock_, 3, ":")
+        seconds += (from_iso_two(.Some(fields[0]), 24)? * 3600).to_f64()
+        if seq.get(fields, 1) is .Some(minute) { seconds += (from_iso_two(.Some(minute), 60)? * 60).to_f64() }
+        if fields.len() > 2 {
+            let last = "${fields[2]}"
+            let (s, fraction): (str, str) = match text.split_once(last, ".") { .Some(p) => p, .None => (last.clone(), "") }
+            seconds += from_iso_two(.Some(s), 60)?.to_f64()
+            if !fraction.is_empty() { seconds += text.float("0.${fraction}")? }
+        }
+        rest = zone
+        if rest == "Z" { aware = true } else if !rest.is_empty() {
+            let (hours, minutes) = text.split_once(rest[1..], ":")?
+            let offset = (from_iso_two(.Some(hours), 24)? * 3600 + from_iso_two(.Some(minutes), 60)? * 60).to_f64()
+            seconds -= if rest.starts_with("-") { -offset } else { offset }
+            aware = true
+        }
+    }
+    .Some((seconds, aware))
+}
+
+priv fn from_iso_number(text_: str, from: u64, to: u64) -> Option<i64> {
+    let part = std.text.get_view(text_, from, to)?
+    if (seq.all(text.bytes(part), { b => std.text.is_ascii_digit(b) })) { text.int(part) } else { .None }
+}
+
+priv fn from_iso_two(s: Option<view str>, limit: i64) -> Option<i64> {
+    let s = s?
+    if s.len() != 2 { return .None }
+    if text.int(s) is .Some(v) && v >= 0 && v < limit { .Some(v) } else { .None }
+}
+
+/// The bytes that `atomic_write_json` writes.
+pub fn json_size(value: json.Json) -> i64 { versioning.json_bytes(value).len().to_i64() }
+
+pub fn write_json(path: str, value: json.Json) needs { host.C, std.sys.Fs } fails { inspection.Failure } {
+    versioning.atomic_write_json(path, value) catch { e => fail inspection.Failure.new("OSError", e.message) }
+}
+
+pub fn is_link(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).map { move m => (m.kind == .Symlink) }.unwrap_or(false) }
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { files.exists(path) }
+
+/// `_locked`: the flock of a file that is created here, or None after `wait_ms`.
+pub fn locked(path: str, wait_ms: i64) -> Option<host.Lock> needs { host.C, std.sys.Clock } fails { inspection.Failure } {
+    versioning.file_lock(path, wait_ms, 50) catch { e => fail inspection.Failure.new("OSError", e.message) }
+}
+
+pub const LOCK_WAIT_MS: i64 = 10_000
+
+pub fn mkdirs(path: str) needs { std.sys.Fs } fails { inspection.Failure } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail inspection.Failure.new("OSError", geom_manifest.os_text(e, text.copy(path))) }
+}
+
+pub fn io(move error: std.sys.IoError, path: str) -> inspection.Failure { inspection.Failure.new("OSError", geom_manifest.os_text(error, text.copy(path))) }
+
+/// The names in a folder, in the order that `os.scandir` and `glob` give them.
+pub fn names(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.list(folder)) {
+        .Ok(entries) => [e.name.clone() for e in entries]
+        .Err(_) => []
+    }
+}
+
+pub fn is_hex(text_: str, length: u64) -> bool {
+    text_.len() == length
+        && seq.all(text.bytes(text_), { b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// `Path(a) / b`, as text.
+pub fn join(folder: str, name: str) -> str {
+    if name.starts_with("/") { return geom_step.posix(name) }
+    geom_step.posix("${folder}/${name}")
+}
+
+/// `os.path.abspath`.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+    let full = if path.starts_with("/") { text.copy(path) } else { "${paths.cwd().clone()}/${path}" }
+    let parts: Vec<str> = []
+    for part in std.text.split_views(full, "/") {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.try_pop()
+            }
+            _ => parts.push(part.to_owned())
+        }
+    }
+    "/${text.join(parts, "/")}"
+}
+
+pub fn resolve(path: str) -> str needs { std.sys.Fs } { paths.resolve(path).clone() }
+
+pub fn path_of(text_: str) -> str { text.copy(text_) }
+
+/// `str(Path(p).parent)`.
+pub fn parent(path: str) -> str {
+    let shown = geom_step.posix(path)
+    match text.rfind(shown, "/") { .Some(0) => "/", .Some(i) => shown[..i].clone(), .None => "." }
+}
+
+/// The time of the last change in seconds, and the size.
+pub fn modified(path: str) -> (f64, i64) needs { std.sys.Fs } fails { inspection.Failure } {
+    let meta = files.stat(path) catch { e => fail io(e, path) }
+    (meta.modified.ns.to_f64() / 1.0e9, meta.len.to_i64())
+}

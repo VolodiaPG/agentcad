@@ -1,0 +1,516 @@
+// Project viewer registration and process ownership (project_viewer.py). The state files are shared with Python.
+namespace viewer.live
+
+/// Where the service's state lives: a configured build root has its own.
+pub struct Home {
+    dir: Option<str>,
+}
+
+/// Without a command's layout, as in the service itself.
+pub fn Home.ambient() -> Home { Home { dir: .None } }
+
+pub fn Home.for_layout(layout: project.layout.Layout) -> Home needs { std.sys.Fs } fails { project.layout.Fault } {
+    Home {
+        dir: if layout.configured() { .Some(layout.artifact_path(".agentcad/viewer")?) } else { .None },
+    }
+}
+
+pub fn Home.runtime_dir(home: Home, create: bool) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let path = match home.dir {
+        .Some(d) => d.clone()
+        .None => match std.sys.Env.var("AGENTCAD_VIEWER_HOME") {
+            .Some(v) => viewer.util.pure(v).clone()
+            .None => paths.join((std.sys.Env.var("HOME") ?? "/").clone(), ".cache/agentcad/viewer")
+        }
+    }
+    if create && !files.is_dir(path) {
+        if paths.parent(path) is .Some(parent) {
+            if !parent.is_empty() {
+                match (try std.sys.Fs.make_dir_all(parent)) { .Ok(v) => v, .Err(e) => return .Err(viewer.util.os_error(e, path)) }
+            }
+        }
+        if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) { if !files.is_dir(path) { return .Err(viewer.util.os_error(e, path)) } }
+    }
+    .Ok(paths.resolve(path))
+}
+
+pub fn Home.file(home: Home, name: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } { .Ok(paths.join(home.runtime_dir(true)?, name)) }
+
+/// An `flock` that ends with the returned value, and with the process.
+pub fn Home.locked(home: Home, name: str) -> Result<host.Lock, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let path = home.file("${name}.lock")?
+    let deadline = std.sys.Clock.now() + std.time.seconds(8).ns.to_u64()
+    loop {
+        if host.Lock.acquire(path, false) is .Ok(lock) { return .Ok(lock) }
+        if std.sys.Clock.now() >= deadline { return .Err("Viewer ${name} is busy; retry shortly.") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// Callers on the HTTP boundary must validate tokens before they make a path from one.
+pub fn Home.record_path(home: Home, token: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } { home.file("project-${token}.json") }
+
+pub fn Home.has_config(home: Home) -> bool needs { std.sys.Env, std.sys.Fs } {
+    home.runtime_dir(false).map { move d => files.is_file(paths.join(d, "config.json")) }.unwrap_or(false)
+}
+
+pub struct Config {
+    port: i64,
+    secret: str,
+}
+
+priv fn config_of(value: json.Json) -> Result<Config, str> {
+    let secret: view str = match value.str_at("secret") { .Some(v) => v, .None => return .Err("Viewer configuration has no secret.") }
+    .Ok(Config { port: value.int_at("port") ?? 0, secret: secret.to_owned() })
+}
+
+pub fn configuration(home: Home) -> Result<Config, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let _lock = home.locked("registry")?
+    defer host.Lock.release(move _lock)
+    let path = home.file("config.json")?
+    match viewer.util.read_json(path)? {
+        .Some(value) if !value.is_null() => config_of(value)
+        _ => {
+            let value = json.obj([("port", .Int(0)), ("secret", .Str(viewer.util.random_hex(32)))])
+            viewer.util.write_json(path, value)?
+            config_of(value)
+        }
+    }
+}
+
+priv fn token_for(secret: str, root: str) -> str needs { std.sys.Fs } { viewer.util.hmac_hex(text.bytes(secret), text.bytes(paths.resolve(root).clone())) }
+
+pub fn project_token(home: Home, root: str) -> Result<str, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } { .Ok(token_for(configuration(home)?.secret, root)) }
+
+/// The record of a project, or an empty object.
+pub fn record(home: Home, token: str) -> Result<json.Json, str> needs { std.sys.Env, std.sys.Fs } { .Ok(viewer.util.read_json(home.record_path(token)?)? ?? json.obj([])) }
+
+priv fn new_record(home: Home, token: str, root: str) -> Result<json.Json, str> needs { std.sys.Env, std.sys.Fs } {
+    .Ok(viewer.util.read_json(home.record_path(token)?)? ?? json.obj([("root", .Str(text.copy(root))), ("versions", json.obj([]))]))
+}
+
+/// What a viewer may be opened for.
+pub fn has_viewer(record: json.Json) -> bool {
+    seq.any(["latest", "experimental_changes", "views"], { k => (if record.get(k) is .Some(v) { v.truthy() } else { false }) })
+}
+
+priv fn attempt_started(record: json.Json) -> f64 { record.at("attempt").num_at("started_ns") ?? 0.0 }
+
+priv fn attempt(status: str, move label: json.Json, started_ns: i64) -> json.Json needs { std.sys.Clock } {
+    json.obj([
+        ("status", .Str(text.copy(status))),
+        ("label", label),
+        ("started_ns", .Int(started_ns)),
+        ("finished_at", .Float(viewer.util.now())),
+    ])
+}
+
+/// Registers a complete, successful viewer snapshot of a version. Version N never gives way to N-1.
+pub fn publish(home: Home, root: str, version_dir: str, started_ns: i64) -> Result<bool, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let root = paths.resolve(root)
+    let version_dir = if version_dir.starts_with("/") { viewer.util.pure(text.copy(version_dir)).clone() } else { paths.join(paths.cwd(), version_dir) }
+    let meta = viewer.util.read_json(paths.join(version_dir, "meta.json"))? ?? json.obj([])
+    let viewer_ok = text.is(meta.at("artifacts").at("viewer").str_at("status"), "success")
+    if !text.is(meta.str_at("status"), "success") || !viewer_ok
+        || !files.is_file(paths.join(version_dir, "viewer.html")) || !files.is_file(paths.join(version_dir, "output.glb")) { return .Ok(false) }
+    if !seq.is(paths.parent(version_dir), root) || paths.resolve(version_dir) != version_dir { return .Err("Viewer snapshot must be inside the project.") }
+    let token = project_token(home, root)?
+    let _lock = home.locked("registry")?
+    defer host.Lock.release(move _lock)
+    let record = new_record(home, token, root)?
+    let number = (match meta.num_at("version") { .Some(v) => v, .None => return .Err("'version'") }).to_i64()
+    let label = match meta.get("label").cloned() { .Some(v) => v, .None => return .Err("'label'") }
+    put(mut record, "versions", "$number", .Str(paths.join(version_dir, "viewer.html")))?
+    put(mut record, "version_labels", "$number", label.clone())?
+    let latest = record.at("latest").num_at("version") ?? 0.0
+    if number.to_f64() >= latest {
+        let item = json.obj([("version", .Int(number)), ("label", label.clone()), ("artifact", .Str("artifacts/${number}/viewer.html"))])
+        record.set("latest", item.clone())
+        record.set("active", item)
+        let _ = record.remove("viewer_config")
+    }
+    if started_ns.to_f64() >= attempt_started(record) { record.set("attempt", attempt("success", label, started_ns)) }
+    viewer.util.write_json(home.record_path(token)?, record)?
+    .Ok(true)
+}
+
+/// A failed run never makes or starts a viewer: it only notes itself beside a registered good build.
+pub fn record_failure(home: Home, root: str, label: str, status: str, started_ns: i64) -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !files.exists(home.file("config.json")?) { return .Ok(()) }
+    let token = project_token(home, root)?
+    let _lock = home.locked("registry")?
+    defer host.Lock.release(move _lock)
+    let path = home.record_path(token)?
+    if viewer.util.read_json(path)? is .Some(record) {
+        if record.truthy() && started_ns.to_f64() >= attempt_started(record) {
+            record.set("attempt", attempt(status, .Str(text.copy(label)), started_ns))
+            viewer.util.write_json(path, record)?
+        }
+    }
+    .Ok(())
+}
+
+/// An ordinary edit returns the unpinned page to the standard build follow (working_viewer.py `use_standard`).
+pub fn use_standard(home: Home, root: str) -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !home.has_config() { return .Ok(()) }
+    let token = project_token(home, root)?
+    let _lock = home.locked("registry")?
+    defer host.Lock.release(move _lock)
+    let path = home.record_path(token)?
+    if viewer.util.read_json(path)? is .Some(record) {
+        if (if record.get("experimental_changes") is .Some(v) { v.truthy() } else { false }) {
+            record.set("experimental_changes", .Bool(false))
+            viewer.util.write_json(path, record)?
+        }
+    }
+    .Ok(())
+}
+
+/// One request to the service. Err for no connection, a status other than 200, or an answer that is not JSON.
+pub fn request(config: Config, route: str, payload: Option<view json.Json>, timeout: std.time.Duration) -> Result<json.Json, str> needs { std.sys.Clock, std.sys.Net } {
+    let body = if payload is .Some(p) { p.dumps() } else { "" }
+    let head = "${if payload.is_some() { "POST" } else { "GET" }} /$route HTTP/1.1\r\nHost: 127.0.0.1:${config.port}\r\nAuthorization: Bearer ${config.secret}\r\nContent-Type: application/json\r\nConnection: close\r\n"
+    if payload.is_some() { head.push("Content-Length: ${body.len()}\r\n") }
+    if config.port <= 0 || config.port > 65535 { return .Err("invalid port") }
+    let answer = match (try exchange(config.port.to_u16(), "$head\r\n$body", timeout)) {
+        .Ok(answer) => answer
+        .Err(e) => return .Err(files.reason(e))
+    }
+    // The answers are short, and anything longer is not this service.
+    if answer.len() > LONGEST_ANSWER { return .Err("answer too long") }
+    let .Some(whole) = text.utf8(answer) else { return .Err("invalid utf-8 sequence") }
+    let .Some(at) = text.find(whole, "\r\n\r\n") else { return .Err("no HTTP answer") }
+    let words = std.text.split_whitespace(whole[..at])
+    let status = if words.len() > 1 { words[1].clone() } else { "" }
+    if !whole.starts_with("HTTP/") || status != "200" { return .Err("HTTP Error $status") }
+    json.parse(whole[at + 4..])
+}
+
+priv fn timeout() -> std.time.Duration { std.time.millis(500) }
+
+priv const MISMATCH: str = "Viewer protocol mismatch. Run 'agentcad viewer stop', then reopen the viewer with this installation."
+
+priv const RECIPIENT: str = "Viewer feedback recipient differs from this invocation. Run 'agentcad viewer stop', then 'agentcad viewer open' with the intended AGENTCAD_FEEDBACK_URL (and the same --build-dir, if set). Review the destination and sharing choice in the reopened viewer."
+
+pub fn service_status(home: Home, require_protocol: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net } {
+    let config = {
+        let _lock = home.locked("registry")?
+        defer host.Lock.release(move _lock)
+        viewer.util.read_json(home.file("config.json")?)?
+    }
+    let port = (if config is .Some(c) { c.get("port") } else { Option<view json.Json>.None }).cloned() ?? json.Json.Null
+    if config is .Some(value) {
+        if port.truthy() {
+            if request(config_of(value)?, "health", .None, timeout()) is .Ok(state) {
+                if state.is_obj() {
+                    if require_protocol && !seq.is(state.int_at("protocol"), viewer.protocol()) { return .Err(MISMATCH.clone()) }
+                    let out = json.obj([("running", .Bool(true)), ("port", port)])
+                    out.update(state)
+                    return .Ok(out)
+                }
+            }
+        }
+    }
+    .Ok(json.obj([("running", .Bool(false)), ("port", port)]))
+}
+
+priv fn running(state: json.Json) -> bool { seq.is(state.get("running"), .Bool(true)) }
+
+/// Asks the service to stop and waits for it.
+priv fn stop_and_wait(home: Home) -> Result<bool, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(4).ns.to_u64()
+    while std.sys.Clock.now() < deadline {
+        if !running(service_status(home, false)?) { return .Ok(true) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .Ok(false)
+}
+
+pub fn ensure_service(home: Home) -> Result<Config, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let _startup = home.locked("startup")?
+    defer host.Lock.release(move _startup)
+    let state = service_status(home, false)?
+    if running(state) {
+        let protocol = state.at("protocol").to_owned()
+        let same_recipient = text.is(state.str_at("feedback_recipient"), viewer.feedback_url())
+        if seq.is(protocol.int(), viewer.protocol()) {
+            if !same_recipient { return .Err(RECIPIENT.clone()) }
+            return configuration(home)
+        }
+        // An older service is stopped through its authenticated endpoint. A newer one is left alone, and no
+        // process is ever signalled from a number read off the disk.
+        if state.has("feedback_recipient") && !same_recipient { return .Err(RECIPIENT.clone()) }
+        let older = if protocol.int() is .Some(p) { p > 0 && p < viewer.protocol() } else { false }
+        if !older { return .Err(MISMATCH.clone()) }
+        let config = configuration(home)?
+        if request(config, "stop", .Some(json.obj([])), timeout()).is_err() { return .Err(MISMATCH.clone()) }
+        if !stop_and_wait(home)? {
+            return .Err("Viewer protocol mismatch and the previous viewer did not stop in time. Run 'agentcad viewer stop', then reopen the viewer with this installation.")
+        }
+    }
+    let _ = configuration(home)?
+    let folder = home.runtime_dir(true)?
+    let program = match (try std.sys.Process.self_path()) { .Ok(v) => v, .Err(e) => return .Err(files.reason(e)) }
+    let words: Vec<str> = [
+        "/usr/bin/env",
+        "AGENTCAD_VIEWER_HOME=${folder.clone()}",
+        program.clone(),
+        viewer.SERVICE_ARG.clone(),
+    ]
+    let child = match host.spawn_detached(words, folder, paths.join(folder, "service.log")) { .Ok(v) => v, .Err(e) => return .Err("Cannot start the viewer service (errno ${e}).") }
+    // The child may first wait up to eight seconds for the previous service's lock.
+    let deadline = std.sys.Clock.now() + std.time.seconds(12).ns.to_u64()
+    while std.sys.Clock.now() < deadline {
+        if running(service_status(home, true)?) { return configuration(home) }
+        if !child.running() { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    // A child that this call started is safe to stop.
+    child.terminate()
+    .Err("Could not start viewer on its saved port. Another process may own it. See ${paths.join(folder, "service.log").clone()}; the saved URL was preserved.")
+}
+
+pub fn stop_service(home: Home) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let _startup = home.locked("startup")?
+    defer host.Lock.release(move _startup)
+    let stopped = json.obj([("status", .Str("stopped")), ("running", .Bool(false))])
+    if !running(service_status(home, false)?) { return .Ok(stopped) }
+    let config = configuration(home)?
+    let _ = request(config, "stop", .Some(json.obj([])), timeout())?
+    if stop_and_wait(home)? { return .Ok(stopped) }
+    .Err("Viewer is still stopping; retry status shortly.")
+}
+
+pub fn make_view_id() -> str needs { host.C, std.sys.Process, std.sys.Stdio } { "v_${viewer.util.random_hex(8)}" }
+
+priv fn view_id_ok(text_: str) -> bool {
+    !text_.is_empty() && text_.len() <= 80
+        && seq.all(text.bytes(text_), { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
+}
+
+/// The saved address of a project, if a port is known.
+pub fn live_project_url(home: Home, root: str, view_id: Option<view str>, revision_id: Option<view str>, version: Option<view json.Json>) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs } {
+    let value = match viewer.util.read_json(paths.join(home.runtime_dir(false)?, "config.json"))? {
+        .Some(v) if v.truthy() => v
+        _ => return .Ok(.None)
+    }
+    if (!(if value.get("port") is .Some(p) { p.truthy() } else { false })) { return .Ok(.None) }
+    let config = config_of(value)?
+    let url = "http://127.0.0.1:${config.port}/projects/${token_for(config.secret, root)}/"
+    if view_id is .Some(id) && !id.is_empty() { url.push("?view=${id}") } else if revision_id is .Some(id) && !id.is_empty() { url.push("?revision=${id}") } else if version is .Some(number) && !number.is_null() { url.push("?version=${viewer.util.str_of(number)}") }
+    .Ok(.Some(url))
+}
+
+/// Copies a viewer page under `<root>/.agentcad/views/` and records it.
+pub fn publish_view(home: Home, root: str, html_path: str, label: str, kind: str, view_id: Option<view str>, metadata: json.Json, activate: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let root = paths.resolve(root)
+    let source = paths.resolve(html_path)
+    if !files.is_file(source) { return .Err("Viewer HTML file does not exist.") }
+    let data = match (try files.read(source)) { .Ok(v) => v, .Err(e) => return .Err(viewer.util.os_error(e, source)) }
+    let digest = sha256.hex(data)
+    let id = match (if view_id is .Some(v) && !v.is_empty() { Option<view str>.Some(v) } else { Option<view str>.None }) {
+        .Some(v) => v.to_owned()
+        .None => "v_${digest[..16]}"
+    }
+    if !view_id_ok(id) { return .Err("Invalid canonical view id: ${id}") }
+    let state_dir = paths.join(root, ".agentcad")
+    let views = paths.join(state_dir, "views")
+    for directory in [text.copy(root), state_dir, views.clone()] {
+        if files.exists(directory) && paths.resolve(directory) != directory { return .Err("Viewer state path changed.") }
+    }
+    let target = paths.join(views, "${id}.html")
+    if files.exists(target) && paths.resolve(target) != target { return .Err("Viewer artifact path changed.") }
+    if (!files.exists(target) || sha256.hex(
+        match (try files.read(target)) { .Ok(v) => v, .Err(e) => return .Err(viewer.util.os_error(e, target)) },
+    ) != digest) {
+        match (try viewer.util.write_private(target, data)) { .Ok(v) => v, .Err(e) => return .Err(viewer.util.os_error(e, target)) }
+    }
+    let token = project_token(home, root)?
+    let item = json.obj([
+        ("view_id", .Str(id.clone())),
+        ("kind", .Str(text.copy(kind))),
+        ("label", .Str(text.copy(label))),
+        ("artifact", .Str("views/${id}/viewer.html")),
+        ("html", .Str(".agentcad/views/${id}.html")),
+        ("sha256", .Str(digest)),
+    ])
+    item.update(metadata.clone())
+    let _lock = home.locked("registry")?
+    defer host.Lock.release(move _lock)
+    let record = new_record(home, token, root)?
+    put(mut record, "views", id, item.clone())?
+    record.set("last_view", item.clone())
+    if activate {
+        record.set("active", item.clone())
+        match (if item.get("viewer_config") is .Some(c) && c.truthy() { Option<view json.Json>.Some(c) } else { Option<view json.Json>.None }) {
+            .Some(c) => record.set("viewer_config", c.to_owned())
+            .None => {
+                let _ = record.remove("viewer_config")
+            }
+        }
+    }
+    viewer.util.write_json(home.record_path(token)?, record)?
+    .Ok(item)
+}
+
+/// Opens `url`, unless a live tab of the project is already there. Returns (opened, reused, latest version).
+priv fn claim_and_open(config: Config, token: str, url: str) -> Result<(bool, bool, json.Json), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Net } {
+    let claim = request(config, "open", .Some(json.obj([("project", .Str(text.copy(token)))])), timeout())?
+    let reused = (match claim.get("reused") { .Some(v) => v, .None => return .Err("'reused'") }).truthy()
+    let version = claim.at("version").to_owned()
+    let opened = false
+    if !reused {
+        opened = viewer.proc.open_browser(url)
+        if !opened {
+            let _ = request(config, "release", .Some(json.obj([("project", .Str(text.copy(token)))])), timeout())?
+        }
+    }
+    .Ok((opened, reused, version))
+}
+
+priv fn base_url(config: Config, token: str) -> str { "http://127.0.0.1:${config.port}/projects/${token}/" }
+
+pub fn open_view(home: Home, root: str, view_id: str, launch_browser: bool, pinned: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let root = paths.resolve(root)
+    let token = project_token(home, root)?
+    let record = record(home, token)?
+    let item = match ((if ((if record.get("views") is .Some(v) { v.get(view_id) } else { Option<view json.Json>.None })) is .Some(v) && v.truthy() { Option<view json.Json>.Some(v) } else { Option<view json.Json>.None }).cloned()) { .Some(v) => v, .None => return .Err("Unknown canonical view '${view_id}'.") }
+    let config = ensure_service(home)?
+    let base_ = base_url(config, token)
+    let pinned_url = "${base_}?view=${view_id}"
+    let artifact: view str = match item.str_at("artifact") { .Some(v) => v, .None => return .Err("'artifact'") }
+    let direct_url = "${base_}${artifact}"
+    let use_pinned = pinned || (if record.get("experimental_changes") is .Some(v) { v.truthy() } else { false })
+    let url = if use_pinned { pinned_url.clone() } else { base_ }
+    let opened = false
+    let reused = false
+    if launch_browser {
+        if use_pinned { opened = viewer.proc.open_browser(url) } else {
+            let result = claim_and_open(config, token, url)?
+            opened = result.0
+            reused = result.1
+        }
+    }
+    .Ok(json.obj([
+        ("url", .Str(url.clone())),
+        ("canonical_url", .Str(url.clone())),
+        ("pinned_url", .Str(pinned_url)),
+        ("direct_url", .Str(direct_url)),
+        ("view_id", .Str(text.copy(view_id))),
+        ("kind", item.get("kind").cloned() ?? .Str("view")),
+        ("label", item.at("label").to_owned()),
+        ("comments_enabled", .Bool(true)),
+        ("opened", .Bool(opened)),
+        ("reused", .Bool(reused)),
+    ]))
+}
+
+priv fn unavailable(move message: str, comments: bool) -> json.Json {
+    let out = json.obj([("status", .Str("unavailable")), ("opened", .Bool(false)), ("reused", .Bool(false))])
+    if comments { out.set("comments_enabled", .Bool(false)) }
+    out.set("message", .Str("Project viewer unavailable: ${message}"))
+    out
+}
+
+/// Publishes a page and hands it to the live viewer. A failure is part of the answer, not an error.
+pub fn handoff_view(home: Home, root: str, html_path: str, label: str, kind: str, view_id: Option<view str>, metadata: json.Json, open_browser: bool, pinned: bool) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let result: Result<json.Json, str> = match publish_view(home, root, html_path, label, kind, view_id, metadata, !pinned) { .Ok(item) => open_view(home, root, item.str_at("view_id") ?? "", open_browser, pinned), .Err(e) => .Err(e) }
+    match move result { .Ok(v) => v, .Err(e) => unavailable(e, true) }
+}
+
+pub fn open_project(home: Home, root: str) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let token = project_token(home, root)?
+    if !has_viewer(record(home, token)?) { return .Err("No completed project viewer. Run a build with viewing enabled first.") }
+    let config = ensure_service(home)?
+    let url = base_url(config, token)
+    let (opened, reused, version) = claim_and_open(config, token, url)?
+    .Ok(json.obj([
+        ("url", .Str(url.clone())),
+        ("canonical_url", .Str(url.clone())),
+        ("latest_version", version),
+        ("comments_enabled", .Bool(true)),
+        ("opened", .Bool(opened)),
+        ("reused", .Bool(reused)),
+    ]))
+}
+
+/// Persists or clears the project's ViewerConfig.
+pub fn set_viewer_config(home: Home, root: str, viewer_config: Option<view json.Json>, clear: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let token = project_token(home, root)?
+    let normalized = match viewer_config {
+        .Some(c) if !clear => viewer.config.normalize(c, true)?
+        _ => json.Json.Null
+    }
+    let _lock = home.locked("registry")?
+    defer host.Lock.release(move _lock)
+    let record = record(home, token)?
+    if !has_viewer(record) { return .Err("No completed project viewer. Run a build or 'agentcad view <file>' first.") }
+    if clear || normalized.is_null() {
+        let _ = record.remove("viewer_config")
+        record.set("viewer_config_reset_nonce", .Str(viewer.config.make_config_nonce()))
+    } else { record.set("viewer_config", normalized.clone()) }
+    viewer.util.write_json(home.record_path(token)?, record)?
+    .Ok(normalized)
+}
+
+/// Applies a ViewerConfig to the live project viewer.
+pub fn configure_project(home: Home, root: str, viewer_config: Option<view json.Json>, launch_browser: bool, clear: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let root = paths.resolve(root)
+    let applied = set_viewer_config(home, root, viewer_config, clear)?
+    let token = project_token(home, root)?
+    let config = ensure_service(home)?
+    let url = base_url(config, token)
+    let opened = false
+    let reused = false
+    if launch_browser {
+        let result = claim_and_open(config, token, url)?
+        opened = result.0
+        reused = result.1
+    }
+    .Ok(json.obj([
+        ("url", .Str(url.clone())),
+        ("canonical_url", .Str(url.clone())),
+        ("comments_enabled", .Bool(true)),
+        ("opened", .Bool(opened)),
+        ("reused", .Bool(reused)),
+        ("viewer_config", applied),
+    ]))
+}
+
+/// What `run` and `import` call after a build. It never fails the build. `started_ns` is when the command began.
+pub fn handoff(home: Home, root: str, version_dir: str, open_view: bool, started_ns: Option<i64>) -> Option<json.Json> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let result: Result<Option<json.Json>, str> = match publish(home, root, version_dir, started_ns ?? clock.now_ns()) { .Ok(done) => if done && open_view { open_project(home, root).map { move value => .Some(value) } } else { .Ok(.None) }, .Err(e) => .Err(e) }
+    match move result { .Ok(v) => v, .Err(e) => .Some(unavailable(e, false)) }
+}
+
+priv const LONGEST_ANSWER: u64 = 1_000_000
+
+/// Sends a text to a port of this computer and reads until the other side closes.
+priv fn exchange(port: u16, sent: str, timeout: std.time.Duration) -> Vec<u8> needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let limit = std.os.Timespec { sec: timeout.ns / 1_000_000_000, nsec: timeout.ns % 1_000_000_000 }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(limit))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, sent)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let answer = std.bytes.Bytes.new()
+    let quiet_since = std.sys.Clock.now()
+    while answer.len() <= LONGEST_ANSWER {
+        let quiet = std.sys.Clock.now() - quiet_since > timeout.ns.to_u64()
+        let count = std.sys.Net.recv(fd, mut answer) catch { e => {
+            if e.kind != .WouldBlock || quiet { fail e }
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        } }
+        if count == 0 { break }
+        quiet_since = std.sys.Clock.now()
+    }
+    answer.into_vec()
+}
+
+/// `d.setdefault(key, {})[name] = item`
+priv fn put(mut value: json.Json, key: str, name: str, move item: json.Json) -> Result<(), str> {
+    if !value.has(key) { value.set(key, json.obj([])) }
+    if !value.at(key).is_obj() { return .Err("Viewer record field $key is not an object.") }
+    value.edit_at(key) { mut found => found.set(name, item.clone()) }
+    .Ok(())
+}

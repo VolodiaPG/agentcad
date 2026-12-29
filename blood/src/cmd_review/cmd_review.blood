@@ -1,0 +1,248 @@
+// `agentcad review` (commands/review.py).
+namespace cmd_review
+
+priv fn fail_(mut ctx: project.Ctx, move message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    ctx.fail_(json.obj([("command", .Str("review")), ("status", .Str("error")), ("message", .Str(message))]))
+}
+
+/// `ReviewGroup` catches OSError and ValueError. A KeyError names a missing comment.
+priv fn stop(mut ctx: project.Ctx, move error: versioning.Error, comment: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    match error.kind {
+        .Key => fail_(mut ctx, "Comment '${comment}' not found")
+        .Unported => project.Stop.Defer
+        .Project => project.Stop.from_fault(project.layout.Fault.new(error.reason, error.message, error.suggestion))
+        _ => fail_(mut ctx, error.message)
+    }
+}
+
+priv fn open(mut ctx: project.Ctx) -> json.Json needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    if ctx.layout.configured() && files.exists(ctx.layout.manifest_path()) { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
+    ctx.manifest()?
+}
+
+priv fn success(mut ctx: project.Ctx, action: str, move fields: json.Json) needs { std.sys.Fs, std.sys.Stdio } {
+    let out = json.obj([("command", .Str("review")), ("action", .Str(text.copy(action))), ("status", .Str("success"))])
+    out.update(fields)
+    ctx.emit(out)
+}
+
+priv fn text(args: cmdline.Args, name: str) -> view str { args.str(name) ?? "" }
+
+pub fn list(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let _ = open(mut ctx)?
+    let status = args.str("status")
+    let comments = reviews.list_comments(ctx.layout.build_root, status) catch { e => fail stop(mut ctx, e, "") }
+    if status.is_none() { comments.retain { c => !text.is(c.at("status").str(), "draft") } }
+    let count = comments.len()
+    success(
+        mut ctx,
+        "list",
+        json.obj([("filter", json.of(status.cloned())), ("count", .Int(count.to_i64())), ("comments", .Arr(comments))]),
+    )
+}
+
+pub fn show(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let _ = open(mut ctx)?
+    let id = text(args, "comment_id")
+    match (try reviews.get_comment(ctx.layout.build_root, id)) {
+        .Ok(.Some(comment)) => success(mut ctx, "show", json.obj([("comment", comment)]))
+        .Ok(.None) => fail fail_(mut ctx, "Comment '${id}' not found")
+        .Err(e) => fail stop(mut ctx, e, id)
+    }
+}
+
+pub fn submit(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let _ = open(mut ctx)?
+    match (try reviews.submit_drafts(ctx.layout.build_root, args.list("comment_ids"))) {
+        .Ok(batch) => success(mut ctx, "submit", batch)
+        .Err(e) => fail stop(mut ctx, e, "")
+    }
+}
+
+/// A version number, or a retained revision that reads back. Json::Null for none.
+priv fn version_or_revision(mut ctx: project.Ctx, manifest: json.Json, reference: str) -> json.Json needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    if cmd_parts.resolve_version(manifest, reference) is .Some(entry) { return entry.at("version").to_owned() }
+    if changes_core.checks.is_revision(reference) {
+        match (try changes_core.store.ChangeStore.new(ctx.layout.build_root).read(reference)) {
+            .Ok(_) => return .Str(text.copy(reference))
+            .Err(e) => if !(e.kind is .Value | .Store) { fail stop(mut ctx, e, "") }
+        }
+    }
+    json.Json.Null
+}
+
+priv fn required_version(mut ctx: project.Ctx, manifest: json.Json, reference: str) -> json.Json needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let version = version_or_revision(mut ctx, manifest, reference)?
+    if version.is_null() { fail fail_(mut ctx, "Version '${reference}' not found") }
+    version
+}
+
+priv fn transition(mut ctx: project.Ctx, args: cmdline.Args, name: str, action: str, version: json.Json) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let id = text(args, "comment_id").to_owned()
+    match (try reviews.transition_comment(ctx.layout.build_root, id, action, version, .Some("agent"), text(args, "message"))) {
+        .Ok(comment) => success(mut ctx, name, json.obj([("comment", comment)]))
+        .Err(e) => fail stop(mut ctx, e, id)
+    }
+}
+
+pub fn mark_addressed(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let manifest = open(mut ctx)?
+    let version = required_version(mut ctx, manifest, text(args, "version_ref"))?
+    transition(mut ctx, args, "mark-addressed", "address", version)?
+}
+
+pub fn resolve(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let manifest = open(mut ctx)?
+    let version = match args.str("version_ref") {
+        .Some(r) => required_version(mut ctx, manifest, r)?
+        .None => json.Json.Null
+    }
+    transition(mut ctx, args, "resolve", "resolve", version)?
+}
+
+pub fn reopen(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let _ = open(mut ctx)?
+    transition(mut ctx, args, "reopen", "reopen", json.Json.Null)?
+}
+
+pub fn reply(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let manifest = open(mut ctx)?
+    let version = match args.str("version_ref") {
+        .Some(r) => required_version(mut ctx, manifest, r)?
+        .None => json.Json.Null
+    }
+    let id = text(args, "comment_id").to_owned()
+    match (try reviews.reply_to_comment(ctx.layout.build_root, id, text(args, "message"), "agent", version)) {
+        .Ok(comment) => success(mut ctx, "reply", json.obj([("comment", comment)]))
+        .Err(e) => fail stop(mut ctx, e, id)
+    }
+}
+
+priv fn previous_successful(manifest: json.Json, entry: json.Json) -> Option<json.Json> {
+    let previous: Option<json.Json> = .None
+    for candidate in manifest.at("versions").items() {
+        if candidate.at("version") == entry.at("version") && candidate.at("path") == entry.at("path") { return previous }
+        if text.is(candidate.at("status").str(), "success") { previous = .Some(candidate.clone()) }
+    }
+    previous
+}
+
+/// The part and the metadata of a version.
+priv fn part_of(mut ctx: project.Ctx, entry: json.Json, wanted: str) -> (json.Json, json.Json) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let meta = cmd_parts.load_meta(mut ctx, entry)?
+    let parts = cmd_parts.parts_from_meta(meta)
+    if cmd_parts.find_part(parts, wanted) is .Some(part) { return (part, meta) }
+    let available: Vec<str> = [versioning.py_str(p.at("id")) for p in parts]
+    available.sort()
+    let shown = if available.is_empty() { "none" } else { text.join(available, ", ") }
+    fail fail_(
+        mut ctx,
+        "Part '${wanted}' not found in revision '${versioning.py_str(entry.at("label"))}'. Available parts: ${shown}",
+    )
+}
+
+/// `float(text)`.
+priv fn float(text_: str) -> Option<f64> {
+    let t = text_.trim_view().to_owned()
+    let bytes = text.bytes(t)
+    let between_digits = {
+        let whole = true
+        for i in (0..bytes.len()) {
+            if !(bytes[i] != '_'
+                || (i > 0 && i + 1 < bytes.len() && std.text.is_ascii_digit(bytes[i - 1]) && std.text.is_ascii_digit(bytes[i + 1]))) {
+                whole = false
+                break
+            }
+        }
+        whole
+    }
+    if !between_digits { return .None }
+    text.float(t.replace("_", ""))
+}
+
+priv fn number(value: json.Json) -> Option<f64> {
+    match value {
+        .Str(s) => float(s)
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 })
+        other => other.num()
+    }
+}
+
+priv fn point_anchor(mut ctx: project.Ctx, part: json.Json, point: Option<view str>) -> json.Json needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let .Some(point) = point else { return json.obj([("kind", .Str("part"))]) }
+    let point = point.to_owned()
+    let values: Vec<Option<f64>> = [float(v) for v in std.text.split(point, ",")]
+    let values = if (seq.all(values, { v => v.is_some() })) { [found for item in values if item is .Some(found)] } else { [] }
+    if (values.len() != 3 || !seq.all(values, { v => v.is_finite() })) { fail fail_(mut ctx, "--point-mm must be three finite comma-separated values: X,Y,Z") }
+    let bounds = part.at("metrics").at("bounding_box")
+    let relative: Vec<f64> = []
+    let right = ["x", "y", "z"]
+    for i in 0..std.num.min(values.len(), right.len()) {
+        let axis = bounds.at(right[i])
+        let ends: Option<(f64, f64)> = if axis is .Arr(_) && axis.items().len() == 2 {
+            if number(axis.items()[0]) is .Some(low) && number(axis.items()[1]) is .Some(high) { .Some((low, high)) } else { .None }
+        } else { .None }
+        let (low, high): (f64, f64) = match ends {
+            .Some(e) => e
+            .None => fail fail_(mut ctx, "Part '${versioning.py_str(part.at("id"))}' has no bounding box for --point-mm anchoring")
+        }
+        let extent = high - low
+        relative.push(if extent != 0.0 { (values[i] - low) / extent } else { 0.5 })
+    }
+    json.obj([
+        ("kind", .Str("surface")),
+        ("point_mm", json.arr(values)),
+        ("part_relative", json.arr([relative[0], relative[2], 1.0 - relative[1]])),
+    ])
+}
+
+pub fn comment(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let manifest = open(mut ctx)?
+    let reference = text(args, "version_ref")
+    let .Some(current) = cmd_parts.resolve_version(manifest, reference) else { fail fail_(mut ctx, "Version '${reference}' not found") }
+    if !text.is(current.at("status").str(), "success") { fail fail_(mut ctx, "Comments require a successful saved revision") }
+    let meta = cmd_parts.load_meta(mut ctx, current)?
+    let models = meta.at("viewer_context").at("models")
+    let previous = previous_successful(manifest, current)
+    if !models.is_null() {
+        previous = if models.has("b") {
+            match models.at("a").get("version") {
+                .Some(v) => cmd_parts.resolve_version(manifest, versioning.py_str(v))
+                .None => fail fail_(mut ctx, "meta.json has no saved previous version")
+            }
+        } else { .None }
+    }
+    let scope_ = text(args, "scope")
+    if (scope_ == "previous" || scope_ == "both") && previous.is_none() { fail fail_(mut ctx, "Revision '${reference}' has no previous successful revision") }
+    let source = match (previous, scope_) { (.Some(p), "previous") => p.clone(), _ => current.clone() }
+    let wanted = text(args, "part_id")
+    let (part, source_meta) = part_of(mut ctx, source, wanted)?
+    if scope_ == "both" { if previous is .Some(p) { let _ = part_of(mut ctx, p, wanted)? } }
+    let has_previous = previous.is_some()
+    let model = match scope_ { "current" => if has_previous { "b" } else { "a" }, "previous" => "a", _ => "both" }
+    let source_model = if scope_ == "previous" { "a" } else if has_previous { "b" } else { "a" }
+    let mode = if scope_ == "both" { "side-by-side" } else { "single-${source_model}" }
+    let anchor = point_anchor(mut ctx, part, args.str("point_mm"))?
+    let payload = json.obj([
+        ("text", .Str(text(args, "message").to_owned())),
+        ("source_version", comment_field(source_meta, source, "version")),
+        ("source_label", comment_field(source_meta, source, "label")),
+        (
+            "target",
+            json.obj([
+                ("model", .Str(model.clone())),
+                ("scope", .Str(scope_.to_owned())),
+                ("source_model", .Str(source_model.clone())),
+                ("part_id", .Str(versioning.py_str(part.at("id")))),
+            ]),
+        ),
+        ("anchor", anchor),
+        ("view", json.obj([("mode", .Str(mode))])),
+    ])
+    match (try reviews.create_comment(ctx.layout.build_root, payload, "agent", .Some("open"))) {
+        .Ok(comment) => success(mut ctx, "comment", json.obj([("comment", comment)]))
+        .Err(e) => fail stop(mut ctx, e, "")
+    }
+}
+
+priv fn comment_field(source_meta: json.Json, source: json.Json, name: str) -> json.Json { source_meta.get(name).cloned() ?? source.at(name).to_owned() }

@@ -1,0 +1,339 @@
+// Saved specification evidence and delivery readiness: intent_validation.py and the readiness functions of
+// core_build.py.
+namespace changes_core.intent
+
+/// The gating layers of validation.py.
+priv const GATES: [str; 5] = ["file_parse", "kernel_load", "brep_check", "shell_closure", "mesh_manifold"]
+
+priv const SPEC_REASONS: [str; 4] = ["spec_check_failed", "spec_check_stale", "spec_check_incomplete", "spec_evidence_unavailable"]
+
+pub fn delivery_readiness(report: json.Json, artifact_sha256: Option<view str>) -> json.Json {
+    let layers = report.at("layers")
+    let required: Vec<str> = [name.clone() for name in GATES]
+    if layers.at("structure").at("gates").truthy() || text.is(report.at("first_failure").str(), "structure") { required.push("structure") }
+    let reasons: Vec<str> = []
+    for name in move required {
+        let status = if layers.at(name).get("status") is .Some(s) { versioning.py_str(s) } else { "skipped" }
+        if status != "pass" {
+            let tail: str = (match status { "skipped" => "not_checked", "fail" => "failed", other => other }).clone()
+            reasons.push("${name}_${tail}")
+        }
+    }
+    if reasons.is_empty() && !seq.is(report.at("is_valid").bool(), true) { reasons.push("validation_not_passed") }
+    let result = json.obj([
+        ("ready", .Bool(reasons.is_empty())),
+        ("profile", report.at("profile").to_owned()),
+        ("blocking_reasons", json.arr(reasons)),
+    ])
+    if artifact_sha256 is .Some(digest) { result.set("artifact_sha256", .Str(digest.to_owned())) }
+    result
+}
+
+pub fn readiness_message(readiness: json.Json) -> str {
+    if readiness.at("ready").truthy() {
+        return "The STEP passed every required geometry check. Verify task requirements and review the model before delivery; geometry readiness is not task acceptance."
+    }
+    let labels: Vec<str> = [reason_words(item) for item in readiness.at("blocking_reasons").items()]
+    "Intermediate artifact; not ready for delivery. Blocking geometry checks: ${text.join(labels, ", ")}. Complete deliverable validation before delivery. Intentional surfaces may remain intermediate; command success does not waive these checks."
+}
+
+priv fn reason_words(r: json.Json) -> str {
+    let reason = versioning.py_str(r)
+    for tail in ["not_checked", "failed", "timeout", "error", "blocked"] {
+        if text.strip_suffix(reason, tail) is .Some(h) && text.strip_suffix(h, "_") is .Some(head) {
+            let (first, second) = (head.to_owned(), tail.clone())
+            return "${first.replace("_", " ")} (${second.replace("_", " ")})"
+        }
+    }
+    reason.replace("_", " ")
+}
+
+pub fn intent_message(intent: json.Json) -> str {
+    let status: view str = intent.at("status").str() ?? ""
+    let message = match status {
+        "fail" => "Specification check failed; not ready for delivery. Repair the missing or mismatched requirements and recheck the same specification."
+        "stale" => "Specification evidence is stale; not ready for delivery. Recheck the current geometry against the current specification."
+        "pending" => "Declared specification checks are incomplete; not ready for delivery. Complete the checks before delivery."
+        "unavailable" => "Saved specification evidence is unavailable; not ready for delivery. Restore the saved evidence, then recheck every affected specification."
+        "pass" => "Declared specification checks passed. Geometry validity and other task requirements remain separate."
+        _ => "No specification has been checked."
+    }
+    if (status == "pending"
+        && seq.any(intent.at("checks").items(), { c => c.at("evidence").at("unsupported_requirements").truthy() })) {
+        message.push(" Review unsupported_requirements: express supported measurable checks where possible; repeating unsupported checks cannot complete them.")
+    }
+    message
+}
+
+pub fn combine_readiness(geometry: json.Json, intent: json.Json) -> json.Json {
+    let result = geometry.clone()
+    let reasons: Vec<json.Json> = [r.clone() for r in result.at("blocking_reasons").items() if !seq.any(SPEC_REASONS, { s => text.is(r.str(), s) })]
+    let reason: Option<view str> = match intent.at("status").str() {
+        .Some("fail") => .Some("spec_check_failed")
+        .Some("stale") => .Some("spec_check_stale")
+        .Some("pending") => .Some("spec_check_incomplete")
+        .Some("unavailable") => .Some("spec_evidence_unavailable")
+        _ => .None
+    }
+    if reason is .Some(r) { reasons.push(.Str(r.to_owned())) }
+    let ready = reasons.is_empty() && seq.is(geometry.at("ready").bool(), true)
+    result.set("blocking_reasons", .Arr(reasons))
+    result.set("ready", .Bool(ready))
+    result
+}
+
+pub fn aggregate_checks(checks: [json.Json], artifact_sha256: Option<view str>) -> json.Json needs { std.sys.Fs } {
+    let digest = json.of(artifact_sha256.cloned())
+    let current: Vec<json.Json> = []
+    for saved in checks {
+        let check = saved.clone()
+        if !text.is(check.at("status").str(), "unavailable") {
+            let stale: Vec<str> = []
+            if !json.same(check.at("artifact_sha256"), digest) { stale.push("artifact_changed") }
+            if check.at("spec_file").truthy() {
+                match ((try versioning.read_bytes(versioning.py_str(check.at("spec_file")))).map { move d => versioning.sha256_hex(d) }) {
+                    .Ok(found) => if !text.is(check.at("spec_sha256").str(), found) { stale.push("spec_changed") }
+                    .Err(_) => stale.push("spec_unavailable")
+                }
+            }
+            if !stale.is_empty() {
+                let checked = check.at("status").to_owned()
+                check.set("checked_status", checked)
+                check.set("status", .Str("stale"))
+                check.set("stale_reasons", json.arr(stale))
+            }
+        }
+        current.push(check)
+    }
+    let status: view str = seq.find(["fail", "stale", "pending", "unavailable"], { s => seq.any(current, { c => text.is(c.at("status").str(), s) }) }) ?? (if current.is_empty() { "unchecked" } else { "pass" })
+    json.obj([("status", .Str(status.to_owned())), ("artifact_sha256", digest), ("checks", .Arr(current))])
+}
+
+/// The build directory, metadata file and evidence records of a STEP file.
+priv fn location(step: str) -> (str, Option<str>, str, str) needs { std.sys.Fs } {
+    let step = paths.resolve(step)
+    let parent_dir = (paths.parent(step) ?? "/").to_owned()
+    let root = parent_dir.clone()
+    let meta: Option<str> = .None
+    if (text.is(if paths.name(step) is .Some(n) { .Some(n.to_owned()) } else { .None }, "output.step")) {
+        let at_parent: Option<str> = .Some(parent_dir.clone())
+        while at_parent is .Some(parent) {
+            let manifest = paths.join(parent, "agentcad.json")
+            if files.is_file(manifest) {
+                if (try versioning.read_json(manifest)) is .Ok(data) {
+                    let listed = if data.get("versions") is .Some(v) {
+                        seq.any(v.items(), { v => (if v.str_at("path") is .Some(p) { paths.resolve(paths.join(paths.join(parent, p), "output.step")) == step } else { false }) })
+                    } else { false }
+                    if listed {
+                        root = parent.clone()
+                        meta = .Some(paths.beside(step, "meta.json"))
+                        break
+                    }
+                }
+            }
+            at_parent = paths.parent(parent).cloned()
+        }
+    }
+    let key = versioning.sha256_hex(text.bytes(text.copy(step)))
+    let name = ".agentcad/intent/${key}.json"
+    let record = paths.join(root, name)
+    (root, meta, record, paths.join(parent_dir, name))
+}
+
+priv fn record_checks(path: str) -> Vec<json.Json> needs { std.sys.Fs } fails { versioning.Error } {
+    let data = versioning.read_json(path)?
+    let checks = versioning.need(data, "checks")?
+    if !json.same(versioning.need(data, "schema_version")?, .Int(1)) || !(checks is .Arr(_)) { fail versioning.Error.value("Invalid evidence record") }
+    if (seq.any(checks.items(), { c => !(match c.at("status").str() { .Some("pass") | .Some("fail") | .Some("pending") | .Some("unavailable") => true, _ => false }) })) { fail versioning.Error.value("Invalid evidence state") }
+    checks.items().to_vec()
+}
+
+priv fn unavailable() -> Vec<json.Json> { [json.obj([("status", .Str("unavailable")), ("identity", .Str("unavailable"))])] }
+
+priv fn local_checks(step: str) -> Vec<json.Json> needs { std.sys.Fs } {
+    let (_, meta, record, fallback) = location(step)
+    for i in 0..[record.clone(), fallback.clone()].len() {
+        let path = [record.clone(), fallback.clone()][i]
+        if (i == 1 && fallback == record) || !files.exists(path) { continue }
+        if (try record_checks(path)) is .Ok(checks) { return checks }
+        // The metadata mirrors the full list, and each identity has to be checked again.
+        if meta is .Some(meta) {
+            if files.is_file(meta) {
+                if local_checks_mirrored(meta) is .Some(.Arr(checks)) {
+                    if (!checks.is_empty() && seq.all(checks, { c => c.is_obj() && c.at("identity").truthy() })) {
+                        return {
+                            let out: Vec<json.Json> = []
+                            for c in move checks {
+                                c.set("status", .Str("unavailable"))
+                                c.set("declaration_id", json.Json.Null)
+                                out.push(c)
+                            }
+                            out
+                        }
+                    }
+                }
+            }
+        }
+        return unavailable()
+    }
+    let .Some(meta) = meta else { return [] }
+    if !files.is_file(meta) { return [] }
+    let .Some(data) = (try versioning.read_json(meta)).ok() else { return unavailable() }
+    let checks = if data.at("intent_validation").get("checks") is .Some(c) { c.items().to_vec() } else { [] }
+    for check in mut checks {
+        if text.is(check.at("status").str(), "stale") {
+            let checked = check.remove("checked_status") ?? .Str("pending")
+            check.set("status", checked)
+            let _ = check.remove("stale_reasons")
+        }
+    }
+    checks
+}
+
+priv fn local_checks_mirrored(meta: str) -> Option<json.Json> needs { std.sys.Fs } {
+    if (try versioning.read_json(meta)).ok() is .Some(d) { d.at("intent_validation").get("checks").cloned() } else { .None }
+}
+
+priv fn retained_check(root: str, revision: str, identity: str) -> Option<json.Json> needs { std.sys.Fs } fails { versioning.Error } {
+    let store = changes_core.store.ChangeStore.new(root)
+    let saved = store.read(revision)?
+    if !saved.at("request").at("check_policy").truthy() { return .None }
+    let checked = store.read_checks(revision)?
+    let receipt = versioning.need(checked, "receipt")?
+    let artifact: view json.Json = match (seq.find(versioning.need(versioning.need(saved, "candidate")?, "inputs")?.items(), { a => text.is(a.at("role").str(), "geometry") })) { .Some(v) => v, .None => fail versioning.Error.value("no geometry") }
+    let status = match receipt.at("validation_state").str() {
+        .Some("valid") => "pass"
+        .Some("invalid") => "fail"
+        .Some("pending") => "pending"
+        _ => "unavailable"
+    }
+    .Some(json.obj([
+        ("identity", .Str(text.copy(identity))),
+        ("status", .Str(status.clone())),
+        ("artifact_sha256", artifact.at("sha256").to_owned()),
+        ("spec_sha256", saved.at("policy").at("content_sha256").to_owned()),
+        ("spec_file", json.Json.Null),
+        ("spec", saved.at("policy").to_owned()),
+        ("evidence", json.obj([("checks", receipt.at("checks").to_owned())])),
+    ]))
+}
+
+/// `_read_checks(step)`: every saved check of a STEP file.
+pub fn read_checks(step: str) -> Vec<json.Json> needs { std.sys.Fs } {
+    let checks = local_checks(step)
+    let step = paths.resolve(step)
+    let parents = paths.parents(step)
+    if parents.len() > 5 && read_checks_name(parents, 0) == "geometry" && read_checks_name(parents, 2) == "attempts"
+        && read_checks_name(parents, 3) == "changes" && read_checks_name(parents, 4) == ".agentcad" && files.is_file(paths.join(parents[1], "request.json")) {
+        let identity = "retained:${read_checks_name(parents, 1)}"
+        match (try retained_check(parents[5], read_checks_name(parents, 1), identity)) {
+            .Ok(.None) => {}
+            .Ok(.Some(found)) => replace_check(mut checks, identity, found)
+            .Err(_) => replace_check(mut checks, identity, json.obj([("identity", .Str(identity.clone())), ("status", .Str("unavailable"))]))
+        }
+    }
+    checks
+}
+
+priv fn read_checks_name(parents: Vec<str>, i: u64) -> str { if paths.name(parents[i]) is .Some(n) { n.to_owned() } else { "" } }
+
+/// `project_intent(payload, step)`: adds the verdict of the saved checks.
+pub fn project_intent(mut payload: json.Json, step: str) needs { std.sys.Fs } fails { versioning.Error } { project_checks(mut payload, step, read_checks(step))? }
+
+/// `project_intent(payload, step, checks=checks)`.
+pub fn project_checks(mut payload: json.Json, step: str, checks: [json.Json]) needs { std.sys.Fs } fails { versioning.Error } {
+    if checks.is_empty() { return }
+    let saved: view json.Json = if payload.at("geometry_readiness").truthy() { payload.at("geometry_readiness") } else { payload.at("delivery_readiness") }
+    let geometry: json.Json = if saved.truthy() { saved.to_owned() } else {
+        let digest = versioning.sha256_hex(versioning.read_bytes(step)?)
+        delivery_readiness(payload.at("validation"), .Some(digest))
+    }
+    let actual: Option<str> = if (try versioning.read_bytes(step)).ok() is .Some(d) { .Some(versioning.sha256_hex(d)) } else { .None }
+    let digest = json.of(actual.clone())
+    if !json.same(digest, geometry.at("artifact_sha256")) {
+        geometry.set("ready", .Bool(false))
+        let reasons = geometry.at("blocking_reasons").items().to_vec()
+        if (!seq.any(reasons, { r => text.is(r.str(), "geometry_evidence_stale") })) { reasons.push(.Str("geometry_evidence_stale")) }
+        geometry.set("blocking_reasons", .Arr(reasons))
+    }
+    let intent = aggregate_checks(checks, seq.as_view(actual))
+    payload.set("geometry_readiness", geometry.clone())
+    payload.set("intent_validation", intent.clone())
+    payload.set("delivery_readiness", combine_readiness(geometry, intent))
+    if text.is(intent.at("status").str(), "pass") { payload.set("message", .Str("${intent_message(intent)} ${readiness_message(geometry)}")) } else {
+        let message = intent_message(intent)
+        if text.is(payload.at("command").str(), "check-spec") && seq.is(payload.at("passed").bool(), true) {
+            message = "This specification passed, but other declared checks block delivery. ${message}"
+        }
+        payload.set("message", .Str(message))
+    }
+}
+
+/// `spec_identity`: the specification's ID, else its resolved file name.
+priv fn spec_identity(spec: json.Json, spec_file: str) -> str {
+    if spec.at("spec_id").truthy() { "spec:${versioning.py_str(spec.at("spec_id"))}" } else { text.copy(spec_file) }
+}
+
+/// `make_check`: one result to save. For a declaration, `result` is an empty object.
+pub fn make_check(artifact_sha256: str, spec_sha256: str, spec: json.Json, spec_file: str, result: json.Json, declaration_id: str) -> json.Json needs { std.sys.Clock, std.sys.Fs } {
+    let status = match result.at("passed").bool() {
+        .Some(true) => "pass"
+        .Some(false) => "fail"
+        .None => "pending"
+    }
+    let evidence = json.obj([])
+    for key in [
+        "passed",
+        "matched_features",
+        "missing_features",
+        "structure_checks",
+        "unsupported_requirements",
+        "total_abs_count_error",
+    ] { if result.get(key) is .Some(v) { evidence.set(key, v.to_owned()) } }
+    let file = paths.resolve(spec_file).clone()
+    json.obj([
+        ("status", .Str(status.clone())),
+        ("artifact_sha256", .Str(text.copy(artifact_sha256))),
+        ("spec_sha256", .Str(text.copy(spec_sha256))),
+        ("spec_file", .Str(file.clone())),
+        ("identity", .Str(spec_identity(spec, file))),
+        ("checked_at", .Str(clock.utc_iso())),
+        ("spec", spec.clone()),
+        ("evidence", evidence),
+        ("declaration_id", .Str(text.copy(declaration_id))),
+    ])
+}
+
+/// `save_check`: replaces the check of the same policy, and mirrors the list in the version's metadata.
+pub fn save_check(step: str, check: json.Json, geometry: Option<view json.Json>, declaration: bool) -> Vec<json.Json> needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let step = paths.resolve(step)
+    let (root, meta, record, _) = location(step)
+    let path = paths.join(root, ".agentcad/intent-write.lock")
+    versioning.make_parent(path)?
+    let _lock = match host.Lock.acquire(path, true) { .Ok(v) => v, .Err(code) => fail versioning.Error.os(files.failure(code, path), path) }
+    defer host.Lock.release(move _lock)
+    let checks = read_checks(step)
+    let owner: Option<view json.Json> = if (seq.find(checks, { c => c.at("identity") == check.at("identity") })) is .Some(c) { .Some(c.at("declaration_id")) } else { .None }
+    // Only the current declaration may settle its policy.
+    if !declaration && !seq.is(owner, check.at("declaration_id")) { return checks }
+    checks.retain { c => c.at("identity") != check.at("identity") }
+    checks.push(check.clone())
+    versioning.atomic_write_json(record, json.obj([("schema_version", .Int(1)), ("checks", .Arr(checks.clone()))]))?
+    if ((if meta is .Some(m) && files.is_file(m) { Option<str>.Some(m) } else { Option<str>.None }) is .Some(meta)) {
+        let metadata = versioning.read_json(meta)?
+        if geometry is .Some(g) {
+            metadata.set("geometry_readiness", g.to_owned())
+            if !metadata.has("delivery_readiness") { metadata.set("delivery_readiness", g.to_owned()) }
+        }
+        if metadata.has("delivery_readiness") {
+            project_checks(mut metadata, step, checks)?
+            versioning.atomic_write_json(meta, metadata)?
+        }
+    }
+    checks
+}
+
+priv fn replace_check(mut checks: Vec<json.Json>, identity: str, move check: json.Json) {
+    checks.retain { c => !text.is(c.at("identity").str(), identity) }
+    checks.push(check)
+}

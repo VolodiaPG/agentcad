@@ -1,0 +1,243 @@
+// Arguments of a tool: the JSON Schema check of the closed tools, then pydantic's conversion and its messages.
+namespace mcp.validate
+
+priv const PAGE: str = "https://errors.pydantic.dev/2.14/v/"
+
+priv fn whole(v: f64) -> bool { v.is_finite() && v.trunc() == v }
+
+/// `jsonschema.validate` for the keywords that the tool schemas use.
+pub fn conforms(value: json.Json, schema: json.Json) -> bool {
+    if schema.str_at("type") is .Some(kind) {
+        let right = match kind {
+            "object" => value.is_obj()
+            "array" => value.is_arr()
+            "string" => value.str().is_some()
+            "boolean" => value.bool().is_some()
+            "null" => value.is_null()
+            "integer" => match value { .Int(_) => true, .Float(v) => whole(v), _ => false }
+            "number" => value.num().is_some()
+            _ => true
+        }
+        if !right { return false }
+    }
+    if schema.get("anyOf") is .Some(known) {
+        let found = false
+        for choice in known.items() { found = found || conforms(value, choice) }
+        if !found { return false }
+    }
+    if schema.get("enum") is .Some(known) && !seq.any(known.items(), { k => same(k, value) }) { return false }
+    if schema.get("const") is .Some(known) && !same(known, value) { return false }
+    if schema.get("items") is .Some(item) { for v in value.items() { if !conforms(v, item) { return false } } }
+    if !value.is_obj() { return true }
+    if !seq.all(schema.at("required").items(), { name => value.has(name.str() ?? "") }) { return false }
+    let properties = schema.at("properties")
+    let others = schema.at("additionalProperties")
+    for (key, item) in value.entries() {
+        match properties.get(key) {
+            .Some(s) => if !conforms(item, s) { return false }
+            .None => if seq.is(others.bool(), false) || (others.is_obj() && !conforms(item, others)) { return false }
+        }
+    }
+    true
+}
+
+priv fn same(a: json.Json, b: json.Json) -> bool { if a.num() is .Some(x) && b.num() is .Some(y) { x == y } else { a == b } }
+
+priv fn type_name(value: json.Json) -> str {
+    match value {
+        .Null => "NoneType"
+        .Bool(_) => "bool"
+        .Int(_) => "int"
+        .Float(_) => "float"
+        .Str(_) => "str"
+        .Arr(_) => "list"
+        .Obj(_) => "dict"
+    }
+}
+
+/// pydantic cuts a long representation in the middle, counting bytes.
+priv fn shortened(shown: str) -> str {
+    let data = text.bytes(shown)
+    if data.len() <= 50 { return text.copy(shown) }
+    let head: u64 = 25
+    while data[head] & 0xc0 == 0x80 { head -= 1 }
+    let tail = data.len() - 24
+    while tail < data.len() && data[tail] & 0xc0 == 0x80 { tail += 1 }
+    "${shown[..head]}...${shown[tail..]}"
+}
+
+priv struct Errors { lines: Vec<str> }
+
+priv fn Errors.add(mut errors: Errors, place: str, message: str, kind: str, input: json.Json) {
+    let given = "input_value=${shortened(cloud.python.repr(input))}, input_type=${type_name(input)}"
+    errors.lines.push("$place\n  $message [type=$kind, $given]\n    For further information visit $PAGE$kind")
+}
+
+priv fn parse_int(word: str) -> Option<i64> {
+    let body = word.trim_view()
+    let minus = body.starts_with("-")
+    let body = if minus || body.starts_with("+") { body[1..].clone() } else { body.to_owned() }
+    if text.split_once(body, ".") is .Some((head, part)) {
+        if part.is_empty() || text.any_char(part, { c => c != '0' }) { return .None }
+        body = head
+    }
+    if seq.any(std.text.split(body, "_"), { p => p.is_empty() || text.any_char(p, { c => !text.is_digit(c) }) }) { return .None }
+    let value = text.int(body.replace("_", ""))?
+    .Some(if minus { -value } else { value })
+}
+
+priv fn parse_float(word: str) -> Option<f64> {
+    let body = word.trim_view().to_owned()
+    if body.starts_with("_") || body.ends_with("_") || body.contains("__") { return .None }
+    text.float(body.replace("_", ""))
+}
+
+/// A Boolean, or the kind of error.
+priv fn boolean(value: json.Json) -> Result<bool, str> {
+    match value {
+        .Bool(b) => .Ok(b)
+        .Int(v) => if v == 0 || v == 1 { .Ok(v == 1) } else { .Err("bool_parsing") }
+        .Float(v) => if v == 0.0 || v == 1.0 { .Ok(v == 1.0) } else { .Err(if whole(v) { "bool_parsing" } else { "bool_type" }) }
+        .Str(s) => match s.lower() {
+            "0" | "off" | "f" | "false" | "n" | "no" => .Ok(false)
+            "1" | "on" | "t" | "true" | "y" | "yes" => .Ok(true)
+            _ => .Err("bool_parsing")
+        }
+        _ => .Err("bool_type")
+    }
+}
+
+priv fn expected(values: [json.Json]) -> str {
+    let shown: Vec<str> = [cloud.python.repr(v) for v in values]
+    if shown.len() < 2 { return text.join(shown, "") }
+    let last = shown.len() - 1
+    "${text.join(shown[..last], ", ")} or ${shown[last]}"
+}
+
+/// One of the values of a `Literal`.
+priv fn choose(value: json.Json, values: [json.Json], place: str, mut errors: Errors) -> json.Json {
+    for known in values {
+        let equal = match (known, value) {
+            (.Str(a), .Str(b)) => a == b
+            (.Int(a), .Int(b)) => a == b
+            (.Int(a), .Float(b)) => a.to_f64() == b
+            _ => false
+        }
+        if equal { return known.clone() }
+    }
+    errors.add(place, "Input should be ${expected(values)}", "literal_error", value)
+    .Null
+}
+
+priv fn float(value: json.Json, place: str, mut errors: Errors) -> json.Json {
+    match value {
+        .Int(v) => .Float(v.to_f64())
+        .Float(v) => .Float(v)
+        .Bool(b) => .Float(if b { 1.0 } else { 0.0 })
+        .Str(s) => match parse_float(s) {
+            .Some(v) => .Float(v)
+            .None => {
+                errors.add(place, "Input should be a valid number, unable to parse string as a number", "float_parsing", value)
+                .Null
+            }
+        }
+        _ => {
+            errors.add(place, "Input should be a valid number", "float_type", value)
+            .Null
+        }
+    }
+}
+
+priv fn integer(value: json.Json, place: str, mut errors: Errors) -> json.Json {
+    let (message, kind) = match value {
+        .Int(_) => return value.clone()
+        .Bool(b) => return .Int(if b { 1 } else { 0 })
+        .Float(v) => {
+            if !v.is_finite() { ("Input should be a finite number", "finite_number") }
+            else if !whole(v) { ("Input should be a valid integer, got a number with a fractional part", "int_from_float") }
+            else if v.abs() >= 9.2e18 { ("Unable to parse input string as an integer, exceeded maximum size", "int_parsing_size") }
+            else { return .Int(v.to_i64()) }
+        }
+        .Str(s) => {
+            if parse_int(s) is .Some(v) { return .Int(v) }
+            ("Input should be a valid integer, unable to parse string as an integer", "int_parsing")
+        }
+        _ => ("Input should be a valid integer", "int_type")
+    }
+    errors.add(place, message, kind, value)
+    .Null
+}
+
+/// A string or a list of numbers.
+priv fn text_or_numbers(value: json.Json, name: str, mut errors: Errors) -> json.Json {
+    match value {
+        .Str(_) => value.clone()
+        .Arr(items) => {
+            let inner = Errors { lines: [] }
+            let out: Vec<json.Json> = []
+            for i in 0..items.len() { out.push(float(items[i], "$name.list[float].$i", mut inner)) }
+            if inner.lines.is_empty() { return .Arr(out) }
+            errors.add("$name.str", "Input should be a valid string", "string_type", value)
+            seq.append(mut errors.lines, inner.lines)
+            .Null
+        }
+        _ => {
+            errors.add("$name.str", "Input should be a valid string", "string_type", value)
+            errors.add("$name.list[float]", "Input should be a valid list", "list_type", value)
+            .Null
+        }
+    }
+}
+
+priv fn convert(value: json.Json, kind: str, values: [json.Json], name: str, mut errors: Errors) -> json.Json {
+    match kind {
+        "str" => if value is .Str(_) { return value.clone() } else { errors.add(name, "Input should be a valid string", "string_type", value) }
+        "dict" => if value.is_obj() { return value.clone() } else { errors.add(name, "Input should be a valid dictionary", "dict_type", value) }
+        "bool" => match boolean(value) {
+            .Ok(b) => return .Bool(b)
+            .Err(wrong) => {
+                errors.add(name, if wrong == "bool_parsing" { "Input should be a valid boolean, unable to interpret input" } else { "Input should be a valid boolean" }, wrong, value)
+            }
+        }
+        "int" => return integer(value, name, mut errors)
+        "float" => return float(value, name, mut errors)
+        "literal" => return choose(value, values, name, mut errors)
+        "literals" => if value is .Arr(items) {
+            let out: Vec<json.Json> = []
+            for i in 0..items.len() { out.push(choose(items[i], values, "$name.$i", mut errors)) }
+            return .Arr(out)
+        } else { errors.add(name, "Input should be a valid list", "list_type", value) }
+        _ => return text_or_numbers(value, name, mut errors)
+    }
+    .Null
+}
+
+/// The function's arguments by name, with defaults, or pydantic's message. `rows` come from server.json:
+/// name, kind, may be None, the values of a Literal, required, default.
+pub fn arguments(tool: str, rows: json.Json, given: json.Json) -> Result<json.Json, str> {
+    // A string that holds a JSON object, list or null stands for it, unless the parameter is a plain string.
+    let parsed = given.clone()
+    for row in rows.items() {
+        let row = row.items()
+        let name = row[0].str().cloned() ?? ""
+        if text.is(row[1].str(), "str") && seq.is(row[2].bool(), false) { continue }
+        if given.str_at(name) is .Some(held) && json.parse(held) is .Ok(value) && (value.is_arr() || value.is_obj() || value.is_null()) { parsed.set(name, value) }
+    }
+    let errors = Errors { lines: [] }
+    let out = json.obj([])
+    for row in rows.items() {
+        let row = row.items()
+        let name = row[0].str().cloned() ?? ""
+        let value: json.Json = match parsed.get(name) {
+            .None => if seq.is(row[4].bool(), true) {
+                errors.add(name, "Field required", "missing", parsed)
+                .Null
+            } else { row[5].clone() }
+            .Some(v) => if v.is_null() && seq.is(row[2].bool(), true) { .Null } else { convert(v, row[1].str() ?? "", row[3].items(), name, mut errors) }
+        }
+        out.set(name, value)
+    }
+    let count = errors.lines.len()
+    if count == 0 { return .Ok(out) }
+    .Err("$count validation error${if count == 1 { "" } else { "s" }} for ${tool}Arguments\n${text.join(errors.lines, "\n")}")
+}

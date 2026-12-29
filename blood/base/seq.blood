@@ -1,0 +1,173 @@
+namespace seq
+
+pub fn any<T>(xs: [T], test_: |T| -> bool) -> bool {
+    for x in xs { if test_(x) { return true } }
+    false
+}
+
+pub fn all<T>(xs: [T], test_: |T| -> bool) -> bool {
+    for x in xs { if !test_(x) { return false } }
+    true
+}
+
+pub fn find<T>(xs: [T], test_: |T| -> bool) -> Option<view T> from { xs } {
+    for x in xs { if test_(x) { return .Some(x) } }
+    .None
+}
+
+pub fn find_copy<T: Copy>(xs: [T], test_: |T| -> bool) -> Option<T> {
+    for x in xs { if test_(x) { return .Some(x) } }
+    .None
+}
+
+pub fn position<T>(xs: [T], test_: |T| -> bool) -> Option<u64> {
+    for i in 0..xs.len() { if test_(xs[i]) { return .Some(i) } }
+    .None
+}
+
+pub fn contains<T: Eq>(xs: [T], wanted: T) -> bool {
+    for x in xs { if x == wanted { return true } }
+    false
+}
+
+pub fn first<T>(xs: [T]) -> Option<view T> from { xs } { get(xs, 0) }
+
+pub fn last<T>(xs: [T]) -> Option<view T> from { xs } { if xs.is_empty() { .None } else { get(xs, xs.len() - 1) } }
+
+pub fn get<T>(xs: [T], i: u64) -> Option<view T> from { xs } { if i < xs.len() { .Some(xs[i]) } else { .None } }
+
+/// The first `n` items, or all of them if there are fewer.
+pub fn first_n<T>(xs: [T], n: u64) -> [T] from { xs } { xs[0..std.num.min(n, xs.len())] }
+
+/// The items after the first `n`.
+pub fn after_n<T>(xs: [T], n: u64) -> [T] from { xs } { xs[std.num.min(n, xs.len())..xs.len()] }
+
+pub fn append<T: Clone>(mut xs: Vec<T>, more: [T]) { for x in more { xs.push(x.clone()) } }
+
+/// Takes an item out of a list. The place has to exist.
+pub fn remove<T>(mut xs: Vec<T>, i: u64) -> T requires i < xs.len() { sure(xs.try_remove(i)) }
+
+pub fn insert<T>(mut xs: Vec<T>, i: u64, move x: T) requires i <= xs.len() { let _ = try xs.insert(i, x) }
+
+pub fn reversed<T>(move xs: Vec<T>) -> Vec<T> {
+    xs.reverse()
+    xs
+}
+
+pub fn joined<T>(move a: Vec<T>, move b: Vec<T>) -> Vec<T> {
+    a.append_move(b)
+    a
+}
+
+/// All the values, or None if one is missing.
+pub fn all_some<T>(move xs: Vec<Option<T>>) -> Option<Vec<T>> {
+    let out: Vec<T> = []
+    for x in move xs {
+        let .Some(v) = x else { return .None }
+        out.push(v)
+    }
+    .Some(out)
+}
+
+/// All the values, or the first error.
+pub fn all_ok<T, X>(move xs: Vec<Result<T, X>>) -> Result<Vec<T>, X> {
+    let out: Vec<T> = []
+    for x in move xs {
+        match move x {
+            .Ok(v) => out.push(v),
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Ok(out)
+}
+
+/// A list with the value of an Option, or an empty one.
+pub fn of<T>(move x: Option<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    if move x is .Some(v) { out.push(v) }
+    out
+}
+
+/// Looks into an Option without taking its value.
+pub fn as_view<T>(x: Option<T>) -> Option<view T> from { x } { match x { .Some(v) => .Some(v), .None => .None } }
+
+pub fn flat<T>(move x: Option<Option<T>>) -> Option<T> { match move x { .Some(v) => v, .None => .None } }
+
+/// The value of an Option that can't be empty here.
+pub fn sure<T>(move x: Option<T>) -> T requires x.is_some() {
+    match move x {
+        .Some(v) => v,
+        .None => sure(.None),
+    }
+}
+
+/// Whether an Option holds this value.
+pub fn is<T: Eq>(x: Option<T>, wanted: T) -> bool { if x is .Some(v) { v == wanted } else { false } }
+
+pub fn max(xs: [i64]) -> Option<i64> {
+    let .Some(best) = get(xs, 0) else { return .None }
+    let top = best
+    for x in xs { if x > top { top = x } }
+    .Some(top)
+}
+
+pub fn min(xs: [i64]) -> Option<i64> {
+    let .Some(best) = get(xs, 0) else { return .None }
+    let low = best
+    for x in xs { if x < low { low = x } }
+    .Some(low)
+}
+
+/// The order of two numbers. A NaN is equal to everything, as nothing orders it.
+pub fn order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// The items from `at` on, or None if the list is shorter than that.
+pub fn tail<T>(xs: [T], at: u64) -> Option<[T]> from { xs } { if at <= xs.len() { .Some(xs[at..]) } else { .None } }
+
+/// A borrowed value as something that a list or a tuple can hold.
+pub fn lent<T>(x: view T) -> view T { x }
+
+pub fn starts_with<T: Eq>(xs: [T], start: [T]) -> bool {
+    if start.len() > xs.len() { return false }
+    for i in 0..start.len() { if xs[i] != start[i] { return false } }
+    true
+}
+
+/// The items in groups of `n`. The last group can be shorter.
+pub fn chunks<T>(xs: [T], n: u64) -> Vec<[T]> from { xs } requires n > 0 {
+    let out: Vec<[T]> = []
+    let at: u64 = 0
+    while at < xs.len() {
+        let part: [T] = xs[at..std.num.min(at + n, xs.len())]
+        out.push(part)
+        at += n
+    }
+    out
+}
+
+/// Every group of `n` items that stand beside each other.
+pub fn windows<T>(xs: [T], n: u64) -> Vec<[T]> from { xs } requires n > 0 {
+    let out: Vec<[T]> = []
+    let at: u64 = 0
+    while at + n <= xs.len() {
+        let part: [T] = xs[at..at + n]
+        out.push(part)
+        at += 1
+    }
+    out
+}
+
+pub fn fits_u64(v: i64) -> Option<u64> { if v < 0 { .None } else { .Some(v.to_u64()) } }
+
+/// Whether a list of numbers comes before another one.
+pub fn less(a: [i64], b: [i64]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// What a set holds, from low to high. The set itself keeps the order in which its items came.
+pub fn sorted<T: Hash + Eq + Ord + Clone>(set: Set<T>) -> Vec<T> {
+    let out = set.items()
+    out.sort()
+    out
+}

@@ -1,0 +1,721 @@
+// Durable retry identities of `run` and `import` (run_requests.py, import_requests.py). A command calls `begin`,
+// prints a saved reply, or runs while it holds the returned lock.
+namespace changes_core.requests
+
+pub fn valid_key(key: str) -> bool {
+    !key.is_empty() && key.len() <= 128 && std.text.is_ascii_alnum(text.bytes(key)[0])
+        && seq.all(text.bytes(key), { b => std.text.is_ascii_alnum(b) || seq.contains(text.bytes("._:-"), b) })
+}
+
+/// `_digest`: ASCII JSON with sorted keys.
+pub fn digest(value: json.Json) -> str { versioning.sha256_hex(text.bytes(value.dumps_canonical())) }
+
+pub fn save(path: str, move body: json.Json) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let checksum = digest(body)
+    body.set("checksum", .Str(checksum))
+    versioning.atomic_write_json(path, body)?
+}
+
+priv fn checked(path: str, request_id: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let data = versioning.read_json(path)?
+    let sum = versioning.need(data, "checksum")?.to_owned()
+    let _ = data.remove("checksum")
+    if !text.is(sum.str(), digest(data))
+        || !json.same(versioning.need(data, "schema_version")?, .Int(1)) || !text.is(versioning.need(data, "request_id")?.str(), request_id) { fail versioning.Error.value("record integrity check failed") }
+    data
+}
+
+/// `import_requests._read`.
+pub fn read(path: str, request_id: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    checked(path, request_id) catch { e => fail if e.caught() {
+        versioning.Error.project(
+            "import_request_unavailable",
+            "Cannot read import retry record ${text.copy(path)}: ${e.message}",
+            "Restore the retry record; do not use a new key unless another import is intended.",
+        )
+    } else { e } }
+}
+
+/// `_locked(path, wait_seconds=...)`. None means that another process holds the lock.
+pub fn locked(path: str, wait_ms: i64) -> Option<host.Lock> needs { host.C, std.sys.Clock } fails { versioning.Error } { versioning.file_lock(path, wait_ms, 50)? }
+
+pub const WAIT_MS: i64 = 10_000
+
+priv fn write_synced(path: str, data: [u8]) needs { std.sys.Fs } fails { versioning.Error } {
+    files.write_with(path, data, .Truncate, 0o666, true) catch { e => fail versioning.Error.os(e, path) }
+}
+
+priv fn exit_code(payload: json.Json) -> i64 {
+    if (match payload.at("status").str() { .Some("success") | .Some("staged") => true, _ => false }) { 0 } else { 1 }
+}
+
+/// A response to print, and its exit status.
+pub struct Reply {
+    payload: json.Json,
+    code: i64,
+}
+
+pub linear enum Claim {
+    /// The key already has a result, or another process runs it. Print the reply. This is a replay.
+    Replay(Reply),
+    /// The request is saved. Run the command while this lock is alive.
+    Execute(host.Lock),
+}
+
+/// The lock to hold while the command runs, or the reply to print in place of a run.
+pub fn Claim.lock(move claim: Claim) -> Result<host.Lock, Reply> {
+    match move claim { .Execute(lock) => .Ok(lock), .Replay(reply) => .Err(reply) }
+}
+
+/// The tag that version records carry.
+pub fn mark_core(mut meta: json.Json, mut entry: json.Json, key: str, request_id: str, fingerprint: str) {
+    let tag = json.obj([("request_id", .Str(text.copy(request_id))), ("fingerprint", .Str(text.copy(fingerprint)))])
+    meta.set(key, tag.clone())
+    entry.set(key, tag)
+}
+
+pub struct RunRequest {
+    layout: project.layout.Layout,
+    store: changes_core.store.ChangeStore,
+    key: str,
+    request_id: str,
+    relative: str,
+    directory: str,
+    semantic: json.Json,
+    fingerprint: Option<str>,
+    source: Vec<u8>,
+    replayed: bool,
+}
+
+/// `script` is the source and the options that a new request pins.
+pub fn RunRequest.new(move layout: project.layout.Layout, key: str, move script: Option<(str, json.Json)>) -> RunRequest needs { std.sys.Fs } fails { versioning.Error } {
+    if !valid_key(key) {
+        fail versioning.Error.project(
+            "invalid_idempotency_key",
+            "Run key must be 1–128 letters, digits, '.', '_', ':', or '-', starting with a letter or digit.",
+            "Save one key per intended run; use a new key for an edited script.",
+        )
+    }
+    let _ = layout.read_manifest(false) catch { e => fail versioning.Error.from_fault(e) }
+    let store = changes_core.store.ChangeStore.new(layout.build_root)
+    let request_id = "run_${versioning.sha256_hex(text.bytes(key))}"
+    let relative = ".agentcad/run_requests/${request_id}"
+    let directory = store.path(relative)?
+    let request = RunRequest {
+        layout,
+        store,
+        key: text.copy(key),
+        request_id,
+        relative,
+        directory,
+        semantic: json.Json.Null,
+        fingerprint: .None,
+        source: [],
+        replayed: false,
+    }
+    if script is .Some((script, semantic)) {
+        request.source = versioning.read_bytes(script) catch { e => fail request.unavailable("Cannot read run source: ${e.message}") }
+        let semantic = semantic
+        semantic.set("script", .Str(paths.resolve(script).clone()))
+        semantic.set("source_sha256", .Str(versioning.sha256_hex(request.source)))
+        semantic.set("project_root", .Str(request.layout.project_root.clone()))
+        semantic.set("execution_cwd", .Str(paths.resolve(paths.cwd()).clone()))
+        request.fingerprint = .Some(digest(semantic))
+        request.semantic = semantic
+    }
+    request
+}
+
+pub fn RunRequest.path(run_request: RunRequest, name: str) -> str needs { std.sys.Fs } fails { versioning.Error } { run_request.store.path("${run_request.relative}/${name}")? }
+
+priv fn RunRequest.unavailable(run_request: RunRequest, message: str) -> versioning.Error {
+    versioning.Error.project(
+        "run_request_unavailable",
+        message,
+        "Inspect and restore the saved run records. Use a new key only to deliberately execute another run.",
+    )
+}
+
+pub fn RunRequest.read(run_request: RunRequest, name: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let found: Result<json.Json, versioning.Error> = (try run_request.loaded(name))
+    match found { .Ok(v) => v, .Err(e) => fail if e.caught() { run_request.unavailable("Cannot read saved run ${name}: ${e.message}") } else { e } }
+}
+
+priv fn same_request(run_request: RunRequest, move body: json.Json) -> json.Json fails { versioning.Error } {
+    if run_request.fingerprint is .Some(expected) {
+        if !text.is(versioning.need(body, "fingerprint")?.str(), expected) { fail versioning.Error.value("record does not match the original request") }
+    }
+    body
+}
+
+priv fn RunRequest.save(run_request: RunRequest, name: str, move fields: Vec<(str, json.Json)>) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let body = json.obj([
+        ("schema_version", .Int(1)),
+        ("request_id", .Str(run_request.request_id.clone())),
+        ("fingerprint", json.of(run_request.fingerprint.clone())),
+    ])
+    body.update(json.obj(fields))
+    save(run_request.path(name)?, body)?
+}
+
+priv fn RunRequest.reference(run_request: RunRequest, state: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    json.obj([
+        ("key", .Str(run_request.key.clone())),
+        ("request_id", .Str(run_request.request_id.clone())),
+        ("state", .Str(text.copy(state))),
+        ("replayed", .Bool(run_request.replayed)),
+        ("request", .Str(run_request.path("request.json")?.clone())),
+    ])
+}
+
+pub fn RunRequest.bind_attempt(run_request: RunRequest, attempt: changes_core.store.Attempt) needs { host.C, std.sys.Fs } fails { versioning.Error } { run_request.save("attempt.json", [("revision_id", .Str(attempt.revision_id.clone()))])? }
+
+/// Saves the terminal response.
+pub fn RunRequest.complete(run_request: RunRequest, move payload: json.Json) -> Reply needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let code = exit_code(payload)
+    let state = if text.is(payload.at("reason").str(), "run_interrupted") { "interrupted" } else { "complete" }
+    payload.set("idempotency", run_request.reference(state)?)
+    run_request.save("response.json", [("payload", payload.clone()), ("exit_code", .Int(code))])?
+    Reply { payload, code }
+}
+
+/// `finish_response` for the response of an executed request.
+pub fn RunRequest.finish_response(run_request: RunRequest, move payload: json.Json) -> json.Json needs { host.C, std.sys.Fs } {
+    match (try run_request.complete(payload.clone())) {
+        .Ok(reply) => reply.payload
+        .Err(e) => {
+            let out = payload
+            let reference = (try run_request.reference("recording_failed")).ok() ?? .Obj([])
+            reference.set("message", .Str(e.message))
+            out.set("idempotency", reference)
+            let warnings = out.at("warnings").items().to_vec()
+            warnings.push(.Str("Run result was not cached; retry the same key to recover saved evidence."))
+            out.set("warnings", .Arr(warnings))
+            out
+        }
+    }
+}
+
+/// Reads saved outcomes and commits without changing a saved revision.
+priv fn RunRequest.recover(this: RunRequest) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let attempt: Option<changes_core.store.Attempt> = .None
+    if files.exists(this.path("attempt.json")?) {
+        let binding = this.read("attempt.json")?
+        let revision = versioning.need_str(binding, "revision_id")?
+        let found = this.store.attempt(revision)?
+        let saved = this.store.read(revision)?
+        if saved.at("outcome").truthy() {
+            let out = versioning.need(saved.at("outcome"), "response")?.to_owned()
+            out.set("change", found.reference(true)?)
+            return out.clone()
+        }
+        attempt = .Some(found)
+    }
+    let tag = json.obj([("request_id", .Str(this.request_id.clone())), ("fingerprint", json.of(this.fingerprint.clone()))])
+    for entry in (this.layout.read_manifest(false) catch { e => fail versioning.Error.from_fault(e) }).at("versions").items() {
+        if !json.same(entry.at("run_request"), tag) { continue }
+        let _ = this.layout.version_dir(entry) catch { e => fail versioning.Error.from_fault(e) }
+        let path = versioning.need_str(entry, "path")?
+        let meta_path = this.store.path(paths.join(path, "meta.json").clone())?
+        let meta = versioning.read_json(meta_path)?
+        if !json.same(meta.at("run_request"), tag) { fail this.unavailable("Version metadata does not match its run request.") }
+        let result = meta.clone()
+        result.set("command", .Str("run"))
+        result.set("path", .Str(path))
+        if meta.at("promotion_request_key").truthy() {
+            result.update(changes_core.promotion.PromotionStore.new(this.layout.build_root).response_fields(versioning.need_str(meta, "promotion_request_key")?)?)
+        }
+        let _ = interrupt(mut result, "Run stopped before this artifact finished; it was not resumed.")
+        let warnings = result.at("warnings").items().to_vec()
+        warnings.push(.Str("Recovered the existing version. CAD and optional artifact work were not rerun."))
+        result.set("warnings", .Arr(warnings))
+        if attempt is .Some(attempt) { result.set("change", attempt.reference(true)?) }
+        return result
+    }
+    let result = json.obj([
+        ("command", .Str("run")),
+        ("status", .Str("error")),
+        ("reason", .Str("run_interrupted")),
+        (
+            "message",
+            .Str("The original run stopped before a version or terminal result was recorded. It has not been executed again."),
+        ),
+        (
+            "suggestion",
+            .Str("Inspect the saved source and any diagnostic geometry. Use a new key only to deliberately start another run."),
+        ),
+        ("source", .Str(this.path("source.py")?.clone())),
+        ("outputs", json.obj([("step", json.Json.Null)])),
+    ])
+    if attempt is .Some(attempt) { result.set("change", attempt.reference(true)?) }
+    result
+}
+
+priv fn RunRequest.load_response(run_request: RunRequest) -> Reply needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    if files.exists(run_request.path("response.json")?) {
+        let record = run_request.read("response.json")?
+        return Reply {
+            payload: versioning.need(record, "payload")?.to_owned(),
+            code: versioning.need(record, "exit_code")?.int() ?? 1,
+        }
+    }
+    let payload = run_request.recover()?
+    let code = exit_code(payload)
+    Reply { payload, code }
+}
+
+/// The saved response as this call shows it.
+priv fn RunRequest.saved_reply(run_request: RunRequest, move reply: Reply, status_only: bool, state: Option<view str>) -> Reply needs { std.sys.Fs } fails { versioning.Error } {
+    let payload = reply.payload
+    let original = payload.at("idempotency").at("state").str().cloned()
+    let recovered = if text.is(payload.at("reason").str(), "run_interrupted") { "interrupted" } else { "recovered" }
+    let state = state.cloned() ?? original ?? recovered.clone()
+    let reference = run_request.reference(state)?
+    reference.set("status_only", .Bool(status_only))
+    payload.set("idempotency", reference)
+    payload.set("current_advanced", .Bool(false))
+    payload.set("more_at", .Str("agentcad docs run-retries"))
+    let outputs = payload.get("outputs").cloned() ?? .Obj([])
+    if !outputs.has("step") { outputs.set("step", json.Json.Null) }
+    payload.set("outputs", outputs.clone())
+    payload.set("artifact_created", .Bool((!outputs.at("step").is_null())))
+    if outputs.at("step").truthy() {
+        let original_readiness = payload.at("delivery_readiness").to_owned()
+        let shown = versioning.need_str(outputs, "step")?
+        let step = run_request.layout.artifact_path(shown) catch { e => fail versioning.Error.from_fault(e) }
+        changes_core.intent.project_intent(mut payload, step)?
+        if payload.at("intent_validation").truthy() {
+            payload.set("original_delivery_readiness", original_readiness)
+            add_note(
+                mut payload,
+                "Delivery readiness includes current specification evidence; the saved execution result is unchanged.",
+            )
+        }
+    }
+    payload.set("viewer_opened", .Bool(false))
+    close_viewer(mut payload)
+    add_note(
+        mut payload,
+        "This is the original run's saved result, not a new build or acceptance. Its version, artifacts and check results may differ from current work.",
+    )
+    Reply { payload, code: reply.code }
+}
+
+priv fn RunRequest.running(run_request: RunRequest, status_only: bool) -> Reply needs { std.sys.Fs } fails { versioning.Error } {
+    let words = ["agentcad", "run", "--idempotency-key", run_request.key.clone(), "--status", "--build-dir", run_request.layout.build_root.clone()]
+    let payload = json.obj([
+        ("command", .Str("run")),
+        ("status", .Str("in_progress")),
+        ("outputs", json.obj([("step", json.Json.Null)])),
+        ("message", .Str("The original run still owns execution; no second run was started.")),
+        ("suggestion", .Str(shlex.join(words))),
+    ])
+    run_request.saved_reply(Reply { payload, code: 1 }, status_only, .Some("in_progress"))?
+}
+
+/// `--status`: reads by key without source, records or selection.
+pub fn RunRequest.lookup(mut run_request: RunRequest) -> Reply needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let found = (try run_request.look())
+    match found { .Ok(v) => v, .Err(e) => fail if e.kind is .Project | .Unported { e } else { run_request.unavailable("Cannot read saved run evidence: ${e.message}") } }
+}
+
+priv fn RunRequest.look(mut run_request: RunRequest) -> Reply needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    run_request.replayed = true
+    if !files.exists(run_request.path("request.json")?) {
+        fail versioning.Error.project(
+            "run_request_not_found",
+            "No saved run has this key in the selected build root.",
+            "Check the key and build directory; status does not start a run.",
+        )
+    }
+    let saved = run_request.read("request.json")?
+    run_request.fingerprint = .Some(versioning.need_str(saved, "fingerprint")?)
+    let lock = locked(run_request.path("execution.lock")?, 0)?
+    let free = lock.is_some()
+    defer host.Lock.release_some(move lock)
+    if !free { return run_request.running(true)? }
+    let reply = run_request.load_response()?
+    run_request.saved_reply(reply, true, .None)?
+}
+
+/// Claims the key for a new execution. The source and request are durable when it returns `Execute`.
+pub fn RunRequest.begin(mut run_request: RunRequest) -> Claim needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let found = (try run_request.claim())
+    match found { .Ok(v) => v, .Err(e) => fail if e.kind is .Project | .Unported { e } else { run_request.unavailable("Cannot recover saved run evidence: ${e.message}") } }
+}
+
+priv fn RunRequest.claim(mut run_request: RunRequest) -> Claim needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    std.sys.Fs.make_dir_all(run_request.directory) catch { e => fail versioning.Error.os(e, run_request.directory) }
+    let lock = locked(run_request.path("execution.lock")?, WAIT_MS)?
+    let answer = try run_request.claimed(lock.is_some())
+    match move answer {
+        .Ok(.None) => match move lock {
+            .Some(held) => .Execute(move held)
+            .None => .Replay(run_request.running(false)?)
+        }
+        .Ok(.Some(reply)) => {
+            host.Lock.release_some(move lock)
+            .Replay(reply)
+        }
+        .Err(e) => {
+            host.Lock.release_some(move lock)
+            fail e
+        }
+    }
+}
+
+priv fn add_note(mut payload: json.Json, note: str) {
+    let notes = payload.at("notes").items().to_vec()
+    notes.push(.Str(text.copy(note)))
+    payload.set("notes", .Arr(notes))
+}
+
+priv fn close_viewer(mut payload: json.Json) {
+    if payload.at("project_viewer").truthy() { payload.edit_at("project_viewer") { mut viewer_ => viewer_.set("opened", .Bool(false)) } }
+}
+
+/// Marks pending artifacts as interrupted. True if there was one.
+priv fn interrupt(mut result: json.Json, message: str) -> bool {
+    let found = false
+    result.edit_at("artifacts") { mut value =>
+        value.with_entries { mut items =>
+            for (_, artifact) in mut items {
+                if text.is(artifact.str_at("status"), "pending") {
+                    found = true
+                    artifact.set("status", .Str("interrupted"))
+                    artifact.set("message", .Str(text.copy(message)))
+                }
+            }
+        }
+    }
+    found
+}
+
+pub struct ImportRequest {
+    layout: project.layout.Layout,
+    key: str,
+    request_id: str,
+    directory: str,
+    semantic: json.Json,
+    fingerprint: str,
+    source: Vec<u8>,
+    source_path: str,
+    replayed: bool,
+    recovery: bool,
+}
+
+priv fn import_unavailable(message: str, suggestion: str) -> versioning.Error { versioning.Error.project("import_request_unavailable", message, suggestion) }
+
+priv fn conflict() -> versioning.Error {
+    versioning.Error.project(
+        "idempotency_conflict",
+        "This import key is already bound to a different source or options.",
+        "Retry with the original bytes/options, or choose a new key for a new import.",
+    )
+}
+
+pub fn ImportRequest.new(move layout: project.layout.Layout, key: str, file: str, move semantic: json.Json, experimental: bool) -> ImportRequest needs { std.sys.Fs } fails { versioning.Error } {
+    if !valid_key(key) {
+        fail versioning.Error.project(
+            "invalid_idempotency_key",
+            "Import key must be 1–128 letters, digits, '.', '_', ':', or '-', starting with a letter or digit.",
+            "Use one key per intended import and preserve it for retries.",
+        )
+    }
+    let request_id = "import_${versioning.sha256_hex(text.bytes(key))}"
+    let directory = layout.artifact_path(".agentcad/import_requests/${request_id}") catch { e => fail versioning.Error.from_fault(e) }
+    if files.exists(paths.join(directory, "attempt.json")) && !experimental {
+        fail changes_core.experimental.required("This import retry belongs to an experimental retained change.")
+    }
+    let path = file
+    let read: Result<Vec<u8>, versioning.Error> = if files.is_file(path) { (try versioning.read_bytes(path)) } else { .Err(versioning.Error.value("source is not a readable regular file")) }
+    let source = match read { .Ok(v) => v, .Err(e) => fail versioning.Error.project(
+        "import_source_unavailable",
+        "Cannot read import source ${file}: ${e.message}",
+        "Keep the original source available with identical bytes when retrying.",
+    ) }
+    let semantic = semantic
+    let name = if paths.name(path) is .Some(n) { n.to_owned() } else { "" }
+    semantic.set("source_filename", .Str(name.clone()))
+    semantic.set("source_sha256", .Str(versioning.sha256_hex(source)))
+    semantic.set("project_root", .Str(layout.project_root.clone()))
+    let fingerprint = digest(semantic)
+    let source_path = paths.join(directory, "source${changes_core.store.suffix(name).lower()}")
+    ImportRequest {
+        layout,
+        key: text.copy(key),
+        request_id,
+        directory,
+        semantic,
+        fingerprint,
+        source,
+        source_path,
+        replayed: false,
+        recovery: false,
+    }
+}
+
+pub fn ImportRequest.reference(import_request: ImportRequest, state: str) -> json.Json {
+    json.obj([
+        ("key", .Str(import_request.key.clone())),
+        ("request_id", .Str(import_request.request_id.clone())),
+        ("state", .Str(text.copy(state))),
+        ("replayed", .Bool(import_request.replayed)),
+        ("request", .Str(paths.join(import_request.directory, "request.json").clone())),
+    ])
+}
+
+priv fn ImportRequest.record(import_request: ImportRequest, name: str, move fields: Vec<(str, json.Json)>) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let body = json.obj([
+        ("schema_version", .Int(1)),
+        ("request_id", .Str(import_request.request_id.clone())),
+        ("fingerprint", .Str(import_request.fingerprint.clone())),
+    ])
+    body.update(json.obj(fields))
+    save(paths.join(import_request.directory, name), body)?
+}
+
+pub fn ImportRequest.bind_attempt(import_request: ImportRequest, attempt: changes_core.store.Attempt) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    import_request.record("attempt.json", [("revision_id", .Str(attempt.revision_id.clone()))])?
+}
+
+pub fn ImportRequest.complete(import_request: ImportRequest, move payload: json.Json, code: i64) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let state = if import_request.recovery { "recovered" } else { "complete" }
+    if text.is(payload.at("reason").str(), "import_interrupted") { state = "interrupted" }
+    payload.set("idempotency", import_request.reference(state))
+    import_request.record("response.json", [("exit_code", .Int(code)), ("payload", payload.clone())])?
+    payload
+}
+
+/// `finish_response` for the response of an executed request.
+pub fn ImportRequest.finish_response(import_request: ImportRequest, move payload: json.Json, code: i64) -> json.Json needs { host.C, std.sys.Fs } {
+    match (try import_request.complete(payload.clone(), code)) {
+        .Ok(done) => done
+        .Err(e) => {
+            let out = payload
+            let reference = import_request.reference("recording_failed")
+            reference.set("message", .Str(e.message))
+            out.set("idempotency", reference)
+            let warnings = out.at("warnings").items().to_vec()
+            warnings.push(.Str("Import result could not be cached; retry the same key to recover it."))
+            out.set("warnings", .Arr(warnings))
+            out
+        }
+    }
+}
+
+/// A terminal retained outcome, else the committed version, else "interrupted".
+pub fn ImportRequest.recover(mut this: ImportRequest) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    this.recovery = true
+    let attempt: Option<changes_core.store.Attempt> = .None
+    let attempt_path = paths.join(this.directory, "attempt.json")
+    if files.exists(attempt_path) {
+        let binding = read(attempt_path, this.request_id)?
+        if !text.is(versioning.need(binding, "fingerprint")?.str(), this.fingerprint) {
+            fail import_unavailable(
+                "Retained attempt does not match this import request.",
+                "Restore the retry records before continuing.",
+            )
+        }
+        let store = changes_core.store.ChangeStore.new(this.layout.build_root)
+        let revision = versioning.need_str(binding, "revision_id")?
+        let found = store.attempt(revision)?
+        let saved = store.read(revision)?
+        if saved.at("outcome").truthy() {
+            let out = versioning.need(saved.at("outcome"), "response")?.to_owned()
+            out.set("change", found.reference(false)?)
+            return out.clone()
+        }
+        attempt = .Some(found)
+    }
+    if files.exists(this.layout.manifest_path()) {
+        let tag = json.obj([("request_id", .Str(this.request_id.clone())), ("fingerprint", .Str(this.fingerprint.clone()))])
+        for entry in (this.layout.read_manifest(false) catch { e => fail versioning.Error.from_fault(e) }).at("versions").items() {
+            if !json.same(entry.at("import_request"), tag) { continue }
+            let version_dir = this.layout.version_dir(entry) catch { e => fail versioning.Error.from_fault(e) }
+            let meta = versioning.read_json(paths.join(version_dir, "meta.json"))?
+            if !json.same(meta.at("import_request"), tag) {
+                fail import_unavailable(
+                    "Committed version metadata does not match its import request.",
+                    "Restore the original metadata; no import was started.",
+                )
+            }
+            let result = meta.clone()
+            if meta.at("promotion_request_key").truthy() {
+                result.update(changes_core.promotion.PromotionStore.new(this.layout.build_root).response_fields(versioning.need_str(meta, "promotion_request_key")?)?)
+            }
+            let interrupted = interrupt(mut result, "Import stopped before this artifact finished.")
+            let warnings = result.at("warnings").items().to_vec()
+            warnings.push(.Str((if interrupted { "Recovered the existing version. Optional work was interrupted and has not been resumed." } else { "Recovered the existing version after its response was interrupted." })))
+            result.set("warnings", .Arr(warnings))
+            // Only mutable artifact state changes. Geometry, issued IDs and selections stay.
+            versioning.atomic_write_json(paths.join(version_dir, "meta.json"), result)?
+            result.set("path", versioning.need(entry, "path")?.to_owned())
+            result.set("viewer_opened", .Bool(false))
+            if result.at("outputs").at("step").truthy() {
+                let words: Vec<str> = [
+                    "agentcad",
+                    "inspect",
+                    paths.join(version_dir, "output.step").clone(),
+                    "--ids",
+                    "--build-dir",
+                    this.layout.build_root.clone(),
+                ]
+                result.set("next_actions", json.arr([shlex.join(words)]))
+            }
+            return this.finish_recovery(result, attempt)?
+        }
+    }
+    let payload = json.obj([
+        ("command", .Str("import")),
+        ("status", .Str("error")),
+        ("reason", .Str("import_interrupted")),
+        (
+            "message",
+            .Str("The original import stopped before a version was committed. It has not been run again."),
+        ),
+        (
+            "suggestion",
+            .Str("Inspect the retained request/source and any change attempt. Use a new key only to deliberately start another import."),
+        ),
+        ("source", .Str(this.source_path.clone())),
+        (
+            "notes",
+            json.arr(["Any change.geometry is retained diagnostic geometry, not an accepted version."]),
+        ),
+    ])
+    this.finish_recovery(payload, attempt)?
+}
+
+priv fn ImportRequest.finish_recovery(import_request: ImportRequest, move payload: json.Json, move attempt: Option<changes_core.store.Attempt>) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    if import_request.replayed {
+        if attempt is .Some(attempt) {
+            let _ = payload.remove("change")
+            let change = attempt.finish(payload, .None)?
+            payload.set("change", change)
+        }
+    }
+    payload
+}
+
+/// Claims the key for a new execution. The source and request are durable when it returns `Execute`.
+/// Python ends an exception of the operation with `recover`.
+pub fn ImportRequest.begin(mut import_request: ImportRequest) -> Claim needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    import_request.claim() catch { e => fail if e.kind is .Project | .Unported { e } else {
+        import_unavailable(
+            "Cannot recover import retry evidence: ${e.message}",
+            "Restore the retry records; no second import was started.",
+        )
+    } }
+}
+
+priv fn ImportRequest.claim(mut import_request: ImportRequest) -> Claim needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    std.sys.Fs.make_dir_all(import_request.directory) catch { e => fail versioning.Error.os(e, import_request.directory) }
+    match move locked(paths.join(import_request.directory, "execution.lock"), WAIT_MS)? {
+        .None => .Replay(import_request.busy()?)
+        .Some(lock) => match (try import_request.claimed()) {
+            .Ok(.None) => .Execute(move lock)
+            .Ok(.Some(reply)) => {
+                host.Lock.release(move lock)
+                .Replay(reply)
+            }
+            .Err(e) => {
+                host.Lock.release(move lock)
+                fail e
+            }
+        }
+    }
+}
+
+/// The part of `claim` that runs with the lock, or without it when `free` is false. None means new work.
+priv fn RunRequest.claimed(mut run_request: RunRequest, free: bool) -> Option<Reply> needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let exists = files.exists(run_request.path("request.json")?)
+    if exists {
+        // Read without the expected fingerprint, so that a conflict differs from damage.
+        let expected = run_request.fingerprint.take()
+        let saved = run_request.read("request.json")?
+        run_request.fingerprint = expected
+        if versioning.need(saved, "fingerprint")?.str() != seq.as_view(run_request.fingerprint) {
+            fail versioning.Error.project(
+                "idempotency_conflict",
+                "This run key is already bound to different source or options.",
+                "Read the original result with run --status --idempotency-key KEY, or use a new key for the edited run.",
+            )
+        }
+    }
+    if !free {
+        run_request.replayed = true
+        return .Some(run_request.running(false)?)
+    }
+    if exists {
+        run_request.replayed = true
+        let reply = run_request.load_response()?
+        if !files.exists(run_request.path("response.json")?) { reply = run_request.complete(reply.payload)? }
+        return .Some(run_request.saved_reply(reply, false, .None)?)
+    }
+    write_synced(run_request.path("source.py")?, run_request.source)?
+    run_request.save("request.json", [("semantic", run_request.semantic.clone())])?
+    .None
+}
+
+/// The reply while another process runs this import.
+priv fn ImportRequest.busy(mut import_request: ImportRequest) -> Reply needs { std.sys.Fs } fails { versioning.Error } {
+    let request_path = paths.join(import_request.directory, "request.json")
+    if files.exists(request_path)
+        && !text.is(versioning.need(read(request_path, import_request.request_id)?, "fingerprint")?.str(), import_request.fingerprint) { fail conflict() }
+    import_request.replayed = true
+    let payload = json.obj([
+        ("command", .Str("import")),
+        ("status", .Str("in_progress")),
+        (
+            "message",
+            .Str("This import is still running. Retry the same key and original options; no second import was started."),
+        ),
+        ("idempotency", import_request.reference("in_progress")),
+    ])
+    Reply { payload, code: 1 }
+}
+
+/// The part of `claim` that runs with the lock. None means new work.
+priv fn ImportRequest.claimed(mut import_request: ImportRequest) -> Option<Reply> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let request_path = paths.join(import_request.directory, "request.json")
+    if !files.exists(request_path) {
+        // A stop before request.json exists can't have started CAD.
+        write_synced(import_request.source_path, import_request.source)?
+        import_request.record("request.json", [("semantic", import_request.semantic.clone())])?
+        return .None
+    }
+    let saved = read(request_path, import_request.request_id)?
+    if !text.is(versioning.need(saved, "fingerprint")?.str(), import_request.fingerprint) { fail conflict() }
+    let kept = versioning.sha256_hex(versioning.read_bytes(import_request.source_path)?)
+    if !text.is(versioning.need(import_request.semantic, "source_sha256")?.str(), kept) {
+        fail import_unavailable(
+            "The retained import source no longer matches its request.",
+            "Restore the retained source before retrying; no import was started.",
+        )
+    }
+    import_request.replayed = true
+    let response_path = paths.join(import_request.directory, "response.json")
+    let (payload, code): (json.Json, i64) = if files.exists(response_path) {
+        let response = read(response_path, import_request.request_id)?
+        if !text.is(versioning.need(response, "fingerprint")?.str(), import_request.fingerprint) {
+            fail import_unavailable("The import response does not match its request.", "Restore the retry records before continuing.")
+        }
+        let payload = versioning.need(response, "payload")?.to_owned()
+        let code = versioning.need(response, "exit_code")?.int() ?? 1
+        if !payload.has("idempotency") { fail versioning.Error.key("idempotency") }
+        payload.edit_at("idempotency") { mut found => found.set("replayed", .Bool(true)) }
+        (payload, code)
+    } else {
+        let payload = import_request.recover()?
+        let code = exit_code(payload)
+        (import_request.complete(payload, code)?, code)
+    }
+    if payload.has("viewer_opened") { payload.set("viewer_opened", .Bool(false)) }
+    close_viewer(mut payload)
+    .Some(Reply { payload, code })
+}
+
+priv fn RunRequest.loaded(run_request: RunRequest, name: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    same_request(run_request, checked(run_request.path(name)?, run_request.request_id)?)?
+}

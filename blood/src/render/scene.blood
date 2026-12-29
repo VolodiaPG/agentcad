@@ -1,0 +1,267 @@
+// render.py `_setup_render`, `render_shape`, `render_shape_custom`, `render_shape_batch` and `render_views`.
+// One process has one OpenGL driver, and a `Scene` draws all views of one shape.
+namespace render.scene
+
+/// export.py `_GLB_PALETTE`
+pub const PALETTE: [[f64; 3]; 10] = [
+    [0.33, 0.55, 0.80],
+    [0.90, 0.35, 0.30],
+    [0.30, 0.69, 0.31],
+    [0.95, 0.70, 0.20],
+    [0.61, 0.35, 0.71],
+    [0.00, 0.59, 0.53],
+    [0.95, 0.50, 0.13],
+    [0.85, 0.44, 0.57],
+    [0.47, 0.33, 0.28],
+    [0.35, 0.76, 0.83],
+]
+
+/// export.py `_NAMED_COLORS`
+priv fn named_color(name: str) -> Option<[f64; 3]> {
+    .Some(match name {
+        "red" => [1.0, 0.0, 0.0]
+        "green" => [0.0, 0.50, 0.0]
+        "blue" => [0.0, 0.0, 1.0]
+        "yellow" => [1.0, 1.0, 0.0]
+        "orange" => [1.0, 0.55, 0.0]
+        "purple" => [0.50, 0.0, 0.50]
+        "gray" | "grey" => [0.50, 0.50, 0.50]
+        "white" => [1.0, 1.0, 1.0]
+        "black" => [0.0, 0.0, 0.0]
+        "brown" => [0.55, 0.27, 0.07]
+        "pink" => [1.0, 0.41, 0.71]
+        "teal" => [0.0, 0.50, 0.50]
+        "gold" => [1.0, 0.84, 0.0]
+        "silver" => [0.75, 0.75, 0.75]
+        "cyan" => [0.0, 1.0, 1.0]
+        "steelblue" => [0.27, 0.51, 0.71]
+        "coral" => [1.0, 0.50, 0.31]
+        "forestgreen" => [0.13, 0.55, 0.13]
+        _ => return .None
+    })
+}
+
+/// export.py `_parse_color`
+pub fn parse_color(value: json.Json) -> Option<[f64; 3]> {
+    match value {
+        .Str(s) => {
+            let raw = s.trim_view().lower()
+            if named_color(raw) is .Some(c) { return .Some(c) }
+            let hex = text.strip_prefix(raw, "#")?
+            if std.text.char_count(raw) != 7 || !std.text.is_ascii(hex) { return .None }
+            let out: [f64; 3] = [0.0; 3]
+            for i in 0..3 {
+                // Python's int() also takes blanks and a plus sign around the digits.
+                out[i] = text.int_radix(hex[2 * i..2 * i + 2].trim_view(), 16)?.to_f64() / 255.0
+            }
+            .Some(out)
+        }
+        .Arr(items) if items.len() == 3 => {
+            let out: [f64; 3] = [0.0; 3]
+            for i in 0..3 {
+                out[i] = match items[i] {
+                    .Bool(b) => if b { 1.0 } else { 0.0 }
+                    .Str(s) => text.float(s.trim_view())?
+                    other => other.num()?
+                }
+                if !(out[i] >= 0.0 && out[i] <= 1.0) { return .None }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// One entry of the `parts` list: its `topo_shape` as a kernel handle, `color` and `material`.
+pub struct Part {
+    shape: Option<i64>,
+    color: json.Json,
+    material: Option<str>,
+}
+
+/// What `_setup_render` takes besides the shape.
+pub struct Settings {
+    width: i64,
+    height: i64,
+    msaa: i64,
+    background: Option<[f64; 3]>,
+    show_edges: bool,
+    depth_prepass: bool,
+    highlight: Option<i64>,
+    section_cap: Option<i64>,
+    /// validation_guidance.py `validation_markers`, with `radius` from validation.py `deflection_for_shape`.
+    markers: Option<(json.Json, f64)>,
+}
+
+pub fn Settings.new(width: i64, height: i64) -> Settings {
+    Settings {
+        width,
+        height,
+        msaa: 0,
+        background: .None,
+        show_edges: false,
+        depth_prepass: false,
+        highlight: .None,
+        section_cap: .None,
+        markers: .None,
+    }
+}
+
+@derive(Eq)
+pub enum View {
+    Named(str),
+    /// Azimuth and elevation in degrees.
+    Angle(f64, f64),
+}
+
+/// The direction of `_set_view_orientation` for a pair of angles.
+pub fn direction(azimuth: f64, elevation: f64) -> [f64; 3] {
+    let (az, el) = (num.radians(azimuth), num.radians(elevation))
+    [-az.sin() * el.cos(), az.cos() * el.cos(), -el.sin()]
+}
+
+pub struct Camera {
+    zoom: f64,
+    focus: Option<[f64; 3]>,
+    fit: bool,
+    margin: Option<f64>,
+}
+
+pub fn Camera.fitted() -> Camera {
+    Camera { zoom: 1.0, focus: .None, fit: true, margin: .None }
+}
+
+pub struct Scene {
+    id: i64,
+    settings: Settings,
+}
+
+pub fn Scene.close(scene: Scene) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { let _ = render.ask("view_close", [("view", .Int(scene.id))]) }
+
+pub fn Scene.open(shape: i64, parts: [Part], move settings: Settings) -> Result<Scene, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shown: Vec<json.Json> = []
+    for i in 0..parts.len() {
+        let .Some(part_shape) = parts[i].shape else { continue }
+        let rgb = parse_color(parts[i].color) ?? PALETTE[i % PALETTE.len()]
+        shown.push(json.obj([
+            ("shape", .Int(part_shape)),
+            ("color", render.point(rgb[0], rgb[1], rgb[2])),
+            ("material", json.of(parts[i].material.clone())),
+        ]))
+    }
+    let request = json.obj([
+        ("shape", .Int(shape)),
+        ("width", .Int(settings.width)),
+        ("height", .Int(settings.height)),
+        ("msaa", .Int(settings.msaa)),
+        ("show_edges", .Bool(settings.show_edges)),
+        ("depth_prepass", .Bool(settings.depth_prepass)),
+        ("parts", .Arr(shown)),
+    ])
+    if settings.background is .Some(c) { request.set("background", render.point(c[0], c[1], c[2])) }
+    if settings.highlight is .Some(h) { request.set("highlight", .Int(h)) }
+    if settings.section_cap is .Some(c) { request.set("cap", .Int(c)) }
+    if settings.markers is .Some((markers, radius)) {
+        request.set("markers", markers.clone())
+        request.set("marker_radius", .Float(radius))
+    }
+    let id = render.handle(kernel.call("view_open", request)?, "view")?
+    .Ok(Scene { id, settings })
+}
+
+/// Points the camera from the state of a fresh view, then redraws.
+pub fn Scene.look(scene: Scene, shown: View, camera: Camera) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { scene.aim(shown, camera, true) }
+
+/// `look` from the camera as the last call left it, as Python's loops over one view do.
+pub fn Scene.look_again(scene: Scene, shown: View, camera: Camera) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { scene.aim(shown, camera, false) }
+
+priv fn Scene.aim(scene: Scene, shown: View, camera: Camera, fresh: bool) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let request = json.obj([("view", .Int(scene.id)), ("fit", .Bool(camera.fit)), ("zoom", .Float(camera.zoom)), ("fresh", .Bool(fresh))])
+    match shown {
+        .Named(name) => if name == "lower_iso" {
+            let d = direction(-135.0, 25.0)
+            request.set("direction", render.point(d[0], d[1], d[2]))
+        } else { request.set("named", .Str(name.clone())) }
+        .Angle(az, el) => {
+            let d = direction(az, el)
+            request.set("direction", render.point(d[0], d[1], d[2]))
+        }
+    }
+    if camera.focus is .Some(f) { request.set("focus", render.point(f[0], f[1], f[2])) }
+    if camera.margin is .Some(m) { request.set("margin", .Float(m)) }
+    kernel.call("view_look", request).map { move _ => () }
+}
+
+pub fn Scene.capture(scene: Scene) -> Result<render.canvas.Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let s = scene.settings
+    let answer = render.ask(
+        "view_capture",
+        [("view", .Int(scene.id)), ("width", .Int(s.width)), ("height", .Int(s.height)), ("msaa", .Int(s.msaa))],
+    )?
+    .Ok(render.canvas.Canvas { id: render.handle(answer, "image")?, width: s.width, height: s.height })
+}
+
+/// `view.Convert`: the pixel of a model point in the view as it is now.
+pub fn Scene.pixel_of(scene: Scene, at: json.Json) -> Result<(i64, i64), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = render.ask("view_pixel", [("view", .Int(scene.id)), ("point", at.clone())])?
+    .Ok((render.handle(answer, "x")?, render.handle(answer, "y")?))
+}
+
+/// `_capture`: the current view as a PNG, with its folder made.
+pub fn Scene.save(scene: Scene, path: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    make_parent(path)?
+    let image = scene.capture()?
+    defer image.free()
+    image.save(path)
+}
+
+pub fn make_parent(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    match paths.parent(path) {
+        .Some(folder) if !folder.is_empty() => (try std.sys.Fs.make_dir_all(folder)).map_err { move e => "cannot make ${folder.to_owned()}: ${files.reason(e)}" }
+        _ => .Ok(())
+    }
+}
+
+/// `render_shape` and `render_shape_custom`.
+pub fn render_shape(shape: i64, shown: View, path: str, parts: [Part], move settings: Settings, camera: Camera) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let scene = Scene.open(shape, parts, settings)?
+    defer scene.close()
+    scene.look(shown, camera)?
+    scene.save(path)
+}
+
+/// `render_shape_batch`, with the images kept in memory.
+pub fn render_batch(shape: i64, views: [View], parts: [Part], move settings: Settings) -> Result<Vec<render.canvas.Canvas>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let scene = Scene.open(shape, parts, settings)?
+    defer scene.close()
+    let images: Vec<render.canvas.Canvas> = []
+    for shown in views {
+        scene.look_again(shown, Camera.fitted())?
+        images.push(scene.capture()?)
+    }
+    .Ok(images)
+}
+
+/// `render_views`: `NAME.png` in the folder for each named view, as {name: path}.
+pub fn render_views(shape: i64, names: [str], folder: str) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match (try std.sys.Fs.make_dir_all(folder)) { .Ok(v) => v, .Err(e) => return .Err("cannot make ${text.copy(folder)}: ${files.reason(e)}") }
+    let scene = Scene.open(shape, [], Settings.new(800, 600))?
+    defer scene.close()
+    let result = json.Json.Obj([])
+    for name in names {
+        let path = paths.join(folder, "${name}.png")
+        scene.look(.Named(name.clone()), Camera.fitted())?
+        scene.save(path)?
+        result.set(name, .Str(path.clone()))
+    }
+    .Ok(result)
+}
+
+/// The per-part previews of `run`: an 800x600 iso view of each part, at `folder/ID.png`.
+pub fn render_part_previews(parts: [(str, Part)], folder: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for (id, part) in parts {
+        let .Some(shape) = part.shape else { return .Err("part ${id} has no shape") }
+        render_shape(shape, .Named("iso"), paths.join(folder, "${id}.png"), [part.clone()], Settings.new(800, 600), Camera.fitted())?
+    }
+    .Ok(())
+}

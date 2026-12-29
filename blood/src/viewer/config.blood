@@ -1,0 +1,302 @@
+// ViewerConfig (viewer_config.py). Every Err is the text of Python's ValueError.
+namespace viewer.config
+
+priv const MODES: [str; 7] = ["agent-view", "overlay", "parts", "side-by-side", "single-a", "single-b", "spec"]
+
+priv const PRESETS: [str; 8] = ["back", "bottom", "front", "iso", "left", "lower_iso", "right", "top"]
+
+priv const TOP_KEYS: [str; 8] = ["camera", "config_nonce", "handoff", "mode", "panels", "parts", "schema_version", "section"]
+
+pub fn make_config_nonce() -> str needs { host.C, std.sys.Process, std.sys.Stdio } { "cfg_${viewer.util.random_hex(8)}" }
+
+priv fn name_ok(text_: str) -> bool {
+    !text_.is_empty() && text_.len() <= 80
+        && seq.all(text.bytes(text_), { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
+}
+
+priv fn require_bool(value: json.Json, field: str) -> Result<json.Json, str> { match value { .Bool(_) => .Ok(value.clone()), _ => .Err("${field} must be a boolean") } }
+
+priv fn require_vec3(value: json.Json, field: str) -> Result<json.Json, str> {
+    let items: view Vec<json.Json> = match value {
+        .Arr(v) if v.len() == 3 => v
+        _ => return .Err("${field} must be a 3-element [x, y, z] array")
+    }
+    let out: Vec<json.Json> = []
+    for item in items {
+        let number = match (if item.num() is .Some(n) && n.is_finite() { Option<f64>.Some(n) } else { Option<f64>.None }) { .Some(v) => v, .None => return .Err("${field} values must be finite numbers") }
+        out.push(.Float(number))
+    }
+    .Ok(.Arr(out))
+}
+
+priv fn str_list(value: json.Json, field: str, max_items: u64, max_len: u64) -> Result<json.Json, str> {
+    let .Arr(items) = value else { return .Err("${field} must be an array of strings") }
+    if items.len() > max_items { return .Err("${field} exceeds maximum length of ${max_items}") }
+    let out: Vec<str> = []
+    for item in items {
+        let text_: view str = match (if ((if item.str() is .Some(s) { Option<view str>.Some(pyfmt.strip(s)) } else { Option<view str>.None })) is .Some(s) && !s.is_empty() { Option<view str>.Some(s) } else { Option<view str>.None }) { .Some(v) => v, .None => return .Err("${field} items must be non-empty strings") }
+        if std.text.char_count(text_) > max_len { return .Err("${field} item exceeds ${max_len} characters") }
+        if (!seq.any(out, { s => s == text_ })) { out.push(text_.to_owned()) }
+    }
+    .Ok(json.arr(out))
+}
+
+priv fn optional_str(value: json.Json, field: str, max_len: u64) -> Result<json.Json, str> {
+    if value.is_null() { return .Ok(json.Json.Null) }
+    let text_ = pyfmt.strip(match value.str() { .Some(v) => v, .None => return .Err("${field} must be a string") })
+    if text_.is_empty() { return .Ok(json.Json.Null) }
+    if std.text.char_count(text_) > max_len { return .Err("${field} exceeds ${max_len} characters") }
+    .Ok(.Str(text_.to_owned()))
+}
+
+priv fn only(value: json.Json, name: str, allowed: [str]) -> Result<(), str> {
+    if !value.is_obj() { return .Err("${name} must be an object") }
+    let unknown: Vec<str> = [k.clone() for (k, _) in value.entries() if !seq.any(allowed, { a => a == k })]
+    if unknown.is_empty() { return .Ok(()) }
+    unknown.sort()
+    .Err("Unknown ${name} keys: ${text.join(unknown, ", ")}. Allowed keys: ${text.join(allowed, ", ")}")
+}
+
+priv fn filled(move value: json.Json) -> Option<json.Json> { if value.entries().is_empty() { .None } else { .Some(value) } }
+
+pub fn normalize(raw: json.Json, generate_nonce: bool) -> Result<json.Json, str> needs { host.C, std.sys.Process, std.sys.Stdio } {
+    if !raw.is_obj() { return .Err("viewer_config must be a JSON object") }
+    only(raw, "viewer_config", TOP_KEYS)?
+    if raw.get("schema_version") is .Some(version) {
+        if !seq.is(version.int(), 1) { return .Err("Unsupported viewer_config schema_version: ${viewer.util.repr(version)}") }
+    }
+    let result = json.obj([("schema_version", .Int(1))])
+    match raw.some("config_nonce") {
+        .Some(nonce) => {
+            if (!(if nonce.str() is .Some(s) { name_ok(s) } else { false })) { return .Err("config_nonce must match [a-zA-Z0-9_-]{1,80}") }
+            result.set("config_nonce", nonce.to_owned())
+        }
+        .None => if generate_nonce { result.set("config_nonce", .Str(make_config_nonce())) }
+    }
+    if raw.some("mode") is .Some(mode) {
+        if (!(if mode.str() is .Some(s) { seq.any(MODES, { m => m == s }) } else { false })) {
+            return .Err("Invalid mode ${viewer.util.repr(mode)}; expected one of: ${text.join(MODES, ", ")}")
+        }
+        result.set("mode", mode.to_owned())
+    }
+    if raw.some("camera") is .Some(cam) {
+        only(cam, "camera", ["position", "preset", "target"])?
+        let out = json.obj([])
+        let preset = cam.some("preset")
+        let position = cam.some("position")
+        let target = cam.some("target")
+        if preset.is_some() && (position.is_some() || target.is_some()) { return .Err("Specify camera.preset OR camera.position/target, not both") }
+        if preset is .Some(preset) {
+            if (!(if preset.str() is .Some(s) { seq.any(PRESETS, { p => p == s }) } else { false })) {
+                return .Err("Invalid camera.preset ${viewer.util.repr(preset)}; expected one of: ${text.join(PRESETS, ", ")}")
+            }
+            out.set("preset", preset.to_owned())
+        } else if position.is_some() || target.is_some() {
+            let (position, target): (view json.Json, view json.Json) = match (position, target) {
+                (.Some(p), .Some(t)) => (seq.lent(p), seq.lent(t))
+                _ => return .Err("camera.position and camera.target must be provided together")
+            }
+            out.set("position", require_vec3(position, "camera.position")?)
+            out.set("target", require_vec3(target, "camera.target")?)
+        }
+        if filled(out) is .Some(out) { result.set("camera", out) }
+    }
+    if raw.some("parts") is .Some(parts) {
+        only(parts, "parts", [
+            "focus",
+            "focus_group",
+            "ghost_rest",
+            "hidden",
+            "hidden_groups",
+            "isolated",
+            "isolated_groups",
+            "selected",
+        ])?
+        let out = json.obj([])
+        for key in ["selected", "focus", "focus_group"] {
+            if parts.get(key) is .Some(value) { out.set(key, optional_str(value, "parts.${key}", 200)?) }
+        }
+        for key in ["isolated", "hidden", "isolated_groups", "hidden_groups"] {
+            if parts.some(key) is .Some(value) { out.set(key, str_list(value, "parts.${key}", 200, 160)?) }
+        }
+        if parts.some("ghost_rest") is .Some(value) { out.set("ghost_rest", require_bool(value, "parts.ghost_rest")?) }
+        if filled(out) is .Some(out) { result.set("parts", out) }
+    }
+    if raw.some("section") is .Some(section) {
+        only(section, "section", ["axis", "enabled", "flip", "offset_mm"])?
+        let out = json.obj([])
+        if section.some("enabled") is .Some(value) { out.set("enabled", require_bool(value, "section.enabled")?) }
+        if section.some("axis") is .Some(axis) {
+            let lower = if axis.str() is .Some(s) { s.lower() } else { "" }
+            if (!seq.any(["x", "y", "z"], { a => a == lower })) { return .Err("section.axis must be 'x', 'y', or 'z'") }
+            out.set("axis", .Str(lower))
+        }
+        if section.some("offset_mm") is .Some(value) {
+            let number = match (if value.num() is .Some(n) && n.is_finite() { Option<f64>.Some(n) } else { Option<f64>.None }) { .Some(v) => v, .None => return .Err("section.offset_mm must be a finite number") }
+            out.set("offset_mm", .Float(number))
+        }
+        if section.some("flip") is .Some(value) { out.set("flip", require_bool(value, "section.flip")?) }
+        if filled(out) is .Some(out) {
+            if !out.has("enabled") { out.set("enabled", .Bool(true)) }
+            result.set("section", out)
+        }
+    }
+    if raw.some("panels") is .Some(panels) {
+        only(panels, "panels", ["comments_open", "spec_open"])?
+        let out = json.obj([])
+        for key in ["spec_open", "comments_open"] {
+            if panels.some(key) is .Some(value) { out.set(key, require_bool(value, "panels.${key}")?) }
+        }
+        if filled(out) is .Some(out) { result.set("panels", out) }
+    }
+    if raw.some("handoff") is .Some(handoff) {
+        only(handoff, "handoff", ["label", "note", "selected_entity_ids"])?
+        let out = json.obj([])
+        for (key, limit) in [("label", 200u64), ("note", 1000u64)] {
+            let value = optional_str(handoff.at(key), "handoff.${key}", limit)?
+            if !value.is_null() { out.set(key, value) }
+        }
+        if handoff.some("selected_entity_ids") is .Some(value) { out.set("selected_entity_ids", str_list(value, "handoff.selected_entity_ids", 100, 160)?) }
+        if filled(out) is .Some(out) { result.set("handoff", out) }
+    }
+    .Ok(result)
+}
+
+/// `[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?`
+priv fn is_number(text_: str) -> bool {
+    let b = text.bytes(text_)
+    let i: u64 = 0
+    if i < b.len() && (b[i] == '+' || b[i] == '-') { i += 1 }
+    let whole = is_number_digits(b, mut i)
+    let fraction: u64 = 0
+    if i < b.len() && b[i] == '.' {
+        i += 1
+        fraction = is_number_digits(b, mut i)
+    }
+    if whole == 0 && fraction == 0 { return false }
+    if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        if i < b.len() && (b[i] == '+' || b[i] == '-') { i += 1 }
+        if is_number_digits(b, mut i) == 0 { return false }
+    }
+    i == b.len()
+}
+
+priv fn is_number_digits(b: [u8], mut i: u64) -> u64 {
+    let start = i
+    while i < b.len() && std.text.is_ascii_digit(b[i]) { i += 1 }
+    i - start
+}
+
+pub fn parse_section_spec(spec: str, flip: Option<bool>) -> Result<json.Json, str> {
+    let cleaned = pyfmt.strip(spec)
+    if cleaned.is_empty() {
+        return .Err("Section spec must be non-empty (e.g. 'x', 'y=0', 'z=12.5', '-x=5', or 'off').")
+    }
+    let lower = cleaned.lower()
+    if (seq.any(["off", "none", "false", "disable", "disabled"], { w => w == lower })) {
+        if seq.is(flip, true) { return .Err("Cannot combine --section off with --section-flip.") }
+        return .Ok(json.obj([("enabled", .Bool(false))]))
+    }
+    let rest: view str = cleaned
+    let sign = rest.starts_with("-")
+    if rest.starts_with("-") || rest.starts_with("+") { rest = pyfmt.strip(rest[1..]) }
+    let axis = match ({
+        let found: Option<u32> = .None
+        for item in rest.chars() {
+            found = .Some(item)
+            break
+        }
+        found
+    }) {
+        .Some(c) if "xyzXYZ".contains(text.of_char(c)) => text.lower_ascii(c)
+        _ => return .Err(parse_section_spec_bad(spec))
+    }
+    rest = pyfmt.strip(rest[1..])
+    let offset: Option<f64> = .None
+    if !rest.is_empty() {
+        let number = pyfmt.strip(match text.strip_prefix(rest, "=") { .Some(v) => v, .None => return .Err(parse_section_spec_bad(spec)) })
+        if !is_number(number) { return .Err(parse_section_spec_bad(spec)) }
+        let value = match text.float(number) { .Some(v) => v, .None => return .Err(parse_section_spec_bad(spec)) }
+        if !value.is_finite() { return .Err("Invalid section offset in '${spec}'. Expected a finite number in mm.") }
+        offset = .Some(value)
+    }
+    let resolved = match flip { .None => sign, .Some(f) => sign != f }
+    let result = json.obj([("enabled", .Bool(true)), ("axis", .Str(text.of_char(axis))), ("flip", .Bool(resolved))])
+    if offset is .Some(value) { result.set("offset_mm", .Float(value)) }
+    .Ok(result)
+}
+
+priv fn parse_section_spec_bad(spec: str) -> str {
+    "Invalid section spec '${spec}'. Expected AXIS[=OFFSET_MM] such as 'x', 'y=0', 'z=10.5', '-x=5', or 'off'."
+}
+
+/// The explicit flags of one command line.
+pub struct Flags {
+    config_json: Option<str>,
+    mode: Option<str>,
+    camera_preset: Option<str>,
+    isolate_ids: Vec<str>,
+    hide_ids: Vec<str>,
+    focus_id: Option<str>,
+    isolate_group_ids: Vec<str>,
+    hide_group_ids: Vec<str>,
+    focus_group_id: Option<str>,
+    ghost_rest: Option<bool>,
+    comments_open: Option<bool>,
+    spec_open: Option<bool>,
+    section_spec: Option<str>,
+    section_flip: Option<bool>,
+    label: Option<str>,
+    note: Option<str>,
+    entity_ids: Vec<str>,
+}
+
+priv fn sub(merged: json.Json, key: str) -> Result<json.Json, str> {
+    match merged.get(key) {
+        .Some(value) if value.truthy() => if value.is_obj() { .Ok(value.to_owned()) } else { .Err("${key} must be an object") }
+        _ => .Ok(json.obj([]))
+    }
+}
+
+/// `build_viewer_config`: None when no configuration was given.
+pub fn build(flags: Flags) -> Result<Option<json.Json>, str> needs { host.C, std.sys.Process, std.sys.Stdio } {
+    let merged = json.obj([])
+    if flags.config_json is .Some(text_) {
+        let parsed = match json.parse(text_) { .Ok(v) => v, .Err(e) => return .Err("Invalid --config-json: ${e}") }
+        if !parsed.is_obj() { return .Err("--config-json must decode to a JSON object") }
+        merged = parsed
+    }
+    if flags.mode is .Some(mode) { merged.set("mode", .Str(mode.clone())) }
+    if flags.camera_preset is .Some(preset) { merged.set("camera", json.obj([("preset", .Str(preset.clone()))])) }
+    let parts = sub(merged, "parts")?
+    if !flags.isolate_ids.is_empty() { parts.set("isolated", json.arr(flags.isolate_ids.clone())) }
+    if !flags.hide_ids.is_empty() { parts.set("hidden", json.arr(flags.hide_ids.clone())) }
+    if flags.focus_id is .Some(id) { parts.set("focus", .Str(id.clone())) }
+    if !flags.isolate_group_ids.is_empty() { parts.set("isolated_groups", json.arr(flags.isolate_group_ids.clone())) }
+    if !flags.hide_group_ids.is_empty() { parts.set("hidden_groups", json.arr(flags.hide_group_ids.clone())) }
+    if flags.focus_group_id is .Some(id) { parts.set("focus_group", .Str(id.clone())) }
+    if flags.ghost_rest is .Some(ghost) { parts.set("ghost_rest", .Bool(ghost)) }
+    if parts.truthy() { merged.set("parts", parts) }
+    let panels = sub(merged, "panels")?
+    if flags.comments_open is .Some(open) { panels.set("comments_open", .Bool(open)) }
+    if flags.spec_open is .Some(open) { panels.set("spec_open", .Bool(open)) }
+    if panels.truthy() { merged.set("panels", panels) }
+    if flags.section_spec is .Some(spec) {
+        let section = parse_section_spec(spec, flags.section_flip)?
+        merged.set("section", section)
+    } else if flags.section_flip is .Some(flip) {
+        let existing = (if merged.get("section") is .Some(s) && s.is_obj() && s.truthy() { Option<view json.Json>.Some(s) } else { Option<view json.Json>.None }).cloned()
+        let section = match existing { .Some(v) => v, .None => return .Err("--section-flip / --no-section-flip requires --section or a config section.") }
+        if seq.is(section.get("enabled"), .Bool(false)) { return .Err("Cannot combine --section-flip / --no-section-flip with a disabled section.") }
+        section.set("flip", .Bool(flip))
+        merged.set("section", section)
+    }
+    let handoff = sub(merged, "handoff")?
+    if flags.label is .Some(label) { handoff.set("label", .Str(label.clone())) }
+    if flags.note is .Some(note) { handoff.set("note", .Str(note.clone())) }
+    if !flags.entity_ids.is_empty() { handoff.set("selected_entity_ids", json.arr(flags.entity_ids.clone())) }
+    if handoff.truthy() { merged.set("handoff", handoff) }
+    if !merged.truthy() { return .Ok(.None) }
+    .Ok(.Some(normalize(merged, true)?))
+}

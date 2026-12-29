@@ -1,0 +1,88 @@
+// Shape loading and its errors (step_io.py, step_assembly.py, file_detect.py).
+namespace geom_step
+
+/// A path as `str(Path(p))` shows it: no `.` parts, doubled or final slashes.
+pub fn posix(text_: str) -> str {
+    let parts: Vec<str> = [p.to_owned() for p in std.text.split_views(text_, "/") if !p.is_empty() && p != "."]
+    let joined = text.join(parts, "/")
+    if text_.starts_with("/") { "/${joined}" } else if joined.is_empty() { "." } else { joined }
+}
+
+/// `Path.name`.
+pub fn name(path: str) -> str {
+    let shown = posix(path)
+    if shown == "." || shown == "/" { return "" }
+    (text.last_part(shown, "/") ?? "").to_owned()
+}
+
+/// `Path.suffix`, as written.
+pub fn suffix(path: str) -> str {
+    let name = name(path)
+    match text.rfind(name, ".") {
+        .Some(i) if i > 0 && i + 1 < name.len() => name[i..].clone()
+        _ => ""
+    }
+}
+
+priv fn format_of(path: str, hint: Option<view str>) -> Result<Option<str>, str> {
+    if hint is .Some(hint) {
+        let lower = hint.lower()
+        return match text.trim_start_matches(lower, ".") {
+            "step" | "stp" => .Ok(.Some("step"))
+            "brep" => .Ok(.Some("brep"))
+            _ => .Err("Unsupported CAD format hint '${hint}'. load_cad_shape accepts 'step' or 'brep'.")
+        }
+    }
+    let lower = suffix(path).lower()
+    .Ok(match lower {
+        ".step" | ".stp" => .Some("step")
+        ".brep" => .Some("brep")
+        _ => .None
+    })
+}
+
+/// `load_cad_shape`: STEP, STP or BREP into the kernel. The error text is Python's `ValueError`. A STEP file that was
+/// loaded before comes from the cache.
+pub fn load(path: str, hint: Option<view str>) -> Result<geom_base.Shape, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shown = posix(path)
+    if !files.exists(shown) { return .Err("CAD file not found: ${shown}") }
+    let file = name(path)
+    let .Some(format) = format_of(path, hint)? else {
+        return .Err("Unsupported CAD extension '${suffix(path).lower()}' for ${file}. load_cad_shape handles .step / .stp / .brep — use file_detect for graceful intake of other formats.")
+    }
+    if format == "step" {
+        return step_cache.load(shown, { => read(shown, file, format) }).map { move value => geom_base.Shape { at0: value } }
+    }
+    read(shown, file, format).map { move value => geom_base.Shape { at0: value } }
+}
+
+priv fn read(shown: str, file: str, format: str) -> Result<i64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = kernel.call("geom_load", json.obj([("path", .Str(text.copy(shown))), ("format", .Str(text.copy(format)))]))?
+    let detail = (answer.str_at("detail") ?? "").to_owned()
+    match answer.str_at("failure") {
+        .Some("parse") => return .Err(if format == "step" { "Could not parse STEP file ${file}: ${detail}. The file may be incomplete or corrupted." } else { "Could not parse BREP file ${file}: ${detail}." })
+        .Some("no_shapes") => return .Err("${file} parsed but contains no geometric shapes. The file may be empty or contain only metadata. Try re-exporting with 'include solids' enabled in your CAD tool.")
+        .Some("brep_false") => return .Err("BRepTools.Read returned false for ${file}. The file may be incomplete or corrupted.")
+        .Some("null") => return .Err("${file} parsed but produced a null shape. The file may be truncated or corrupted.")
+        _ => {}
+    }
+    if !seq.is(answer.bool_at("geometry"), true) {
+        return .Err("${file} parsed but contains no solids, shells, or faces. Common causes: assembly references missing their children, or surfaces-only export from a CAD tool that stripped the solid bodies. Try re-exporting with 'include solids' enabled.")
+    }
+    .Ok((answer.int_at("shape") ?? 0))
+}
+
+/// `write_step_shape`. The error text is Python's `RuntimeError`.
+pub fn write_step(shape: geom_base.Shape, path: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_write_step", shape, [("path", .Str(text.copy(path)))])?
+    if (!seq.is(if answer.get("transfer") is .Some(t) { t.int() } else { .None }, 1)) {
+        return .Err("OCCT STEP transfer failed with status ${write_step_status(answer, "transfer")}")
+    }
+    if !seq.is(answer.int_at("write"), 1) { return .Err("OCCT STEP write failed with status ${write_step_status(answer, "write")}") }
+    .Ok(())
+}
+
+priv fn write_step_status(answer: json.Json, key: str) -> str {
+    let names: [str; 5] = ["RetVoid", "RetDone", "RetError", "RetFail", "RetStop"]
+    "IFSelect_ReturnStatus.IFSelect_${seq.get(names, (answer.int_at(key) ?? 0).to_u64()) ?? "RetFail"}"
+}

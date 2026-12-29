@@ -1,0 +1,276 @@
+// The phases of a run, what a timeout or a failure can still report (`_PhaseTracker`, `_recover_committed_core`),
+// and the watchdog that replaces SIGALRM.
+namespace cmd_run.track
+
+pub struct Tracker {
+    timings: Vec<(str, json.Json)>,
+    completed: Vec<str>,
+    active: Option<(str, u64)>,
+    next: Option<str>,
+    /// True once a version is saved. `lifecycle` is only its metadata then.
+    committed: bool,
+    lifecycle: build_core.Lifecycle,
+    reservation: Option<str>,
+    /// The runtime and its source, once chosen: the watchdog's copy of the invocation is older.
+    runtime: Option<(str, str)>,
+    /// The previews that another process draws, until they are noted here.
+    drawing: Option<Drawing>,
+}
+
+pub fn Tracker.empty() -> Tracker {
+    Tracker {
+        timings: [],
+        completed: [],
+        active: .None,
+        next: .None,
+        committed: false,
+        lifecycle: build_core.Lifecycle.new("", .Null),
+        reservation: .None,
+        runtime: .None,
+        drawing: .None,
+    }
+}
+
+/// What to record once the previews exist.
+pub struct Drawing {
+    /// The file that the drawing process writes last: the two phases' times.
+    times: str,
+    /// Where the two phases stand among the completed ones.
+    at: u64,
+    dir: str,
+    ids: Vec<str>,
+}
+
+pub fn milliseconds(started: u64) -> json.Json needs { std.sys.Clock } {
+    .Int(((std.sys.Clock.now() - started).to_f64() / 1.0e9 * 1000.0).round_ties_even().to_i64())
+}
+
+pub fn Tracker.mark(mut tracker: Tracker, key: str, move value: json.Json) {
+    match (seq.position(tracker.timings, { t => t.0 == key })) {
+        .Some(at) => { tracker.timings[at].1 = value }
+        .None => tracker.timings.push((text.copy(key), value))
+    }
+}
+
+pub fn Tracker.start(mut tracker: Tracker, phase: str) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    tracker.active = .Some((text.copy(phase), now))
+    tracker.next = .Some(text.copy(phase))
+    now
+}
+
+pub fn Tracker.complete(mut tracker: Tracker, phase: str) {
+    if (!seq.any(tracker.completed, { p => p == phase })) { tracker.completed.push(text.copy(phase)) }
+    if (if tracker.active is .Some(a) { a.0 == phase } else { false }) { tracker.active = .None }
+    tracker.next = .None
+}
+
+/// A phase that ran beside others, noted where it stands in the sequence.
+pub fn Tracker.insert_completed(mut tracker: Tracker, at: u64, phase: str) {
+    let at = std.num.min(at, tracker.completed.len())
+    seq.insert(mut tracker.completed, at, text.copy(phase))
+}
+
+/// Notes the previews as soon as they are all drawn, so that a later timeout or crash finds them recorded, as
+/// it does where they are drawn first. True once they are noted.
+pub fn Tracker.settle_previews(mut tracker: Tracker) -> bool needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let times = match tracker.drawing {
+        .Some(d) => project.read_json(d.times).unwrap_or(json.Json.Null)
+        .None => return false
+    }
+    if times.items().len() != 2 { return false }
+    let .Some(drawing) = tracker.drawing.take() else { return false }
+    let parts = !drawing.ids.is_empty()
+    tracker.mark("preview_ms", times.items()[0].clone())
+    tracker.insert_completed(drawing.at, "preview")
+    if parts {
+        tracker.mark("parts_preview_ms", times.items()[1].clone())
+        tracker.insert_completed(drawing.at + 1, "parts_preview")
+    }
+    if tracker.committed {
+        tracker.lifecycle.meta.set("preview", .Str("${drawing.dir}/preview.png"))
+        tracker.lifecycle.set_artifact("preview", "success", .None)?
+        if parts {
+            tracker.lifecycle.meta.edit_at("parts") { mut value =>
+                value.with_items { mut rows =>
+                    for i in 0..std.num.min(rows.len(), drawing.ids.len()) { rows[i].set("preview", .Str("${drawing.dir}/parts/${drawing.ids[i]}.png")) }
+                }
+            }
+            tracker.lifecycle.set_artifact("parts_preview", "success", .None)?
+        }
+    }
+    true
+}
+
+pub fn Tracker.shown_timings(tracker: Tracker) -> json.Json { .Obj(tracker.timings.clone()) }
+
+pub fn Tracker.completed_phases(tracker: Tracker) -> json.Json { json.arr(tracker.completed.clone()) }
+
+/// Adds `timings`, `completed_phases` and `phase_timings` to a response that ends the run.
+pub fn Tracker.close(mut tracker: Tracker, mut payload: json.Json, total: u64) needs { std.sys.Clock } {
+    tracker.mark("total_ms", milliseconds(total))
+    payload.set("timings", tracker.shown_timings())
+    payload.set("completed_phases", tracker.completed_phases())
+    payload.set("phase_timings", tracker.shown_timings())
+}
+
+pub fn Tracker.discard_reservation(tracker: Tracker) needs { std.sys.Fs } {
+    if tracker.committed { return }
+    if tracker.reservation is .Some(path) { if !files.exists(paths.join(path, "meta.json")) { let _ = try files.remove_all(path) } }
+}
+
+/// `_finish_phase`
+pub fn Tracker.finish(mut tracker: Tracker, phase: str, started: u64) needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    tracker.mark("${phase}_ms", milliseconds(started))
+    tracker.complete(phase)
+    let .Some(artifact) = cmd_run.text.phase_artifact(phase) else { return }
+    let pending = tracker.committed && text.is(tracker.lifecycle.status(artifact), "pending")
+    if pending { tracker.lifecycle.set_artifact(artifact, "success", .None)? }
+}
+
+/// The phase that a run stopped in.
+priv fn Tracker.phase(tracker: Tracker) -> Option<str> {
+    if tracker.active is .Some(active) { .Some(active.0.clone()) } else { tracker.next.clone() }
+}
+
+pub fn Tracker.timeout_payload(tracker: Tracker, seconds: f64) -> json.Json needs { std.sys.Clock } {
+    let phase = tracker.phase() ?? "unknown"
+    let during = if phase != "unknown" { " during ${phase}" } else { "" }
+    let payload = json.obj([
+        ("command", .Str("run")),
+        ("status", .Str("failed")),
+        ("error_kind", .Str("timeout")),
+        ("timeout_s", .Float(seconds)),
+        ("timeout_phase", .Str(phase.clone())),
+        ("completed_phases", tracker.completed_phases()),
+        ("phase_timings", tracker.shown_timings()),
+        ("timings", tracker.shown_timings()),
+        ("message", .Str("agentcad run timed out after ${pyfmt.general(seconds)}s${during}")),
+        ("suggestion", .Str(cmd_run.text.timeout_suggestion(phase, tracker.completed))),
+    ])
+    if tracker.active is .Some((_, started)) { payload.set("active_phase_elapsed_ms", milliseconds(started)) }
+    if seq.last(tracker.completed) is .Some(last) { payload.set("last_completed_phase", .Str(last.to_owned())) }
+    payload
+}
+
+/// `_recover_committed_core`: the response of a run whose STEP is saved and whose later work failed or timed out.
+/// `timeout` is what `timeout_payload` gave.
+pub fn Tracker.recover(mut tracker: Tracker, message: str, timeout: Option<view json.Json>, call: cmd_run.reply.Invocation) -> Option<json.Json> needs { host.C, std.sys.Clock, std.sys.Fs } {
+    let _ = try tracker.settle_previews()
+    let known = if timeout is .Some(t) { t.str_at("timeout_phase").cloned() } else { tracker.phase() }
+    let phase = known ?? tracker.phase() ?? "post_processing"
+    let completed = tracker.completed_phases()
+    let timings = tracker.shown_timings()
+    if !tracker.committed { return .None }
+    let life = tracker.lifecycle.clone()
+    let status = if timeout.is_some() { "timeout" } else { "failed" }
+    let why = if timeout is .Some(t) { (t.str_at("message") ?? message).to_owned() } else { text.copy(message) }
+    if cmd_run.text.phase_artifact(phase) is .Some(artifact) { let _ = try life.set_artifact(artifact, status, .Some(why)) }
+    let skipped = "Skipped after ${phase} ${status}."
+    life.meta.edit_at("comparison_phases") { mut phases =>
+        if phases.has(phase) {
+            let entry = json.obj([("status", .Str(status.clone()))])
+            if timeout is .Some(t) { entry.set("duration_ms", t.get("active_phase_elapsed_ms").cloned() ?? .Int(0)) }
+            entry.set("message", .Str(why.clone()))
+            phases.set(phase, entry)
+        }
+        phases.with_entries { mut entries =>
+            for i in 0..entries.len() {
+                if text.is(entries[i].1.str_at("status"), "pending") {
+                    entries[i].1.set("status", .Str("skipped"))
+                    entries[i].1.set("message", .Str(skipped.clone()))
+                }
+            }
+        }
+    }
+    let _ = try life.finish_pending(skipped)
+    let _ = try life.add_warning("Optional ${phase} work ${status}; core STEP remains successful: ${why}")
+    life.meta.set("completed_phases", completed)
+    life.meta.set("phase_timings", timings)
+    let _ = try life.persist()
+    let response = life.meta.clone()
+    tracker.lifecycle = life
+    if timeout is .Some(t) && t.get("suggestion") is .Some(s) { response.set("suggestion", s.to_owned()) }
+    if phase == "geometry_manifest" {
+        let saved = (response.at("outputs").str_at("step") ?? "").to_owned()
+        let step = if (try call.layout.artifact_path(saved)) is .Ok(path) { call.layout.response_path(path) } else { "" }
+        let action: Vec<str> = ["agentcad", "inspect", step, "--ids"]
+        if call.layout.configured() {
+            action.push("--build-dir")
+            action.push(call.layout.build_root.clone())
+        }
+        response.set("next_actions", json.arr([shlex.join(action)]))
+    }
+    if response.at("sketch_only").truthy() { response.set("status", .Str("success")) }
+    .Some(response)
+}
+
+/// `_run_timeout_seconds`
+pub fn timeout_seconds() -> Option<f64> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("AGENTCAD_RUN_TIMEOUT_S") ?? ""
+    let seconds = if raw.is_empty() { 115.0f64 } else { text.float(raw.trim_view()) ?? 115.0 }
+    if seconds <= 0.0 { .None } else { .Some(seconds) }
+}
+
+/// Uses the tracker. `change` must not use `shared` again, because the lock is not reentrant.
+pub fn with_tracker<T>(shared: std.sync.Mutex<Tracker>, change: |mut Tracker| -> T) -> T { shared.with(change) }
+
+pub fn start(shared: std.sync.Mutex<Tracker>, phase: str) -> u64 needs { std.sys.Clock } { shared.with({ mut tracker => tracker.start(phase) }) }
+
+pub fn mark(shared: std.sync.Mutex<Tracker>, key: str, value: json.Json) { shared.with({ mut tracker => tracker.mark(key, value.clone()) }) }
+
+/// Ends a phase. `notes` go into the metadata of the version first, if one is committed.
+pub fn finish(shared: std.sync.Mutex<Tracker>, phase: str, started: u64, notes: [(str, json.Json)] = []) needs { host.C, std.sys.Clock, std.sys.Fs } fails { cmd_run.Fail } {
+    attempt<(), versioning.Error>(shared, { mut tracker =>
+        if tracker.committed { for (key, value) in notes { tracker.lifecycle.meta.set(key, value.clone()) } }
+        tracker.finish(phase, started)?
+    }) catch { e => fail cmd_run.Fail.from_error(e) }
+}
+
+/// Changes the metadata of the saved version, once a version is committed.
+pub fn edit<E>(shared: std.sync.Mutex<Tracker>, change: |mut build_core.Lifecycle| -> () fails E) fails E {
+    attempt<(), E>(shared, { mut tracker => if tracker.committed { change(mut tracker.lifecycle)? } })?
+}
+
+/// Adds what `Tracker.close` adds to a response that ends the run.
+pub fn close(shared: std.sync.Mutex<Tracker>, mut payload: json.Json, total: u64) needs { std.sys.Clock } { shared.with({ mut tracker => tracker.close(mut payload, total) }) }
+
+pub fn discard_reservation(shared: std.sync.Mutex<Tracker>) needs { std.sys.Fs } { shared.with({ mut tracker => tracker.discard_reservation() }) }
+
+/// Ends the process when the run takes too long, with what was saved until then. It returns when `ended` is set.
+pub fn watch(shared: std.sync.Mutex<Tracker>, call: cmd_run.reply.Invocation, limit: Option<f64>, ended: std.sync.WaitFlag) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let .Some(seconds) = limit else { return }
+    if ended.wait_timeout((seconds * 1.0e9).to_u64()) { return }
+    // The lock is held until the process ends, so the run can't commit anything more.
+    shared.with({ mut tracker =>
+        let timeout = tracker.timeout_payload(seconds)
+        let known = call.clone()
+        if tracker.runtime is .Some((name, from)) {
+            known.runtime = .Some(name.clone())
+            known.runtime_source = .Some(from.clone())
+        }
+        let (payload, status) = match tracker.recover("", .Some(timeout), known) {
+            .Some(response) => (response, 0i32)
+            .None => {
+                tracker.discard_reservation()
+                (timeout, 1i32)
+            }
+        }
+        let shown = cmd_run.reply.finish(cmd_run.reply.contract(payload, known), known, .None, .None, false)
+        match (try project.Ctx.new("run", known.argv, .None)) {
+            .Ok(ctx) => {
+                ctx.layout = known.layout.clone()
+                ctx.quiet = known.dry_run
+                ctx.emit(shown)
+                ctx.log()
+            }
+            .Err(_) => project.say(shown.dumps())
+        }
+        host.leave<()>(status)
+    })
+}
+
+/// `with` for a change that can fail.
+pub fn attempt<T, E>(shared: std.sync.Mutex<Tracker>, change: |mut Tracker| -> T fails E) -> T fails E { shared.with(change)? }
+
+pub fn drop_tracker(move shared: std.sync.Mutex<Tracker>) { let _ = std.sync.Mutex.into_inner(move shared) }

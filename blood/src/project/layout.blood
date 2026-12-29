@@ -1,0 +1,263 @@
+// The boundary between source and build paths (project.py).
+namespace project.layout
+
+/// `ProjectError`: a stable reason, a message and what to do about it.
+pub struct Fault {
+    reason: str,
+    message: str,
+    suggestion: str,
+    next_actions: Option<Vec<str>>,
+    recovery: Option<json.Json>,
+}
+
+pub fn Fault.new(reason: str, move message: str, move suggestion: str) -> Fault {
+    Fault {
+        reason: text.copy(reason),
+        message,
+        suggestion,
+        next_actions: .None,
+        recovery: .None,
+    }
+}
+
+pub fn Fault.payload(fault: Fault, command: str) -> json.Json {
+    let out = json.obj([
+        ("command", .Str(text.copy(command))),
+        ("status", .Str("error")),
+        ("reason", .Str(fault.reason.clone())),
+        ("message", .Str(fault.message.clone())),
+        ("suggestion", .Str(fault.suggestion.clone())),
+    ])
+    if fault.next_actions is .Some(actions) { out.set("next_actions", json.arr(actions.clone())) }
+    if fault.recovery is .Some(recovery) { out.set("recovery", recovery.clone()) }
+    out
+}
+
+pub struct Layout {
+    project_root: str,
+    build_root: str,
+    source: str,
+}
+
+pub fn Layout.manifest_path(layout: Layout) -> str { paths.join(layout.build_root, "agentcad.json") }
+
+pub fn Layout.configured(layout: Layout) -> bool { layout.source != "default" }
+
+pub fn Layout.describe(layout: Layout) -> json.Json {
+    json.obj([
+        ("project_root", .Str(layout.project_root.clone())),
+        ("build_root", .Str(layout.build_root.clone())),
+        ("build_root_source", .Str(layout.source.clone())),
+    ])
+}
+
+/// A path inside the build directory. It refuses one that leads out of it, through a link too.
+pub fn Layout.artifact_path(layout: Layout, value: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let path = paths.resolve(paths.join(layout.build_root, value))
+    if paths.is_relative_to(path, layout.build_root) { return path }
+    fail Fault.new(
+        "artifact_path_escape",
+        "Artifact path escapes build directory: ${value}",
+        "Use a path inside the selected build directory.",
+    )
+}
+
+pub fn Layout.version_dir(layout: Layout, entry: json.Json) -> str needs { std.sys.Fs } fails { Fault } { layout.artifact_path(entry.str_at("path") ?? "")? }
+
+pub fn Layout.response_path(layout: Layout, path: str) -> str needs { std.sys.Fs } {
+    let path = paths.resolve(path)
+    if !layout.configured() && paths.resolve(paths.cwd()) == layout.project_root { if paths.relative_to(path, layout.project_root) is .Some(inside) { return inside } }
+    text.copy(path)
+}
+
+pub fn Layout.missing_manifest(layout: Layout) -> Fault needs { std.sys.Fs } {
+    let root = layout.build_root.clone()
+    let initialize = shlex.join(["agentcad", "init", "--build-dir", root.clone()])
+    let message = "No AgentCAD manifest at ${layout.manifest_path().clone()}; existing histories were left unchanged."
+    // Only an explicit override can be a mistaken selection, so say what leaving it out would select.
+    let existing: Option<Layout> = if layout.source == "command" {
+        if (try resolve(.None, .None)).ok() is .Some(c) && c.project_root == layout.project_root && c.build_root != layout.build_root && files.is_file(c.manifest_path())
+            && (try c.read_manifest(true)).is_ok() { .Some(c) } else { .None }
+    } else { .None }
+    if existing is .Some(found) {
+        let at = found.build_root.clone()
+        let fault = Fault.new(
+            "build_root_not_initialized",
+            message,
+            "Omit --build-dir to use the initialized project at ${at}. Run `agentcad context` to inspect it, then retry your original command without --build-dir. If the alternate build root was intentional, run `${initialize}` to initialize a fresh history.",
+        )
+        fault.next_actions = .Some(["agentcad context", initialize])
+        fault.recovery = .Some(json.obj([
+            ("detected_project_root", .Str(found.project_root.clone())),
+            ("requested_build_root", .Str(root)),
+            ("existing_build_root", .Str(at)),
+            ("action", .Str("use_existing_project")),
+            ("command", .Str("agentcad context")),
+        ]))
+        return fault
+    }
+    let fault = Fault.new(
+        "build_root_not_initialized",
+        message,
+        "Run `agentcad init --build-dir ${shlex.quote(root)}` from ${layout.project_root.clone()} to initialize a fresh history.",
+    )
+    fault.next_actions = .Some([initialize])
+    fault
+}
+
+pub fn Layout.read_manifest(layout: Layout, require_context: bool) -> json.Json needs { std.sys.Fs } fails { Fault } {
+    let path = layout.manifest_path()
+    if !files.exists(path) { fail layout.missing_manifest() }
+    if ((try std.sys.Fs.stat(path)).map { move m => (m.kind == .Symlink) }.unwrap_or(false)) { fail read_manifest_bad(path, "manifest must not be a symlink") }
+    let text_ = files.read_text(path) catch { e => fail read_manifest_bad(path, files.reason(e)) }
+    let data = match json.parse(text_) { .Ok(v) => v, .Err(e) => fail read_manifest_bad(path, e) }
+    let versions_ = data.get("versions").cloned() ?? .Arr([])
+    if !data.is_obj() || !(versions_ is .Arr(_)) { fail read_manifest_bad(path, "expected an object with a versions list") }
+    if data.some("project_root") is .Some(owner) {
+        let owner: view str = match owner.str() { .Some(v) => v, .None => fail read_manifest_bad(path, "project_root must be a path string") }
+        if paths.resolve(owner) != layout.project_root {
+            fail Fault.new(
+                "invalid_manifest",
+                "Build directory ${layout.build_root.clone()} belongs to source project ${owner}.",
+                "Run from ${owner}, or initialize a separate build directory for this project.",
+            )
+        }
+    }
+    for entry in versions_.items() {
+        if entry.str_at("path").is_none() { fail read_manifest_bad(path, "version entries require a path") }
+        let _ = layout.version_dir(entry)?
+    }
+    if require_context { match context_fields(data) { .Ok(v) => v, .Err(e) => fail read_manifest_bad(path, e) } }
+    data
+}
+
+priv fn read_manifest_bad(path: str, move why: str) -> Fault {
+    Fault.new(
+        "invalid_manifest",
+        "Cannot read ${text.copy(path)}: ${why}",
+        "Repair the manifest or select an initialized build directory.",
+    )
+}
+
+/// Tries a real atomic write, since mode bits don't tell whether one works.
+pub fn Layout.preflight(layout: Layout) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let state = layout.artifact_path(".agentcad")?
+    let probe = paths.join(state, "preflight-${std.sys.Process.pid()}-${clock.now_ns()}")
+    let result: Result<(), std.sys.IoError> = match (try std.sys.Fs.make_dir_all(probe)) { .Ok(_) => (try paths.write_atomic(paths.join(probe, "target"), text.bytes("agentcad\n"))), .Err(e) => .Err(e) }
+    let _ = try files.remove_all(probe)
+    match result { .Ok(v) => v, .Err(e) => fail Fault.new(
+        "build_root_unwritable",
+        "Cannot write build directory ${layout.build_root.clone()}: ${files.reason(e)}",
+        "Choose a writable directory with --build-dir or fix its permissions.",
+    ) }
+}
+
+priv fn context_fields(data: json.Json) -> Result<(), str> {
+    if !context_fields_filled(data.get("name")) { return .Err("context requires a non-empty project name") }
+    let versions_ = if data.get("versions") is .Some(v) { v.items().to_vec() } else { [] }
+    for i in 0..versions_.len() {
+        if (versions_[i].int_at("version") ?? 0) < 1 { return .Err("versions[${i}].version must be a positive integer") }
+        for field in ["label", "status", "path"] {
+            if !context_fields_filled(versions_[i].get(field)) { return .Err("versions[${i}].${field} must be a non-empty string") }
+        }
+    }
+    .Ok(())
+}
+
+priv fn context_fields_filled(v: Option<view json.Json>) -> bool {
+    if v is .Some(s) && s.str() is .Some(s) { !s.trim_view().is_empty() } else { false }
+}
+
+/// `build_dir = "..."` from agentcad.toml. The outer Option is None for a file that needs a real TOML parser.
+priv fn configured_build_dir(text_: str) -> Option<Option<str>> {
+    let table = false
+    let found: Option<str> = .None
+    for line in std.text.lines_views(text_) {
+        let line = line.trim_view().to_owned()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            table = true
+            continue
+        }
+        let (key, value) = text.split_once(line, "=")?
+        let key = key.trim_view()
+        if key.contains("\"") || key.contains("'") || key.starts_with("build_dir.") { return .None }
+        if table || key != "build_dir" { continue }
+        let value = value.trim_view()
+        let quote_ = {
+            let found: Option<u32> = .None
+            for item in value.chars() {
+                found = .Some(item)
+                break
+            }
+            found
+        }?
+        if quote_ != '"' && quote_ != '\'' { return .None }
+        let body = value[1..]
+        let end = text.find(body, text.of_char(quote_))?
+        let rest = body[end + 1..].trim_view()
+        if body[..end].contains("\\") || !(rest.is_empty() || rest.starts_with("#"))
+            || body[..end].trim_view().is_empty() || found.is_some() { return .None }
+        found = .Some(body[..end].clone())
+    }
+    .Some(found)
+}
+
+/// The reason of a Fault that means "let Python read this configuration".
+pub const NEEDS_PYTHON: str = "needs_python"
+
+pub fn resolve(build_dir: Option<view str>, start: Option<view str>) -> Layout needs { std.sys.Fs } fails { Fault } {
+    let base_ = paths.resolve(if start is .Some(s) { s.to_owned() } else { paths.cwd() })
+    let root = base_.clone()
+    let discovered: Option<str> = .None
+    let found = false
+    let at: Option<str> = .Some(base_.clone())
+    while at is .Some(candidate) {
+        let toml = files.exists(paths.join(candidate, "agentcad.toml"))
+        if toml || files.exists(paths.join(candidate, "agentcad.json")) {
+            found = true
+            root = candidate.clone()
+            if !toml {
+                if project.read_json(paths.join(candidate, "agentcad.json")) is .Ok(manifest) {
+                    if manifest.str_at("project_root") is .Some(owner) {
+                        root = paths.resolve(owner)
+                        discovered = .Some(candidate.clone())
+                    }
+                }
+            }
+            break
+        }
+        at = paths.parent(candidate).cloned()
+    }
+    if build_dir is .Some(dir) {
+        if !found && dir.starts_with("/") {
+            if project.read_json(paths.join(dir, "agentcad.json")) is .Ok(selected) {
+                if selected.str_at("project_root") is .Some(owner) {
+                    let owner = paths.resolve(owner)
+                    if paths.is_relative_to(base_, owner) { root = owner }
+                }
+            }
+        }
+    }
+    let config = paths.join(root, "agentcad.toml")
+    let configured: Option<str> = .None
+    if files.exists(config) {
+        let parsed: Option<Option<str>> = if (try files.read_text(config)).ok() is .Some(t) { configured_build_dir(t) } else { .None }
+        match move parsed { .Some(v) => { configured = v }, .None => fail Fault.new(NEEDS_PYTHON, "", "") }
+    }
+    let (value, source): (Option<str>, str) = match (build_dir, configured, discovered) {
+        (.Some(v), _, _) => (.Some(v.to_owned()), "command")
+        (.None, .Some(v), _) => (.Some(v), "project_config")
+        (.None, .None, .Some(v)) => (.Some(v.clone()), "manifest")
+        _ => (.None, "default")
+    }
+    // Python words the refusal of an empty value or of a file in the way.
+    if (if value is .Some(v) { v.trim_view().is_empty() } else { false }) { fail Fault.new(NEEDS_PYTHON, "", "") }
+    let build_root = paths.resolve(paths.join(root, if value is .Some(v) { v } else { "." }))
+    let at: Option<str> = .Some(build_root.clone())
+    while at is .Some(ancestor) {
+        if files.exists(ancestor) && !files.is_dir(ancestor) { fail Fault.new(NEEDS_PYTHON, "", "") }
+        at = paths.parent(ancestor).cloned()
+    }
+    Layout { project_root: root, build_root, source: source.clone() }
+}

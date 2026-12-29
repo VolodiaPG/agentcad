@@ -1,0 +1,115 @@
+// `render_geometry_sheet` and the parts of geometry_images.py that need no saved manifest.
+namespace render.sheet
+
+pub const IMAGE_REVISION: str = "geometry-image-v5"
+
+pub const IMAGE_SIZE: i64 = 1024
+
+pub const IMAGE_VIEWS: [str; 4] = ["iso", "top", "front", "right"]
+
+/// topo_ids.py `_bbox`: without triangulation, to 4 places.
+pub fn tight_box(shape: i64) -> Result<[[f64; 2]; 3], str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = render.ask("view_clean", [("shape", .Int(shape))])?
+    let answer = render.ask("bounds", [("shape", .Int(shape)), ("optimal", .Bool(true))])?
+    let out: [[f64; 2]; 3] = [[0.0; 2]; 3]
+    for i in 0..3 {
+        out[i] = [pyfmt.round(tight_box_of(answer, "low", i)?, 4), pyfmt.round(tight_box_of(answer, "high", i)?, 4)]
+    }
+    .Ok(out)
+}
+
+priv fn tight_box_of(answer: json.Json, key: str, i: u64) -> Result<f64, str> {
+    (if answer.get(key) is .Some(v) && seq.get(v.items(), i) is .Some(n) { n.num() } else { Option<f64>.None }).ok_or("Bnd_Box is void")
+}
+
+/// geometry_images.py `_bounds`: {bbox, dimensions}.
+pub fn bounds(shape: i64) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let b = tight_box(shape)?
+    .Ok(json.obj([
+        ("bbox", json.obj([("x", bounds_pair(b, 0)), ("y", bounds_pair(b, 1)), ("z", bounds_pair(b, 2))])),
+        (
+            "dimensions",
+            json.obj([("x", bounds_size(b, 0)), ("y", bounds_size(b, 1)), ("z", bounds_size(b, 2))]),
+        ),
+    ]))
+}
+
+priv fn bounds_pair(b: [[f64; 2]; 3], i: u64) -> json.Json { json.arr([b[i][0], b[i][1]]) }
+
+priv fn bounds_size(b: [[f64; 2]; 3], i: u64) -> json.Json { .Float(pyfmt.round(b[i][1] - b[i][0], 6)) }
+
+/// geometry_images.py `_anchor`: a point of the target near the middle of its box.
+pub fn anchor(shape: i64) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let b = tight_box(shape)?
+    let center = render.point((b[0][0] + b[0][1]) / 2.0, (b[1][0] + b[1][1]) / 2.0, (b[2][0] + b[2][1]) / 2.0)
+    let answer = render.ask("view_nearest", [("shape", .Int(shape)), ("point", center)])?
+    answer.get("point").cloned().ok_or("Cannot locate a point on the requested image target.")
+}
+
+/// What `_geometry_image` returns: the saved result without its projections, and the two paths.
+pub fn image_response(result: json.Json, png: str, metadata: str) -> json.Json {
+    let out = result.clone()
+    let _ = out.remove("projections")
+    out.set("png", .Str(text.copy(png)))
+    out.set("metadata", .Str(text.copy(metadata)))
+    out
+}
+
+/// `render_geometry_sheet`. `annotations` is [{id, point}], `dimensions` is {x, y, z}. It returns the projections.
+pub fn render_geometry_sheet(shape: i64, path: str, annotations: json.Json, dimensions: json.Json, title: str, target: Option<i64>) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ink: [i64; 3] = [25, 25, 25]
+    let brown: [i64; 3] = [150, 65, 0]
+    let (width, height, header, label_h): (i64, i64, i64, i64) = (512, 452, 88, 24)
+    let output = render.canvas.Canvas.new(1024, 1024, [245, 245, 245])?
+    defer output.free()
+    output.text(16, 10, title, 21, ink)?
+    output.text(16, 40, "X ${render_geometry_sheet_of(dimensions, "x")}  Y ${render_geometry_sheet_of(dimensions, "y")}  Z ${render_geometry_sheet_of(dimensions, "z")} mm | assembly coordinates", 15, ink)?
+    output.text(16, 64, if target.is_some() { "ORANGE: target shown through model" } else { "ID leaders point to target geometry; labels are a sample for overall views" }, 15, ink)?
+    let settings = render.scene.Settings.new(width, height - label_h)
+    settings.background = .Some([0.9, 0.91, 0.93])
+    settings.show_edges = true
+    settings.highlight = target
+    settings.depth_prepass = true
+    let scene = render.scene.Scene.open(shape, [], settings)?
+    defer scene.close()
+    let projections: Vec<json.Json> = []
+    let i: u64 = 0
+    for name in IMAGE_VIEWS {
+        scene.look_again(.Named(name.clone()), render.scene.Camera { zoom: 1.0, focus: .None, fit: true, margin: .Some(0.18) })?
+        let (x0, y0) = ((i.to_i64() % 2) * width, header + (i.to_i64() / 2) * height)
+        output.text(x0 + 12, y0 + 3, name.upper(), 15, ink)?
+        let shown = scene.capture()?
+        defer shown.free()
+        output.paste(shown, x0, y0 + label_h)?
+        let j: u64 = 0
+        for annotation in annotations.items() {
+            let at = annotation.at("point").to_owned()
+            let (px, py) = scene.pixel_of(at)?
+            let end = (x0 + px, y0 + label_h + py)
+            let label = (annotation.str_at("id") ?? "").to_owned()
+            let text_w = render.canvas.textbbox(label, 15)?[2] + 10
+            let right = px * 2 >= width
+            let lx: i64 = if right { x0 + width - text_w - 6 } else { x0 + 6 }
+            let ly = y0 + label_h + 8 + j.to_i64() * 25
+            output.line((if right { lx } else { lx + text_w }, ly + 10), end, brown, 2)?
+            output.dot(end.0, end.1, [230, 95, 0])?
+            output.rectangle([lx, ly, lx + text_w, ly + 21], .Some([255, 255, 255]), .Some(brown))?
+            output.text(lx + 4, ly + 2, label, 15, [70, 35, 0])?
+            projections.push(json.obj([
+                ("id", .Str(label)),
+                ("view", .Str(name.clone())),
+                ("point", at),
+                ("pixel", json.arr([end.0, end.1])),
+                ("label_box", json.arr([lx, ly, lx + text_w, ly + 21])),
+            ]))
+            j += 1
+        }
+        output.line((x0, y0), (x0, y0 + height), [180, 180, 180], 1)?
+        i += 1
+    }
+    output.text(16, 999, "Next: agentcad inspect FILE --id ID --image | Inventory: geometry_manifest.json", 13, ink)?
+    output.save(text.copy(path))?
+    .Ok(.Arr(projections))
+}
+
+priv fn render_geometry_sheet_of(dimensions: json.Json, key: str) -> str { pyfmt.general(dimensions.num_at(key) ?? 0.0) }

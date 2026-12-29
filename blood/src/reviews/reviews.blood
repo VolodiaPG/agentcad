@@ -1,0 +1,447 @@
+// Shared human and agent review comments in `.agentcad/reviews/comments.json` (reviews.py).
+namespace reviews
+
+priv const REVIEW_FILE: str = ".agentcad/reviews/comments.json"
+
+pub const STATUSES: [str; 4] = ["draft", "open", "addressed", "resolved"]
+
+priv fn now() -> str needs { std.sys.Clock } { clock.utc_iso() }
+
+pub fn review_path(project_dir: str) -> str { paths.join(project_dir, REVIEW_FILE) }
+
+priv fn review_lock(project_dir: str) -> host.Lock needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let state = paths.join(project_dir, ".agentcad")
+    std.sys.Fs.make_dir_all(state) catch { e => fail versioning.Error.os(e, state) }
+    let lock = versioning.file_lock(paths.join(state, "reviews-write.lock"), 5000, 10)?
+    match lock { .Some(v) => v, .None => fail {
+        let e = versioning.Error.value("Review is busy; retry shortly")
+        e.kind = versioning.Kind.Os
+        e
+    } }
+}
+
+/// `load_reviews`: the whole store, with its defaults.
+pub fn load(project_dir: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let path = review_path(project_dir)
+    if !files.exists(path) {
+        return json.obj([("schema_version", .Int(1)), ("next_comment", .Int(1)), ("next_batch", .Int(1)), ("comments", .Arr([]))])
+    }
+    let data = versioning.read_json(path) catch { e => fail versioning.Error.value("Could not read review comments: ${e.message}") }
+    let listed = data.at("comments")
+    if !listed.is_arr() || !seq.all(listed.items(), { c => c.is_obj() }) { fail versioning.Error.value("Review comments file has an invalid shape") }
+    let count = listed.items().len()
+    if !data.has("schema_version") { data.set("schema_version", .Int(1)) }
+    if !data.has("next_comment") { data.set("next_comment", .Int(count.to_i64() + 1)) }
+    if !data.has("next_batch") { data.set("next_batch", .Int(1)) }
+    data
+}
+
+priv fn save(project_dir: str, data: json.Json) needs { host.C, std.sys.Fs } fails { versioning.Error } { versioning.atomic_write_json(review_path(project_dir), data)? }
+
+/// `int(value)` of a stored counter.
+priv fn counter(data: json.Json, name: str) -> i64 fails { versioning.Error } {
+    let found: i64 = match versioning.need(data, name)? {
+        .Int(v) => v
+        .Float(v) => v.to_i64()
+        .Bool(v) => if v { 1 } else { 0 }
+        .Str(s) => match text.int(pyfmt.strip(s)) { .Some(v) => v, .None => fail counter_bad(s) }
+        _ => fail versioning.Error.wrong_type()
+    }
+    if found == std.i64.MAX { fail versioning.Error.value("Review counter ${name} is too large") } else { found }
+}
+
+priv fn counter_bad(text_: str) -> versioning.Error {
+    versioning.Error.value("invalid literal for int() with base 10: ${versioning.quoted(text_)}")
+}
+
+priv fn base64(text_: str) -> Option<Vec<u8>> {
+    let bytes = text.bytes(text_)
+    if bytes.len() % 4 != 0 { return .None }
+    let body = text.trim_end_matches(text_, "=")
+    if bytes.len() - body.len() > 2 { return .None }
+    let out: Vec<u8> = []
+    let (bits, size): (u32, u32) = (0, 0)
+    for c in text.bytes(body) {
+        let value: u8 = match c {
+            n1 if n1 >= 'A' && n1 <= 'Z' => c - 'A'
+            n1 if n1 >= 'a' && n1 <= 'z' => c - 'a' + 26
+            n1 if n1 >= '0' && n1 <= '9' => c - '0' + 52
+            '+' => 62
+            '/' => 63
+            _ => return .None
+        }
+        bits = ((bits << 6) | value.to_u32()) & 0xffffff
+        size += 6
+        if size >= 8 {
+            size -= 8
+            out.push((bits >> size).to_u8())
+        }
+    }
+    .Some(out)
+}
+
+priv fn store_screenshot(project_dir: str, comment_id: str, value: json.Json) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    if !value.truthy() { return json.Json.Null }
+    let url: view str = match value.str() {
+        .Some(s) if s.starts_with("data:image/") => s
+        _ => fail versioning.Error.value("Comment screenshot must be an image data URL")
+    }
+    let decoded: Option<(str, Vec<u8>)> = if text.split_once(url, ",") is .Some(value) { decoded_image(value) } else { .None }
+    let (suffix, image): (str, Vec<u8>) = match decoded { .Some(v) => v, .None => fail versioning.Error.value("Comment screenshot is not a valid JPEG or PNG data URL") }
+    if image.len() > 1_000_000 { fail versioning.Error.value("Comment screenshot exceeds the 1 MB limit") }
+    let relative = ".agentcad/reviews/screenshots/${comment_id}${suffix}"
+    let target = paths.join(project_dir, relative)
+    versioning.make_parent(target)?
+    let temp = versioning.temporary(target, image, "")?
+    std.sys.Fs.rename(temp, target) catch { e => fail {
+        let _ = try std.sys.Fs.remove(temp)
+        versioning.Error.os(e, target)
+    } }
+    .Str(relative)
+}
+
+priv fn decoded_image(pair0: (str, str)) -> Option<(str, Vec<u8>)> {
+    let (header, encoded) = pair0
+    let mime = text.split_once(text.first_part(header, ";")?, ":")?.1
+    let suffix = match text.first_part(mime, ":")? {
+        "image/jpeg" => ".jpg"
+        "image/png" => ".png"
+        _ => return .None
+    }
+    .Some((suffix.clone(), base64(encoded)?))
+}
+
+pub fn list_comments(project_dir: str, status: Option<view str>) -> Vec<json.Json> needs { std.sys.Fs } fails { versioning.Error } {
+    if status is .Some(s) {
+        if !text.among(s, STATUSES) { fail versioning.Error.value("Unknown review status '${s}'") }
+    }
+    let data = load(project_dir)?
+    [c.clone() for c in data.at("comments").items() if if status is .Some(s) { text.is(c.at("status").str(), s) } else { true }]
+}
+
+pub fn get_comment(project_dir: str, comment_id: str) -> Option<json.Json> needs { std.sys.Fs } fails { versioning.Error } {
+    for comment in move list_comments(project_dir, .None)? { if text.is(comment.at("id").str(), comment_id) { return .Some(comment) } }
+    .None
+}
+
+priv fn finite_vector(value: json.Json, size: u64) -> bool {
+    value.is_null() || (value is .Arr(_) && value.items().len() == size
+        && seq.all(value.items(), { n => if n.num() is .Some(v) { v.is_finite() } else { false } }))
+}
+
+/// `value in {None, *allowed}`. Python can't look up a list or an object in a set.
+priv fn one_of(value: json.Json, allowed: [str]) -> bool fails { versioning.Error } {
+    match value {
+        .Null => true
+        .Str(s) => text.among(s, allowed)
+        .Arr(_) | .Obj(_) => fail versioning.Error.wrong_type()
+        _ => false
+    }
+}
+
+priv fn validate_payload(payload: json.Json) fails { versioning.Error } {
+    if !payload.is_obj() { return validate_payload_fail("Comment must be an object")? }
+    let text_ = payload.at("text").str()
+    if (!(if text_ is .Some(t) {
+        !text.trim_matches_by(t, { c => pyfmt.is_space(c) }).is_empty() && std.text.char_count(t) <= 20000
+    } else { false })) { return validate_payload_fail("Comment text is required (maximum 20000 characters)")? }
+    let anchor = payload.at("anchor")
+    if anchor.at("kind").is_null() || !one_of(anchor.at("kind"), ["surface", "part", "view"])? { return validate_payload_fail("Comment anchor must be surface, part, or view")? }
+    for (key, size) in [("point_mm", 3u64), ("normal", 3), ("part_relative", 3), ("screen", 2)] {
+        if !finite_vector(anchor.at(key), size) { return validate_payload_fail("Anchor ${key} must contain ${size} finite numbers")? }
+    }
+    if text.is(anchor.at("kind").str(), "surface") && anchor.at("point_mm").is_null() { return validate_payload_fail("Surface anchors require point_mm")? }
+    let target = payload.at("target")
+    if target.truthy() && !target.is_obj() { return validate_payload_fail("Invalid comment target")? }
+    if !one_of(target.at("model"), ["a", "b", "both"])? { return validate_payload_fail("Invalid comment target")? }
+    if !one_of(target.at("scope"), ["current", "previous", "both"])? { return validate_payload_fail("Invalid comment scope")? }
+    if !one_of(target.at("source_model"), ["a", "b"])? { return validate_payload_fail("Invalid source model")? }
+    if !target.at("part_id").is_null() && target.at("part_id").str().is_none() { return validate_payload_fail("Part id must be a string")? }
+    if text.is(anchor.at("kind").str(), "part") && !target.at("part_id").truthy() { return validate_payload_fail("Part anchors require a part id")? }
+    let shown = payload.get("view")
+    if (if shown is .Some(v) { !v.is_obj() } else { false }) { return validate_payload_fail("Comment view must be an object")? }
+    let shown = payload.at("view")
+    for key in ["position", "target"] {
+        if !finite_vector(shown.at(key), 3) { return validate_payload_fail("View ${key} must contain three finite numbers")? }
+    }
+    let revision = payload.at("source_revision")
+    if (!revision.is_null()
+        && !(if revision.str() is .Some(r) { r.len() == 34 && r.starts_with("r_") && lower_hex(r[2..]) } else { false })) {
+        return validate_payload_fail("source_revision must be a retained revision id (r_<32-hex>)")?
+    }
+    let receipt = payload.at("source_receipt_sha256")
+    if (!receipt.is_null() && !(if receipt.str() is .Some(r) { r.len() == 64 && lower_hex(r) } else { false })) { return validate_payload_fail("source_receipt_sha256 must be a 64-character hex digest")? }
+    let source = payload.at("source_path")
+    if (!source.is_null() && !(if source.str() is .Some(s) {
+        !text.trim_matches_by(s, { c => pyfmt.is_space(c) }).is_empty() && std.text.char_count(s) <= 1000
+    } else { false })) {
+        return validate_payload_fail("source_path must be a non-empty string (maximum 1000 characters)")?
+    }
+}
+
+priv fn validate_payload_fail(message: str) fails { versioning.Error } { fail versioning.Error.value(message) }
+
+priv fn lower_hex(text_: str) -> bool { seq.all(text.bytes(text_), { b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) }
+
+priv fn truthy_or_empty(value: json.Json) -> json.Json { if value.truthy() { value.clone() } else { .Obj([]) } }
+
+priv const EXTRA: [str; 3] = ["source_revision", "source_receipt_sha256", "source_path"]
+
+/// Puts a changed comment back, and saves.
+priv fn store(project_dir: str, mut data: json.Json, index: u64, comment: json.Json) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let comments = data.at("comments").items().to_vec()
+    comments[index] = comment.clone()
+    data.set("comments", .Arr(comments))
+    save(project_dir, data)?
+}
+
+/// The position of a comment. A missing one is Python's `KeyError`.
+priv fn position(data: json.Json, comment_id: str) -> u64 fails { versioning.Error } {
+    match (seq.position(data.at("comments").items(), { c => text.is(c.at("id").str(), comment_id) })) { .Some(v) => v, .None => fail versioning.Error.key(comment_id) }
+}
+
+priv fn push(mut comment: json.Json, list: str, move item: json.Json) {
+    let items = comment.at(list).items().to_vec()
+    items.push(item)
+    comment.set(list, .Arr(items))
+}
+
+pub fn create_comment(project_dir: str, payload: json.Json, actor: str, status: Option<view str>) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    validate_payload(payload)?
+    let text_ = pyfmt.strip(payload.at("text").str() ?? "").to_owned()
+    if text_.is_empty() { fail versioning.Error.value("Comment text is required") }
+    if actor != "human" && actor != "agent" { fail versioning.Error.value("Comment actor must be human or agent") }
+    let initial: view str = status ?? (if actor == "agent" { "open" } else { "draft" })
+    if initial != "draft" && initial != "open" { fail versioning.Error.value("A new comment must be draft or open") }
+    let _lock = review_lock(project_dir)?
+    defer host.Lock.release(move _lock)
+    let data = load(project_dir)?
+    let number = counter(data, "next_comment")?
+    let id = "C${number}"
+    data.set("next_comment", .Int(number + 1))
+    let now = now()
+    let screenshot = store_screenshot(project_dir, id, payload.at("screenshot"))?
+    let comment = json.obj([
+        ("id", .Str(id)),
+        ("status", .Str(initial.to_owned())),
+        ("author", .Str(text.copy(actor))),
+        ("text", .Str(text_)),
+        ("source_version", payload.at("source_version").to_owned()),
+        ("source_label", payload.at("source_label").to_owned()),
+        ("target", truthy_or_empty(payload.at("target"))),
+        ("anchor", payload.at("anchor").to_owned()),
+        ("view", truthy_or_empty(payload.at("view"))),
+        ("screenshot", screenshot),
+        ("created_at", .Str(now.clone())),
+        ("updated_at", .Str(now.clone())),
+        (
+            "events",
+            .Arr(
+                [json.obj([("action", .Str("created")), ("at", .Str(now.clone())), ("actor", .Str(text.copy(actor)))])],
+            ),
+        ),
+        ("replies", .Arr([])),
+    ])
+    for key in EXTRA { if !payload.at(key).is_null() { comment.set(key, payload.at(key).to_owned()) } }
+    push(mut data, "comments", comment.clone())
+    save(project_dir, data)?
+    comment
+}
+
+/// `version` is Json::Null for none.
+pub fn reply_to_comment(project_dir: str, comment_id: str, text_: str, actor: str, version: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    if std.text.char_count(text_) > 20000 { fail versioning.Error.value("Reply must be text (maximum 20000 characters)") }
+    let message = pyfmt.strip(text_).to_owned()
+    if message.is_empty() { fail versioning.Error.value("Reply text is required") }
+    if actor != "human" && actor != "agent" { fail versioning.Error.value("Reply actor must be human or agent") }
+    let _lock = review_lock(project_dir)?
+    defer host.Lock.release(move _lock)
+    let data = load(project_dir)?
+    let index = position(data, comment_id)?
+    let comment = data.at("comments").items()[index].clone()
+    if text.is(comment.at("status").str(), "draft") { fail versioning.Error.value("Send the draft before replying to it") }
+    if text.is(comment.at("status").str(), "resolved") { fail versioning.Error.value("Reopen the comment before replying to it") }
+    let now = now()
+    let reply = json.obj([("actor", .Str(text.copy(actor))), ("text", .Str(message.clone())), ("at", .Str(now.clone()))])
+    if !version.is_null() { reply.set("version", version.clone()) }
+    push(mut comment, "replies", reply)
+    if text.is(comment.at("status").str(), "addressed") {
+        comment.set("status", .Str("open"))
+        let _ = comment.remove("addressed_in")
+    }
+    comment.set("updated_at", .Str(now.clone()))
+    let event = json.obj([("action", .Str("replied")), ("at", .Str(now.clone())), ("actor", .Str(text.copy(actor)))])
+    if !version.is_null() { event.set("version", version.clone()) }
+    push(mut comment, "events", event)
+    store(project_dir, mut data, index, comment)?
+    comment
+}
+
+pub fn update_draft_comment(project_dir: str, comment_id: str, payload: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    validate_payload(payload)?
+    let text_ = pyfmt.strip(payload.at("text").str() ?? "").to_owned()
+    if text_.is_empty() { fail versioning.Error.value("Comment text is required") }
+    let _lock = review_lock(project_dir)?
+    defer host.Lock.release(move _lock)
+    let data = load(project_dir)?
+    let index = position(data, comment_id)?
+    let comment = data.at("comments").items()[index].clone()
+    if !text.is(comment.at("status").str(), "draft") {
+        fail versioning.Error.value("Only draft comments can be edited; ${comment_id} is ${versioning.py_str(comment.at("status"))}")
+    }
+    let now = now()
+    comment.update(json.obj([
+        ("text", .Str(text_.clone())),
+        ("source_version", payload.at("source_version").to_owned()),
+        ("source_label", payload.at("source_label").to_owned()),
+        ("target", truthy_or_empty(payload.at("target"))),
+        ("anchor", payload.at("anchor").to_owned()),
+        ("view", truthy_or_empty(payload.at("view"))),
+        ("updated_at", .Str(now.clone())),
+    ]))
+    for key in EXTRA {
+        if !payload.at(key).is_null() { comment.set(key, payload.at(key).to_owned()) } else { let _ = comment.remove(key) }
+    }
+    if payload.at("screenshot").truthy() {
+        let stored = store_screenshot(project_dir, comment_id, payload.at("screenshot"))?
+        comment.set("screenshot", stored)
+    }
+    push(mut comment, "events", json.obj([("action", .Str("edited")), ("at", .Str(now.clone())), ("actor", .Str("human"))]))
+    store(project_dir, mut data, index, comment)?
+    comment
+}
+
+pub fn delete_draft_comment(project_dir: str, comment_id: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let _lock = review_lock(project_dir)?
+    defer host.Lock.release(move _lock)
+    let data = load(project_dir)?
+    let index = position(data, comment_id)?
+    let comment = data.at("comments").items()[index].clone()
+    if !text.is(comment.at("status").str(), "draft") {
+        fail versioning.Error.value(
+            "Only draft comments can be deleted; ${comment_id} is ${versioning.py_str(comment.at("status"))}",
+        )
+    }
+    let comments = data.at("comments").items().to_vec()
+    let _ = seq.remove(mut comments, index)
+    data.set("comments", .Arr(comments))
+    save(project_dir, data)?
+    if comment.at("screenshot").str() is .Some(screenshot) {
+        if !screenshot.is_empty() {
+            let candidate = paths.resolve(paths.join(project_dir, screenshot))
+            if paths.within(candidate, paths.resolve(paths.join(project_dir, ".agentcad/reviews/screenshots"))) { let _ = try std.sys.Fs.remove(candidate) }
+        }
+    }
+    comment
+}
+
+/// Sends the drafts as one batch. An empty list of ids means all of them.
+pub fn submit_drafts(project_dir: str, comment_ids: [str]) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let _lock = review_lock(project_dir)?
+    defer host.Lock.release(move _lock)
+    let data = load(project_dir)?
+    if (!seq.any(data.at("comments").items(), { c => submit_drafts_wanted(comment_ids, c) })) { fail versioning.Error.value("No draft comments to submit") }
+    let number = counter(data, "next_batch")?
+    let batch = "R${number}"
+    data.set("next_batch", .Int(number + 1))
+    let now = now()
+    let sent: Vec<json.Json> = []
+    let comments: Vec<json.Json> = []
+    for comment in data.at("comments").items() {
+        if !submit_drafts_wanted(comment_ids, comment) {
+            comments.push(comment.clone())
+            continue
+        }
+        let comment = comment.clone()
+        comment.set("status", .Str("open"))
+        comment.set("batch_id", .Str(batch.clone()))
+        comment.set("updated_at", .Str(now.clone()))
+        push(mut comment, "events", json.obj([
+            ("action", .Str("submitted")),
+            ("at", .Str(now.clone())),
+            ("actor", .Str("human")),
+            ("batch_id", .Str(batch.clone())),
+        ]))
+        sent.push(comment.clone())
+        comments.push(comment)
+    }
+    data.set("comments", .Arr(comments))
+    save(project_dir, data)?
+    json.obj([("batch_id", .Str(batch)), ("comments", .Arr(sent))])
+}
+
+priv fn submit_drafts_wanted(comment_ids: [str], c: json.Json) -> bool {
+    text.is(c.at("status").str(), "draft") && (comment_ids.is_empty()
+        || (if c.at("id").str() is .Some(id) { seq.any(comment_ids, { w => w == id }) } else { false }))
+}
+
+/// `address`, `resolve` or `reopen`. `version` is Json::Null and `message` empty for none.
+pub fn transition_comment(project_dir: str, comment_id: str, action: str, version: json.Json, actor: Option<view str>, message: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    if std.text.char_count(message) > 20000 { fail versioning.Error.value("Message must be text (maximum 20000 characters)") }
+    let (allowed, new_status, default_actor, past): (Vec<str>, str, str, str) = match action {
+        "address" => (["open"], "addressed", "agent", "addressed")
+        "resolve" => (["open", "addressed"], "resolved", "human", "resolved")
+        "reopen" => (["addressed", "resolved"], "open", "human", "reopened")
+        _ => fail versioning.Error.value("Unknown review action '${action}'")
+    }
+    let event_actor: view str = actor ?? default_actor
+    let _lock = review_lock(project_dir)?
+    defer host.Lock.release(move _lock)
+    let data = load(project_dir)?
+    let index = position(data, comment_id)?
+    let comment = data.at("comments").items()[index].clone()
+    if (!(if comment.at("status").str() is .Some(s) { text.among(s, allowed) } else { false })) {
+        fail versioning.Error.value(
+            "Comment ${comment_id} cannot be ${past} from status '${versioning.py_str(comment.at("status"))}'",
+        )
+    }
+    if action == "address" && version.is_null() { fail versioning.Error.value("An addressed comment requires a version") }
+    let now = now()
+    comment.set("status", .Str(new_status))
+    comment.set("updated_at", .Str(now.clone()))
+    if action == "address" { comment.set("addressed_in", version.clone()) } else if action == "reopen" { let _ = comment.remove("addressed_in") }
+    let event = json.obj([("action", .Str(text.copy(action))), ("at", .Str(now.clone())), ("actor", .Str(event_actor.to_owned()))])
+    if !version.is_null() { event.set("version", version.clone()) }
+    let note = pyfmt.strip(message)
+    if !note.is_empty() {
+        let reply = json.obj([
+            ("actor", .Str(event_actor.to_owned())),
+            ("text", .Str(note.to_owned())),
+            ("at", .Str(now.clone())),
+            ("action", .Str(text.copy(action))),
+        ])
+        if !version.is_null() { reply.set("version", version.clone()) }
+        push(mut comment, "replies", reply)
+        event.set("message", .Str(note.to_owned()))
+    }
+    push(mut comment, "events", event)
+    store(project_dir, mut data, index, comment)?
+    comment
+}
+
+pub fn review_summary(project_dir: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let comments = list_comments(project_dir, .None)?
+    // Python builds these keys from a set, so their order is not fixed there.
+    let counts = json.obj([])
+    for status in STATUSES {
+        counts.set(status, .Int({
+            let count: u64 = 0
+            for c in comments { if text.is(c.at("status").str(), status) { count += 1 } }
+            count
+        }.to_i64()))
+    }
+    // The last batch that still waits for an answer or a resolution.
+    let batch: json.Json = .Null
+    for c in comments {
+        let waits = c.text("status") == "open" || c.text("status") == "addressed"
+        if waits && c.at("batch_id").truthy() { batch = c.at("batch_id").to_owned() }
+    }
+    let open = counts.at("open").to_owned()
+    let addressed = counts.at("addressed").to_owned()
+    json.obj([
+        ("counts", counts),
+        ("open_review_comments", open),
+        ("addressed_review_comments", addressed),
+        ("pending_review_batch", batch),
+    ])
+}

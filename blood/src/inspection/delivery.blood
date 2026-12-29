@@ -1,0 +1,724 @@
+// inspection_delivery.py: default and caller-supplied budgets for complete inspection responses.
+namespace inspection.delivery
+
+pub const RESERVE: i64 = 32
+
+/// Match the JSON actually emitted, with its spaces and escapes.
+pub fn estimate(payload: json.Json) -> i64 { (payload.dumps().len().to_i64() + 2) / 3 }
+
+priv fn file_digest(path: str) -> str needs { std.sys.Fs } fails { inspection.Failure } {
+    match ((try files.read(path)).map { move d => geom_base.sha256(d) }) { .Ok(v) => v, .Err(e) => fail inspection.util.io(e, path) }
+}
+
+/// `policy_values`
+pub fn policy_values(values: json.Json) -> Result<Option<json.Json>, str> {
+    let keys: [str; 5] = ["context_window", "response_budget", "response_text_budget", "image_budget", "vision_profile"]
+    if (seq.all(keys, { k => values.some(k).is_none() })) { return .Ok(.None) }
+    for key in keys[..4] {
+        if values.some(key) is .Some(value) {
+            let least: i64 = if key == "image_budget" { 0 } else { 1 }
+            if !(value is .Int(v) && v >= least) {
+                return .Err("${key} must be ${if key == "image_budget" { "nonnegative" } else { "positive" }} integer tokens.")
+            }
+        }
+    }
+    let profile = values.at("vision_profile").to_owned()
+    if profile is .Str(s) {
+        profile = match json.parse(s) { .Ok(v) => v, .Err(_) => return .Err("vision_profile must be JSON with name and tokens_per_image.") }
+    }
+    if !profile.is_null() {
+        let name = profile.str_at("name")
+        let fits = profile.is_obj() && profile.entries().len() == 2
+            && (if name is .Some(n) { !n.trim_view().is_empty() && std.text.char_count(n) <= 80 } else { false }) && (profile.get("tokens_per_image") is .Some(.Int(v)) && v >= 1)
+        if !fits {
+            return .Err("vision_profile needs only name (1..80 characters) and positive integer tokens_per_image for one 1024-square sheet.")
+        }
+    }
+    let out = json.obj([(k.clone(), values.at(k).to_owned()) for k in keys[..4]]).clone()
+    out.set("vision_profile", profile)
+    .Ok(.Some(out))
+}
+
+/// `_report`: whether the report is under `inspection` (false), is the payload itself (true), or is absent.
+priv fn report_of(payload: json.Json) -> Option<bool> {
+    if (if payload.get("inspection") is .Some(i) { i.is_obj() } else { false }) { return .Some(false) }
+    if payload.has("media_summary") && payload.has("inventory") { return .Some(true) }
+    .None
+}
+
+priv fn report(payload: json.Json) -> Option<view json.Json> {
+    match report_of(payload) {
+        .Some(true) => .Some(payload)
+        .Some(false) => payload.get("inspection")
+        .None => .None
+    }
+}
+
+/// The `response_snapshot.retrieve` command.
+priv fn retrieve(baseline: str, id: str, layout: project.layout.Layout) -> str {
+    shlex.join(["agentcad", "inspect", text.copy(baseline), "--report", "--response-snapshot", text.copy(id), "--build-dir", layout.build_root.clone()])
+}
+
+pub fn save_snapshot(payload: json.Json, layout: project.layout.Layout, delivery: inspection.Delivery) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let step: view str = if payload.at("outputs").str_at("step") is .Some(s) && !s.is_empty() { s } else { delivery.source }
+    let baseline = inspection.util.resolve(step)
+    let sha = if files.is_file(baseline) { json.Json.Str(file_digest(baseline)?) } else { json.Json.Null }
+    let body = json.obj([
+        ("schema_version", .Int(1)),
+        ("project_root", .Str(layout.project_root.clone())),
+        ("build_root", .Str(layout.build_root.clone())),
+        ("baseline", .Str(baseline.clone())),
+        ("baseline_sha256", sha.clone()),
+        ("exit_code", .Int(delivery.exit_code.to_i64())),
+        ("response_path_base", .Str(paths.cwd().clone())),
+        ("source_argument", .Str(delivery.argument.clone())),
+        ("payload", payload.clone()),
+    ])
+    let expected: Option<view json.Json> = if ((if payload.at("geometry_manifest").get("baseline_sha256") is .Some(v) && v.truthy() { Option<view json.Json>.Some(v) } else { Option<view json.Json>.None })) is .Some(first) { .Some(first) } else { if report(payload) is .Some(r) { r.some("baseline_sha256") } else { .None } }
+    if expected is .Some(expected) {
+        if expected != sha { fail inspection.Failure.value("Baseline changed before response snapshot publication.") }
+    }
+    let reference = inspection.snapshots.SnapshotStore.new(layout)?.publish(body)?
+    let command = retrieve(baseline, reference.text("id"), layout)
+    reference.set("retrieve", .Str(command))
+    reference
+}
+
+/// `_canonical_action`: a known CAD command, made to run from any folder.
+priv fn canonical_action(action: str, layout: project.layout.Layout, baseline: str, origin: str, source_argument: str) -> str needs { std.sys.Fs } {
+    let .Some(words) = inspection.words.split(action) else { return text.copy(action) }
+    if (words.len() < 3 || words[0] != "agentcad" || !seq.any(["inspect", "measure", "view"], { v => v == words[1] })
+        || words[2].is_empty()) { return text.copy(action) }
+    let target = canonical_action_at(origin, words[2])
+    if target != inspection.util.resolve(baseline) && target != canonical_action_at(origin, source_argument) { return text.copy(action) }
+    let suffix = action[after_words(action, 3)..]
+    let suffix = suffix.trim_start_view()
+    let has_build_root = {
+        let found = false
+        for w in words[3..] {
+            if !(w != "—") { break }
+            if w == "--build-dir" || w.starts_with("--build-dir=") {
+                found = true
+                break
+            }
+        }
+        found
+    }
+    let command = "agentcad ${words[1]} ${shlex.quote(target)}"
+    if !has_build_root { command.push(" --build-dir ${shlex.quote(layout.build_root.clone())}") }
+    if suffix.is_empty() { command } else { "${command} ${suffix}" }
+}
+
+priv fn canonical_action_at(origin: str, operand: str) -> str needs { std.sys.Fs } { inspection.util.resolve(inspection.util.join(origin, operand)) }
+
+/// Where the first `count` shell words end.
+priv fn after_words(line: str, count: u64) -> u64 {
+    let (words, inside, escaped): (u64, bool, bool) = (0, false, false)
+    let quote_: Option<u32> = .None
+    for (i, c) in std.text.char_indices(line) {
+        if escaped {
+            escaped = false
+            continue
+        }
+        match quote_ {
+            .Some(q) => if c == q { quote_ = .None } else if c == '\\' && q == '"' { escaped = true }
+            .None => {
+                if text.is_ascii_space(c) {
+                    if inside {
+                        words += 1
+                        inside = false
+                        if words == count { return i }
+                    }
+                    continue
+                }
+                inside = true
+                if c == '"' || c == '\'' { quote_ = .Some(c) } else if c == '\\' { escaped = true }
+            }
+        }
+    }
+    line.len()
+}
+
+priv fn canonical(move payload: json.Json, layout: project.layout.Layout, baseline: str, origin: str, source_argument: str) -> json.Json needs { std.sys.Fs } {
+    let elsewhere = layout.clone()
+    elsewhere.source = "command"
+    let result = inspection.presentation.format_response(payload, elsewhere)
+    with_report(mut result) { mut r =>
+        for key in ["manifest", "report", "bundle", "image_root"] {
+            let path: Option<str> = if r.get("inventory") is .Some(i) && i.get(key) is .Some(p) && p.str() is .Some(p) { .Some(inspection.util.resolve(inspection.util.join(origin, p))) } else { .None }
+            if path is .Some(path) { r.edit_at("inventory") { mut inventory => inventory.set(key, .Str(path.clone())) } }
+        }
+    }
+    let nested = seq.is(report_of(result), false)
+    canonical_map(layout, baseline, origin, source_argument, mut result)
+    // A flat report is the payload itself, and Python maps it a second time.
+    if nested {
+        result.edit_at("inspection") { mut r => canonical_map(layout, baseline, origin, source_argument, mut r) }
+    } else if seq.is(report_of(result), true) { canonical_map(layout, baseline, origin, source_argument, mut result) }
+    result
+}
+
+priv fn canonical_map(layout: project.layout.Layout, baseline: str, origin: str, source_argument: str, mut container: json.Json) needs { std.sys.Fs } {
+    container.edit_at("next_actions") { mut value =>
+        value.with_items { mut actions =>
+            for action in mut actions {
+                if action.str().cloned() is .Some(words) { action = .Str(canonical_action(words, layout, baseline, origin, source_argument)) }
+            }
+        }
+    }
+}
+
+/// `read_snapshot`: (payload, exit status, the reference).
+pub fn read_snapshot(snapshot_id: str, file: str, layout: project.layout.Layout) -> (json.Json, i32, json.Json) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let (body, reference) = inspection.snapshots.SnapshotStore.new(layout)?.read(snapshot_id)?
+    let baseline = (read_snapshot_need(body, "baseline")?.str() ?? "").to_owned()
+    if !seq.is(read_snapshot_need(body, "project_root")?.str(), layout.project_root.clone())
+        || !seq.is(read_snapshot_need(body, "build_root")?.str(), layout.build_root.clone()) || baseline != inspection.util.resolve(file) {
+        fail inspection.Failure.value("Response snapshot belongs to another baseline or project/build root.")
+    }
+    let sha = read_snapshot_need(body, "baseline_sha256")?
+    if !sha.is_null() && !text.is(sha.str(), file_digest(file)?) {
+        fail inspection.Failure.value("Baseline changed since this response snapshot; restore the original geometry.")
+    }
+    reference.set("retrieve", .Str(retrieve(baseline, snapshot_id, layout)))
+    let materialized = read_snapshot_need(body, "payload")?
+    let original: Option<i64> = if report(materialized) is .Some(r) && r.get("budget") is .Some(b) { .Some((b.int_at("text_tokens") ?? 0)) } else { .None }
+    if original.is_some() { read_snapshot_set_budget(mut materialized, std.i64.MAX) }
+    let base_ = (read_snapshot_need(body, "response_path_base")?.str() ?? "").to_owned()
+    let argument = (read_snapshot_need(body, "source_argument")?.str() ?? "").to_owned()
+    let payload = canonical(materialized, layout, baseline, base_, argument)
+    if report_of(payload) is .Some(flat) {
+        let original = original ?? 0
+        with_report(mut payload) { mut r =>
+            let estimate = inspection.report.estimated_tokens(r)
+            r.edit_at("budget") { mut budget =>
+                budget.set("original_text_tokens", .Int(original))
+                budget.set("snapshot_retrieval", .Bool(true))
+                budget.set("text_tokens", .Int(std.num.max(original, estimate + 64)))
+            }
+        }
+        // The estimate above was made while the budget still held the placeholder, as in Python.
+        let compact = inspection.report.compact_report(report(payload) ?? json.Json.Null)?
+        if flat { payload.update(compact) } else { payload.set("inspection", compact) }
+    }
+    payload.set("snapshot_command", payload.at("command").to_owned())
+    payload.set("command", .Str("inspect"))
+    payload.set("historical_response", .Bool(true))
+    if payload.get("current_advanced").cloned() is .Some(advanced) {
+        payload.set("recorded_current_advanced", advanced)
+        payload.set("current_advanced", .Bool(false))
+    }
+    payload.set("response_snapshot", reference.clone())
+    let exit = (read_snapshot_need(body, "exit_code")?.int() ?? 0).to_i32()
+    (payload, exit, reference)
+}
+
+priv fn read_snapshot_need(body: json.Json, key: str) -> json.Json fails { inspection.Failure } {
+    match body.get(key).cloned() { .Some(v) => v, .None => fail inspection.Failure.new("KeyError", "'${key}'") }
+}
+
+priv fn read_snapshot_set_budget(mut payload: json.Json, value: i64) {
+    with_report(mut payload) { mut r => r.edit_at("budget") { mut budget => budget.set("text_tokens", .Int(value)) } }
+}
+
+priv fn keep(data: json.Json, keys: [str]) -> json.Json { .Obj([pair.clone() for pair in data.entries() if seq.any(keys, { w => w == pair.0 })]) }
+
+priv fn keep_field(mut payload: json.Json, key: str, keys: [str]) {
+    if payload.get(key) is .Some(value) && value.is_obj() {
+        let kept = keep(value, keys)
+        payload.set(key, kept)
+    }
+}
+
+priv fn cut(text_: str, length: u64) -> str {
+    {
+        let out = ""
+        let count: u64 = 0
+        for item in text_.chars() {
+            if count == length { break }
+            count += 1
+            out.push_scalar(item)
+        }
+        out
+    }
+}
+
+/// `_summarize`: decisions and their evidence references ahead of optional detail.
+priv fn summarize(mut payload: json.Json) {
+    let checks: Option<Vec<json.Json>> = if payload.get("intent_validation") is .Some(i) && i.is_obj() && i.get("checks") is .Some(c) { match c { .Arr(v) => .Some(v.clone()), _ => .None } } else { .None }
+    if checks is .Some(checks) {
+        let statuses: Vec<json.Json> = []
+        for c in checks {
+            let s = c.at("status").to_owned()
+            if !seq.contains(statuses, s) { statuses.push(s) }
+        }
+        statuses.sort_by_key { s => geom_base.py_str(s) }
+        let counts = json.Json.Obj(
+            {
+                let out: Vec<(str, json.Json)> = []
+                for s in statuses {
+                    out.push((
+                        if s.is_null() { "null" } else { geom_base.py_str(s) },
+                        json.Json.Int({
+                            let count: u64 = 0
+                            for c in checks { if c.at("status").to_owned() == s { count += 1 } }
+                            count
+                        }.to_i64()),
+                    ))
+                }
+                out
+            },
+        )
+        let out = keep(payload.at("intent_validation").to_owned(), ["status", "artifact_sha256"])
+        out.set("checks_total", .Int(checks.len().to_i64()))
+        out.set("counts", counts)
+        out.set("details_at", if payload.get("response_snapshot") is .Some(s) { s.at("retrieve").to_owned() } else { json.Json.Null })
+        payload.set("intent_validation", out)
+    }
+    if payload.get("validation") is .Some(v) {
+        let kept = keep(v, ["profile", "is_valid", "first_failure", "undetermined_layer"])
+        payload.set("validation", kept)
+    }
+    if payload.get("metrics") is .Some(v) {
+        let kept = keep(v, ["dimensions", "volume", "surface_area", "face_count", "edge_count", "is_valid", "reliable"])
+        payload.set("metrics", kept)
+    }
+    if payload.get("outputs") is .Some(v) {
+        let kept = keep(v, ["step", "geometry_manifest", "inspection_report", "inspection_bundle", "inspection_image"])
+        payload.set("outputs", kept)
+    }
+    keep_field(
+        mut payload,
+        "geometry_manifest",
+        ["manifest_id", "baseline_sha256", "version", "path", "counts", "sample_ids", "recognition"],
+    )
+    for key in ["accepted_version_before", "accepted_version_after"] { keep_field(mut payload, key, ["version", "label", "path", "status"]) }
+    if ((if payload.get("change") is .Some(c) && c.is_obj() { Option<view json.Json>.Some(c) } else { Option<view json.Json>.None }).cloned() is .Some(change)) {
+        let kept = keep(change, [
+            "revision_id",
+            "parent_revision_id",
+            "status",
+            "request",
+            "receipt",
+            "geometry",
+            "validation_checks",
+        ])
+        if ((if kept.get("validation_checks") is .Some(c) && c.is_obj() { Option<view json.Json>.Some(c) } else { Option<view json.Json>.None }).cloned() is .Some(checks)) {
+            let short = keep(checks, ["lifecycle", "validation_state", "promotion_ready", "counts"])
+            for (name, source) in [("checks_total", "checks"), ("blockers_total", "blockers"), ("warnings_total", "warnings")] { short.set(name, .Int(geom_base.list(checks, source).len().to_i64())) }
+            short.set("details_at", change.at("receipt").to_owned())
+            kept.set("validation_checks", short)
+        }
+        payload.set("change", kept)
+    }
+    if ((if payload.get("inspection_job") is .Some(j) && j.truthy() { Option<view json.Json>.Some(j) } else { Option<view json.Json>.None }).cloned() is .Some(job)) {
+        let short = keep(job, [
+            "id",
+            "version",
+            "status",
+            "worker_running",
+            "cancel_requested",
+            "manifest_id",
+            "analysis_revision",
+            "recognition",
+            "request",
+            "checkpoints",
+            "stages",
+            "actions",
+            "message",
+        ])
+        if job.str_at("message") is .Some(message) {
+            if std.text.char_count(message) > 240 {
+                short.set("message", .Str(cut(message, 240)))
+                short.set("message_truncated", .Bool(true))
+            }
+        }
+        let status = job.text("status")
+        let selected = if status == "running" || status == "queued" { "wait" } else if (seq.any(["failed", "stopped", "canceled", "resource_limit"], { s => s == status })) { "resume" } else { "status" }
+        short.set("actions", keep(job.at("actions").to_owned(), [selected.clone()]))
+        let stages = if job.get("stages") is .Some(s) { [pair.clone() for pair in s.entries() if pair.1.text("status") != "complete"] } else { [] }
+        short.set("stages", .Obj(stages))
+        payload.set("inspection_job", short)
+    }
+    for key in [
+        "artifacts",
+        "viewer_context",
+        "viewer_glb",
+        "viewer",
+        "project_viewer",
+        "viewer_capabilities",
+        "context",
+        "preview",
+        "diff",
+        "comparison_phases",
+        "created",
+        "tool_version",
+        "source",
+        "scaffold",
+        "hint",
+        "inspection_image",
+    ] { let _ = payload.remove(key) }
+    with_report(mut payload) { mut r => let _ = r.remove("provenance") }
+    payload.edit_at("next_actions") { mut value =>
+        value.with_items { mut actions =>
+            actions.truncate(1)
+        }
+    }
+    if ((if payload.str_at("message") is .Some(m) { Option<str>.Some(m.to_owned()) } else { Option<str>.None }) is .Some(message)) {
+        if std.text.char_count(message) > 240 {
+            payload.set("message", .Str(cut(message, 240)))
+            payload.set("message_truncated", .Bool(true))
+        }
+    }
+    if ((if payload.get("warnings") is .Some(w) && w.truthy() { Option<Vec<json.Json>>.Some(w.items().to_vec()) } else { Option<Vec<json.Json>>.None }) is .Some(warnings)) {
+        if seq.first(warnings) is .Some(first) {
+            payload.set("warnings", json.arr([cut(geom_base.py_str(first), 240)]))
+            payload.set("warnings_omitted", .Int((warnings.len() - 1).to_i64()))
+        }
+    }
+}
+
+priv fn trim_report(mut payload: json.Json) -> bool {
+    let trimmed = false
+    with_report(mut payload) { mut r =>
+        trimmed = inspection.report.drop_last_sample(mut r, "features") || inspection.report.drop_last_sample(mut r, "parts")
+            || inspection.report.drop_last(mut r, "parts")
+        if trimmed { r.edit_at("budget") { mut b => b.set("truncated", .Bool(true)) } } else {
+            r.edit_at("model") { mut model => trimmed = model.remove("bbox").is_some() }
+        }
+    }
+    trimmed
+}
+
+/// `_minimum`: condenses evidence references and keeps the acceptance and progress decisions.
+priv fn minimum(mut payload: json.Json) {
+    for key in ["accepted_version_before", "accepted_version_after"] { keep_field(mut payload, key, ["version", "label", "status"]) }
+    if ((if payload.get("promotion") is .Some(p) && p.is_obj() { Option<view json.Json>.Some(p) } else { Option<view json.Json>.None }) is .Some(promotion)) {
+        let short = keep(promotion, [
+            "kind",
+            "outcome",
+            "lifecycle",
+            "request_key",
+            "target_id",
+            "validation_state",
+            "reason_codes",
+            "promoted_revision_before",
+            "promoted_revision_after",
+        ])
+        short.set("summarized", .Bool(true))
+        payload.set("promotion", short)
+    }
+    if ((if payload.get("change") is .Some(c) && c.is_obj() { Option<view json.Json>.Some(c) } else { Option<view json.Json>.None }) is .Some(change)) {
+        let keys: Vec<str> = ["revision_id", "status", "receipt", "validation_checks"]
+        if (!(if payload.at("outputs").get("step") is .Some(s) { s.truthy() } else { false })) { keys.push("geometry") }
+        let short = keep(change, keys)
+        payload.set("change", short)
+    }
+    if ((if payload.get("inspection_job") is .Some(j) && j.truthy() { Option<view json.Json>.Some(j) } else { Option<view json.Json>.None }).cloned() is .Some(job)) {
+        let short = keep(job, [
+            "id",
+            "version",
+            "manifest_id",
+            "analysis_revision",
+            "recognition",
+            "status",
+            "worker_running",
+            "cancel_requested",
+            "actions",
+            "stages",
+            "message",
+            "message_truncated",
+        ])
+        let stages = if job.get("stages") is .Some(s) { [(n.clone(), keep(row, ["status", "completed_artifacts"])) for (n, row) in s.entries()] } else { [] }
+        short.set("stages", .Obj(stages))
+        payload.set("inspection_job", short)
+    }
+    keep_field(mut payload, "idempotency", ["key", "request_id", "state", "replayed"])
+    keep_field(mut payload, "geometry_manifest", ["manifest_id", "baseline_sha256", "path", "counts", "recognition"])
+    keep_field(mut payload, "outputs", ["step"])
+    let snapshot = keep(payload.at("response_snapshot").to_owned(), ["id", "path", "retrieve", "retention"])
+    payload.set("response_snapshot", snapshot)
+    for key in [
+        "next_actions",
+        "original_filename",
+        "sha256",
+        "import_request",
+        "promotion_request_key",
+        "build_root_source",
+        "metrics",
+        "validation",
+    ] { let _ = payload.remove(key) }
+    let found = match report(payload) { .Some(r) => r.to_owned(), .None => return }
+    if (if payload.get("inspection_job") is .Some(j) { j.truthy() } else { false }) {
+        payload.edit_at("inspection_job") { mut job =>
+            for key in ["version", "manifest_id", "analysis_revision", "recognition"] { if job.at(key).to_owned() == found.at(key).to_owned() { let _ = job.remove(key) } }
+            if job.text("status") == "complete" { job.set("actions", json.obj([])) }
+        }
+    }
+    payload.edit_at("geometry_manifest") { mut geometry =>
+        for key in ["counts", "recognition"] { if geometry.is_obj() && geometry.at(key) == found.at(key) { let _ = geometry.remove(key) } }
+    }
+    with_report(mut payload) { mut r => r.edit_at("quality") { mut quality => drop_passed_layers(mut quality) } }
+    let retrievable = if payload.at("response_snapshot").get("retrieve") is .Some(r) { r.truthy() } else { false }
+    if retrievable { payload.edit_at("response_snapshot") { mut s => let _ = s.remove("path") } }
+    let manifest = if payload.get("geometry_manifest") is .Some(g) { g.truthy() } else { false }
+    with_report(mut payload) { mut r =>
+        let keys: Vec<str> = ["report", "retrieve"]
+        if !manifest { keys.push("manifest") }
+        if (if r.get("media") is .Some(m) { m.truthy() } else { false }) { keys.push("image_root") }
+        let inventory = keep(r.at("inventory").to_owned(), keys)
+        r.set("inventory", inventory)
+        let _ = r.remove("next_actions")
+        let budget = keep(r.at("budget").to_owned(), [
+            "scope",
+            "text_tokens",
+            "max_images",
+            "transport_reserve_tokens",
+            "truncated",
+            "media_omitted_by_text",
+        ])
+        r.set("budget", budget)
+    }
+}
+
+priv fn set_media(mut payload: json.Json, original: [json.Json], count: u64) fails { inspection.Failure } {
+    let .Some(flat) = report_of(payload) else { return }
+    let edited = if flat { payload.clone() } else { payload.at("inspection").to_owned() }
+    edited.set("media", .Arr(original[..std.num.min(count, original.len())].to_vec()))
+    let prepared: i64 = if edited.get("media_summary") is .Some(s) { (s.int_at("prepared") ?? 0) } else { 0 }
+    let prior_text: i64 = if edited.get("budget") is .Some(b) { (b.int_at("media_omitted_by_text") ?? 0) } else { 0 }
+    let prior_other: i64 = (if edited.get("media_summary") is .Some(s) { (s.int_at("omitted") ?? 0) } else { 0 }) - prior_text
+    edited.edit_at("media_summary") { mut s =>
+        s.set("returned", .Int(count.to_i64()))
+        s.set("omitted", .Int((prior_other + prepared - count.to_i64())))
+    }
+    edited.edit_at("budget") { mut b => b.set("media_omitted_by_text", .Int((prepared - count.to_i64()))) }
+    // The report's own accounting and required references apply here too.
+    let compact = inspection.report.compact_report(edited)?
+    if flat { payload.update(compact) } else { payload.set("inspection", compact) }
+}
+
+priv fn set_audit(mut result: json.Json, key: str, move value: json.Json) { result.edit_at("delivery") { mut a => a.set(key, value.clone()) } }
+
+priv fn audit_int(result: json.Json, key: str) -> Option<i64> {
+    if result.get("delivery") is .Some(a) && a.get(key) is .Some(v) { v.int() } else { .None }
+}
+
+/// `constrain`: the final projection. It is safe to repeat after a transport adds fields.
+pub fn constrain(payload: json.Json, requested: json.Json, reference: json.Json, delivered: bool) -> json.Json fails { inspection.Failure } {
+    let result = payload.clone()
+    let previous = result.remove("delivery") ?? json.obj([])
+    if seq.is(report_of(result), true) {
+        // The flat report owns its own estimate, so the new audit stays outside it.
+        let outer: Vec<(str, json.Json)> = []
+        for key in [
+            "_exit_code",
+            "via",
+            "project_root",
+            "build_root",
+            "build_root_source",
+            "response_snapshot",
+            "historical_response",
+            "snapshot_command",
+            "current_advanced",
+            "recorded_current_advanced",
+            "experimental_inspect",
+        ] { if result.remove(key) is .Some(v) { outer.push((key.clone(), v)) } }
+        let wrapped = json.obj([("command", result.at("command").to_owned()), ("status", result.at("status").to_owned())])
+        wrapped.set("inspection", result)
+        wrapped.update(.Obj(outer))
+        result = wrapped
+    }
+    let found = report(result)
+    let original = if found is .Some(r) { geom_base.list(r, "media").to_vec() } else { [] }
+    let prepared: i64 = if found is .Some(r) && r.get("media_summary") is .Some(s) { (s.int_at("prepared") ?? 0) } else { 0 }
+    let already = if previous.get("media") is .Some(m) { geom_base.list(m, "omitted_ids").to_vec() } else { [] }
+    let profile: Option<i64> = if requested.some("vision_profile") is .Some(p) { .Some((p.int_at("tokens_per_image") ?? 0)) } else { .None }
+    let combined: Option<i64> = if constrain_number(requested, "response_budget") is .Some(first) { .Some(first) } else { if constrain_number(requested, "context_window") is .Some(w) { .Some(w / 20) } else { .None } }
+    let default_text = combined ?? 2000
+    let text_limit = if constrain_number(requested, "response_text_budget") is .Some(v) && v != 0 { v } else { default_text }
+    if combined is .Some(c) { text_limit = std.num.min(text_limit, c) }
+    let image_limit = constrain_number(requested, "image_budget")
+    let unknown = profile.is_none() && (combined.is_some() || image_limit.is_some())
+    let count: u64 = if delivered && !unknown { original.len() } else { 0 }
+    let reason = if unknown { "vision_profile_required" } else if !delivered { "image_delivery_failed" } else { "token_budget" }
+    if seq.is(image_limit, 0) && delivered { reason = "image_budget_zero" }
+    if profile is .Some(tokens) && image_limit is .Some(limit) { count = std.num.min(count, (limit / tokens).to_u64()) }
+    result.set("response_snapshot", reference.clone())
+    result.set("delivery", json.obj([
+        ("scope", .Str("complete_response")),
+        ("requested", requested.clone()),
+        (
+            "limits",
+            json.obj([
+                ("text_tokens", .Int(text_limit)),
+                ("image_tokens", json.of(image_limit)),
+                ("combined_tokens", json.of(combined)),
+            ]),
+        ),
+        (
+            "target_source",
+            .Str(if constrain_number(requested, "response_budget").is_some() { "explicit_response_budget" } else if combined.is_some() { "context_window_5_percent" } else { "text_fallback" }),
+        ),
+        ("text_estimation", .Str("ceil(emitted JSON UTF-8 bytes / 3)")),
+        ("transport_reserve_tokens", .Int(RESERVE)),
+        (
+            "vision_estimation",
+            .Str(if profile.is_some() { "caller_supplied_fixed_1024_square" } else { "unknown" }),
+        ),
+        ("estimated_text_tokens", .Int(0)),
+        ("estimated_image_tokens", json.Json.Null),
+        ("estimated_combined_tokens", json.Json.Null),
+        ("budget_satisfied", .Bool(true)),
+        ("status", .Str("complete")),
+        ("truncated", .Bool(if previous.get("truncated") is .Some(t) { t.truthy() } else { false })),
+        (
+            "media",
+            json.obj([
+                ("eligible", .Int((original.len() + already.len()).to_i64())),
+                ("prepared", .Int(prepared)),
+                ("returned", .Int(count.to_i64())),
+                ("omitted_ids", .Arr([])),
+                ("omission_reason", json.Json.Null),
+            ]),
+        ),
+    ]))
+    let (summarized, minimized) = (false, false)
+    loop {
+        set_media(mut result, original, count)?
+        count = if report(result) is .Some(r) { geom_base.list(r, "media").len() } else { 0 }
+        let omitted = already.clone()
+        for m in seq.after_n(original, count) {
+            let id = m.at("id").to_owned()
+            if !seq.contains(omitted, id) { omitted.push(id) }
+        }
+        let images: Option<i64> = match profile {
+            .Some(t) => .Some(count.to_i64() * t)
+            .None => if count == 0 { .Some(0) } else { .None }
+        }
+        let any = !omitted.is_empty()
+        result.edit_at("delivery") { mut audit =>
+            audit.edit_at("media") { mut media =>
+                media.set("returned", .Int(count.to_i64()))
+                media.set("omitted_ids", .Arr(omitted.clone()))
+                media.set("omission_reason", if any { .Str(reason.clone()) } else { .Null })
+            }
+        }
+        set_audit(mut result, "estimated_image_tokens", json.of(images))
+        let truncated = if result.at("delivery").get("truncated") is .Some(t) { t.truthy() } else { false }
+        set_audit(mut result, "truncated", .Bool((truncated || any)))
+        for _ in 0..4 {
+            let text_tokens = estimate(result)
+            set_audit(mut result, "estimated_text_tokens", .Int(text_tokens))
+            set_audit(
+                mut result,
+                "estimated_combined_tokens",
+                json.of(if images is .Some(i) { .Some(text_tokens + i) } else { .None }),
+            )
+        }
+        if (audit_int(result, "estimated_text_tokens") ?? 0) + RESERVE > text_limit {
+            set_audit(mut result, "truncated", .Bool(true))
+            if !summarized {
+                summarize(mut result)
+                summarized = true
+                continue
+            }
+            if !minimized {
+                minimum(mut result)
+                minimized = true
+                continue
+            }
+            if trim_report(mut result) { continue }
+            if count > 0 {
+                count -= 1
+                continue
+            }
+            let dropped = false
+            with_report(mut result) { mut r => r.edit_at("inventory") { mut inventory => dropped = inventory.remove("image_root").is_some() } }
+            if dropped { continue }
+            // Required identity, status and evidence can't fit. Say so rather than claim the cap was met.
+            set_audit(mut result, "status", .Str("budget_unavailable"))
+            set_audit(mut result, "budget_satisfied", .Bool(false))
+            for _ in 0..4 {
+                let text_tokens = estimate(result)
+                set_audit(mut result, "estimated_text_tokens", .Int(text_tokens))
+                set_audit(mut result, "estimated_combined_tokens", if seq.is(images, 0) { .Int(text_tokens) } else { json.Json.Null })
+            }
+            return result
+        }
+        if combined is .Some(c) {
+            if (audit_int(result, "estimated_combined_tokens") ?? 0) + RESERVE > c {
+                // Python's index goes negative here, which drops from the end of the list.
+                count = std.u64.saturating_sub(count, 1)
+                set_audit(mut result, "truncated", .Bool(true))
+                continue
+            }
+        }
+        return result
+    }
+}
+
+priv fn constrain_number(requested: json.Json, key: str) -> Option<i64> { if requested.some(key) is .Some(v) { v.int() } else { .None } }
+
+/// `apply_delivery`. `previous` is the snapshot that this response was read from.
+pub fn apply(move payload: json.Json, layout: project.layout.Layout, delivery: inspection.Delivery, previous: Option<view json.Json>) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } {
+    let requested = delivery.policy.clone()
+    match (try apply_attempt(payload, previous, layout, delivery, requested)) {
+        .Ok(result) => result
+        .Err(e) => {
+            let status = if e.kind == "SnapshotResourceLimit" { "resource_limit" } else { "snapshot_unavailable" }
+            let ids = if report(payload) is .Some(r) { [m.at("id").to_owned() for m in geom_base.list(r, "media")] } else { [] }
+            let result = payload.clone()
+            result.set("delivery", json.obj([
+                ("scope", .Str("complete_response")),
+                ("requested", requested.clone()),
+                ("status", .Str(status.clone())),
+                ("budget_satisfied", .Bool(false)),
+                ("message", .Str(e.message.clone())),
+                ("estimated_text_tokens", .Int(0)),
+                ("estimated_image_tokens", .Int(0)),
+                (
+                    "media",
+                    json.obj([
+                        ("eligible", .Int(ids.len().to_i64())),
+                        ("returned", .Int(0)),
+                        ("omitted_ids", .Arr(ids)),
+                        ("omission_reason", .Str(status.clone())),
+                    ]),
+                ),
+            ]))
+            for _ in 0..4 {
+                let tokens = estimate(result)
+                set_audit(mut result, "estimated_text_tokens", .Int(tokens))
+            }
+            result
+        }
+    }
+}
+
+priv fn apply_attempt(payload: json.Json, previous: Option<view json.Json>, layout: project.layout.Layout, delivery: inspection.Delivery, requested: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let reuse = text.is(payload.at("delivery").str_at("scope"), "complete_response") && payload.has("response_snapshot")
+    let reference = if reuse { payload.at("response_snapshot").to_owned() } else {
+        match previous { .Some(r) => r.to_owned(), .None => save_snapshot(payload, layout, delivery)? }
+    }
+    constrain(payload, requested, reference, true)?
+}
+
+/// Changes the report of a payload, if it has one.
+priv fn with_report(mut payload: json.Json, edit: |mut json.Json| -> ()) {
+    match report_of(payload) {
+        .Some(true) => edit(mut payload)
+        .Some(false) => payload.edit_at("inspection") { mut found => edit(mut found) }
+        .None => {}
+    }
+}
+
+/// Keeps the layers that did not pass, and counts the others.
+priv fn drop_passed_layers(mut quality: json.Json) {
+    let layers = quality.at("layers").to_owned()
+    if !layers.is_obj() { return }
+    let kept: Vec<(str, json.Json)> = [(name.clone(), state.clone()) for (name, state) in layers.entries() if !text.is(state.str(), "pass")]
+    let passed = (layers.entries().len() - kept.len()).to_i64()
+    quality.set("layers_omitted", .Int((quality.int_at("layers_omitted") ?? 0) + passed))
+    quality.set("layers", .Obj(kept))
+}

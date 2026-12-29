@@ -1,0 +1,639 @@
+// Declared requirements (change_checks.py and the parts of feature_checks.py that need no geometry).
+// Measuring the written STEP is the caller's `store::Measure`.
+namespace changes_core.checks
+
+priv fn core_id(id: str) -> bool { id == "execution" || id == "written_geometry" }
+
+priv fn finite(value: json.Json) -> Option<f64> {
+    match value {
+        .Int(v) => .Some(v.to_f64())
+        .Float(v) => if v.is_finite() { .Some(v) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn number(value: json.Json, name: str, minimum: f64, shown: str) -> f64 fails { versioning.Error } {
+    let .Some(v) = finite(value) else { fail versioning.Error.value("${name} must be a finite number.") }
+    if v < minimum { fail versioning.Error.value("${name} must be a finite number >= ${shown}.") }
+    v
+}
+
+priv fn positive(value: json.Json, name: str) -> f64 fails { versioning.Error } { number(value, name, 1.0e-6, "1e-06")? }
+
+priv fn plain_number(value: json.Json, name: str) -> f64 fails { versioning.Error } {
+    match finite(value) { .Some(v) => v, .None => fail versioning.Error.value("${name} must be a finite number.") }
+}
+
+pub fn validate_positions(value: json.Json, name: str) -> json.Json fails { versioning.Error } {
+    if !(value is .Arr(_)) || !value.truthy() { fail versioning.Error.value("${name} must be a non-empty array of [a, b] positions.") }
+    if value.items().len() > 200 { fail versioning.Error.value("${name} may declare at most 200 positions.") }
+    let out: Vec<(f64, f64)> = []
+    let i: u64 = 0
+    for position in value.items() {
+        if !(position is .Arr(_)) || position.items().len() != 2 {
+            fail versioning.Error.value("${name}[${i}] must be [a, b] in the plane perpendicular to the axis.")
+        }
+        out.push((
+            plain_number(position.items()[0], "${name}[${i}][0]")?,
+            plain_number(position.items()[1], "${name}[${i}][1]")?,
+        ))
+        i += 1
+    }
+    if ({
+        let answer = false
+        for i in (0..out.len()) {
+            if ({
+                let found = false
+                for p in out[..i] {
+                    if p.0 == out[i].0 && p.1 == out[i].1 {
+                        answer = true
+                        break
+                    }
+                }
+                found
+            }) {
+                answer = true
+                break
+            }
+        }
+        answer
+    }) {
+        fail versioning.Error.value("${name} must not repeat a position; cylinders are matched one-to-one.")
+    }
+    .Arr([json.Json.Arr([.Float(a), .Float(b)]) for (a, b) in out])
+}
+
+pub fn normalize_box(value: json.Json) -> Vec<f64> fails { versioning.Error } {
+    if !(value is .Arr(_)) || value.items().len() != 6 { fail versioning.Error.value("box_mm must be [xmin, ymin, zmin, xmax, ymax, zmax].") }
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    for v in value.items() {
+        out.push(plain_number(v, "box_mm[${i}]")?)
+        i += 1
+    }
+    if ({
+        let found = false
+        for i in (0..3) {
+            if out[i + 3] <= out[i] {
+                found = true
+                break
+            }
+        }
+        found
+    }) { fail versioning.Error.value("box_mm maximum values must be greater than minimums.") }
+    out
+}
+
+priv fn id_ok(id: str) -> bool {
+    !id.is_empty() && std.text.is_ascii_alpha(text.bytes(id)[0]) && id.len() <= 80
+        && seq.all(text.bytes(id), { c => std.text.is_ascii_alnum(c) || seq.contains(text.bytes("_-"), c) })
+}
+
+pub fn is_revision(value: str) -> bool {
+    value.len() == 34 && value.starts_with("r_") && changes_core.contract.is_hex(value[2..], 32)
+}
+
+priv fn known_fields(kind: str) -> Option<str> {
+    match kind {
+        "dimension" => .Some("axis expected_mm tolerance_mm")
+        "cylinders" => .Some("axis diameter_mm count tolerance_mm")
+        "preserve_cylinders" => .Some("axis diameter_mm tolerance_mm baseline_revision_id")
+        "positioned_cylinders" => .Some("axis diameter_mm positions_mm position_tolerance_mm tolerance_mm")
+        "keepout" => .Some("box_mm max_volume_mm3")
+        "material" => .Some("box_mm min_volume_mm3")
+        "external" => .Some("validator")
+        _ => .None
+    }
+}
+
+priv fn set_default(mut settings: json.Json, key: str, value: f64) { if !settings.has(key) { settings.set(key, .Float(value)) } }
+
+/// `compile_policy`: readable declarations, inherited or explicitly versioned.
+pub fn compile_policy(declaration: json.Json, previous: Option<view json.Json>, core: bool, profile: json.Json) -> Option<json.Json> fails { versioning.Error } {
+    let previous: Option<view json.Json> = if previous is .Some(p) && !p.is_null() { .Some(p) } else { .None }
+    if declaration.is_null() {
+        let .Some(previous) = previous else { return .None }
+        if core {
+            let first: view json.Json = match seq.first(versioning.need(previous, "checks")?.items()) { .Some(v) => v, .None => fail versioning.Error.value("list index out of range") }
+            if !json.same(versioning.need(first, "settings")?.at("validation_profile"), profile) {
+                fail versioning.Error.value("Changing the validation profile needs an explicit checks file with actor and rationale.")
+            }
+        }
+        return .Some(changes_core.contract.validate(previous, .Some("target_policy"))?)
+    }
+    if (!declaration.is_obj()
+        || seq.any(declaration.entries(), { pair => !(match pair.0 { "schema_version" | "checks" | "actor" | "rationale" => true, _ => false }) })) {
+        fail versioning.Error.value("Checks must be an object with schema_version, checks, and optional actor/rationale.")
+    }
+    if !seq.is(declaration.at("schema_version").int(), 1) { fail versioning.Error.value("Unsupported requirements schema_version; use 1.") }
+    let rows = declaration.at("checks")
+    if !(rows is .Arr(_)) || rows.items().len() > 100 { fail versioning.Error.value("checks must be an array of at most 100 declarations.") }
+    let specs: Vec<json.Json> = []
+    if core {
+        for name in ["execution", "written_geometry"] {
+            specs.push(json.obj([
+                ("check_id", .Str(name.clone())),
+                ("definition_version", .Int(1)),
+                ("settings", json.obj([("kind", .Str(name.clone())), ("validation_profile", profile.clone())])),
+                ("require_completion", .Bool(true)),
+                ("blocks_on_failure", .Bool(true)),
+            ]))
+        }
+    }
+    for row in rows.items() {
+        if !row.is_obj() { fail versioning.Error.value("Each check must be an object.") }
+        let id: view str = row.at("check_id").str() ?? ""
+        if !id_ok(id) || core_id(id) {
+            fail versioning.Error.value("Use a unique check_id (letters, digits, hyphens, underscores); core IDs are reserved.")
+        }
+        let .Some(kind) = row.at("kind").str() else { fail versioning.Error.value("kind must be a string naming a supported check.") }
+        let allowed = known_fields(kind)
+        let fine = if allowed is .Some(names) {
+            seq.all(row.entries(), { pair => pair.0 == "check_id" || pair.0 == "kind" || pair.0 == "required"
+                || seq.any(std.text.split_views(names, " "), { n => n == pair.0 }) })
+        } else { false }
+        if !fine {
+            fail versioning.Error.value("Unknown check kind or fields; use the documented requirements schema.")
+        }
+        let required = match row.get("required") {
+            .None => true
+            .Some(.Bool(b)) => b
+            _ => fail versioning.Error.value("required must be a boolean.")
+        }
+        let settings = row.clone()
+        let _ = settings.remove("check_id")
+        let _ = settings.remove("required")
+        let cylinders = kind == "cylinders" || kind == "preserve_cylinders" || kind == "positioned_cylinders"
+        if kind == "dimension" || cylinders {
+            if (!(match row.at("axis").str() { .Some("x") | .Some("y") | .Some("z") => true, _ => false })) { fail versioning.Error.value("axis must be x, y, or z in the assembly frame.") }
+            set_default(mut settings, "tolerance_mm", 0.1)
+            let _ = positive(settings.at("tolerance_mm"), "tolerance_mm")?
+        }
+        if kind == "dimension" { let _ = positive(row.at("expected_mm"), "expected_mm")? } else if cylinders { let _ = positive(row.at("diameter_mm"), "diameter_mm")? }
+        if kind == "positioned_cylinders" {
+            settings.set("positions_mm", validate_positions(row.at("positions_mm"), "positions_mm")?)
+            set_default(mut settings, "position_tolerance_mm", 0.1)
+            let _ = positive(settings.at("position_tolerance_mm"), "position_tolerance_mm")?
+        }
+        if (kind == "cylinders" && !(if row.at("count").int() is .Some(c) { c >= 0 && c <= 200 } else { false })) { fail versioning.Error.value("count must be an integer between 0 and 200.") }
+        if kind == "preserve_cylinders" && !is_revision(versioning.py_str(row.at("baseline_revision_id"))) {
+            fail versioning.Error.value("baseline_revision_id must identify a retained geometry revision.")
+        }
+        if kind == "keepout" || kind == "material" {
+            let limits = normalize_box(row.at("box_mm"))?
+            settings.set("box_mm", json.arr(limits))
+            if kind == "keepout" {
+                set_default(mut settings, "max_volume_mm3", 0.0)
+                let _ = number(settings.at("max_volume_mm3"), "max_volume_mm3", 0.0, "0")?
+            } else { let _ = positive(row.at("min_volume_mm3"), "min_volume_mm3")? }
+        }
+        if (kind == "external" && (if row.at("validator").str() is .Some(s) { s.trim_view().is_empty() } else { true })) {
+            fail versioning.Error.value("external checks need a validator name; unavailable adapters never pass.")
+        }
+        specs.push(json.obj([
+            ("check_id", .Str(id.to_owned())),
+            ("definition_version", .Int(1)),
+            ("settings", settings),
+            ("require_completion", .Bool(required)),
+            ("blocks_on_failure", .Bool(required)),
+        ]))
+    }
+    let ids: Vec<str> = [found.to_owned() for s in specs if s.at("check_id").str() is .Some(found)]
+    if ({
+        let found = false
+        for i in (0..ids.len()) {
+            if text.among(ids[i], ids[..i]) {
+                found = true
+                break
+            }
+        }
+        found
+    }) { fail versioning.Error.value("check_id values must be unique.") }
+    let version: i64 = 1
+    let successor: Option<(view json.Json, json.Json, json.Json)> = .None
+    if previous is .Some(previous) {
+        if json.same(.Arr(specs.clone()), versioning.need(previous, "checks")?) { return .Some(changes_core.contract.validate(previous, .Some("target_policy"))?) }
+        if !declaration.at("actor").truthy() || !declaration.at("rationale").truthy() {
+            fail versioning.Error.value("A policy change requires actor and rationale; requirements cannot silently disappear.")
+        }
+        version = match (if versioning.need(previous, "version")?.int() is .Some(v) { num.checked_add(v, 1) } else { Option<i64>.None }) { .Some(v) => v, .None => fail versioning.Error.value("policy version must be an integer") }
+        successor = .Some((seq.lent(previous), declaration.at("actor").to_owned(), declaration.at("rationale").to_owned()))
+    }
+    .Some(changes_core.contract.make_policy("cad", "cad-requirements", version, specs, successor)?)
+}
+
+pub fn probe_boxes(policy: json.Json) -> Vec<json.Json> {
+    {
+        let out: Vec<json.Json> = []
+        for s in policy.at("checks").items() {
+            if match s.at("settings").at("kind").str() { .Some("keepout") | .Some("material") => true, _ => false } { out.push(s.at("settings").at("box_mm").to_owned()) }
+        }
+        out
+    }
+}
+
+priv fn floats(value: json.Json) -> Vec<f64> fails { versioning.Error } {
+    seq.all_ok([v.num().ok_or(versioning.Error.value("expected a number")) for v in value.items()])?
+}
+
+priv fn selected(measured: json.Json, settings: json.Json, diameter: bool) -> Vec<json.Json> fails { versioning.Error } {
+    let axis: u64 = match versioning.need(settings, "axis")?.str() {
+        .Some("x") => 0
+        .Some("y") => 1
+        .Some("z") => 2
+        _ => fail versioning.Error.value("substring not found")
+    }
+    let out: Vec<json.Json> = []
+    for cylinder in versioning.need(measured, "cylinders")?.items() {
+        let direction = floats(versioning.need(cylinder, "direction")?)?
+        if direction.len() <= axis { fail versioning.Error.value("list index out of range") }
+        if direction[axis].abs() < 1.0 - 1.0e-10 { continue }
+        if diameter {
+            let d = plain_number(versioning.need(cylinder, "diameter_mm")?, "diameter_mm")?
+            let want = plain_number(versioning.need(settings, "diameter_mm")?, "diameter_mm")?
+            let tolerance = plain_number(versioning.need(settings, "tolerance_mm")?, "tolerance_mm")?
+            if (d - want).abs() > tolerance + 1.0e-9 { continue }
+        }
+        out.push(cylinder.clone())
+    }
+    out
+}
+
+priv fn distance(a: [f64], b: [f64]) -> f64 {
+    {
+        let sum = 0.0
+        for i in 0..std.num.min(a.len(), b.len()) { sum = sum + (a[i] - b[i]) * (a[i] - b[i]) }
+        sum
+    }.sqrt()
+}
+
+priv fn augment(costs: [Vec<f64>], limit: f64, i: u64, mut seen: Vec<bool>, mut assigned: Vec<Option<u64>>) -> bool {
+    for j in 0..costs[i].len() {
+        if costs[i][j] > limit || seen[j] { continue }
+        seen[j] = true
+        let free = match assigned[j] {
+            .None => true
+            .Some(other) => augment(costs, limit, other, mut seen, mut assigned)
+        }
+        if free {
+            assigned[j] = .Some(i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn matching(costs: [Vec<f64>], limit: f64, columns: u64) -> Option<Vec<Option<u64>>> {
+    let assigned = Vec.filled(columns, Option<u64>.None)
+    for i in 0..costs.len() {
+        if !augment(costs, limit, i, mut Vec.filled(columns, false), mut assigned) { return .None }
+    }
+    .Some(assigned)
+}
+
+/// One assignment that meets the center and diameter tolerances together.
+priv fn displacement(before: [json.Json], after: [json.Json]) -> (f64, f64) fails { versioning.Error } {
+    let distances: Vec<Vec<f64>> = []
+    let diameters: Vec<Vec<f64>> = []
+    for a in before {
+        let center = floats(versioning.need(a, "center_mm")?)?
+        let size = plain_number(versioning.need(a, "diameter_mm")?, "diameter_mm")?
+        let d: Vec<f64> = []
+        let r: Vec<f64> = []
+        for b in after {
+            d.push(distance(center, floats(versioning.need(b, "center_mm")?)?))
+            r.push((size - plain_number(versioning.need(b, "diameter_mm")?, "diameter_mm")?).abs())
+        }
+        distances.push(d)
+        diameters.push(r)
+    }
+    let costs = {
+        let rows: Vec<Vec<f64>> = []
+        for i in 0..std.num.min(distances.len(), diameters.len()) {
+            rows.push({
+                let out: Vec<f64> = []
+                for j in 0..std.num.min(distances[i].len(), diameters[i].len()) { out.push(distances[i][j].max(diameters[i][j])) }
+                out
+            })
+        }
+        rows
+    }
+    let choices: Vec<f64> = []
+    for row in costs { for v in row { if !seq.contains(choices, v) { choices.push(v) } } }
+    choices.sort_by { a, b => seq.order(a, b) }
+    let (low, high): (u64, u64) = (0, choices.len() - 1)
+    while low < high {
+        let middle = (low + high) / 2
+        if matching(costs, choices[middle], after.len()).is_some() { high = middle } else { low = middle + 1 }
+    }
+    let assigned = match matching(costs, choices[low], after.len()) { .Some(v) => v, .None => fail versioning.Error.value("no assignment") }
+    let (most, widest): (f64, f64) = (0.0, 0.0)
+    for j in 0..assigned.len() {
+        if assigned[j] is .Some(i) {
+            most = most.max(distances[i][j])
+            widest = widest.max(diameters[i][j])
+        }
+    }
+    (most, widest)
+}
+
+priv fn largest(values: [f64]) -> json.Json {
+    let out: Option<f64> = .None
+    for v in values { if (if out is .Some(o) { v > o } else { true }) { out = .Some(v) } }
+    json.of(out)
+}
+
+priv fn face_indices(rows: [json.Json]) -> json.Json {
+    let out: Vec<i64> = []
+    for row in rows { for i in row.at("face_indices").items() { if i.int() is .Some(v) { out.push(v) } } }
+    out.sort()
+    json.arr(out)
+}
+
+priv fn planar(axis: str, center: [f64]) -> Vec<f64> fails { versioning.Error } {
+    if center.len() < 3 { fail versioning.Error.value("list index out of range") }
+    match axis {
+        "x" => [center[1], center[2]]
+        "y" => [center[0], center[2]]
+        _ => [center[0], center[1]]
+    }
+}
+
+priv fn assign_positions(costs: [Vec<f64>], tolerance: f64, i: u64, mut seen: Vec<bool>, mut assigned: Vec<Option<u64>>) -> bool {
+    for j in 0..costs[i].len() {
+        if costs[i][j] > tolerance + 1.0e-9 || seen[j] { continue }
+        seen[j] = true
+        let free = match assigned[j] {
+            .None => true
+            .Some(other) => assign_positions(costs, tolerance, other, mut seen, mut assigned)
+        }
+        if free {
+            assigned[j] = .Some(i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn positioned(cylinders: json.Json, settings: json.Json) -> (bool, json.Json) fails { versioning.Error } {
+    let axis: view str = versioning.need(settings, "axis")?.str() ?? ""
+    let index: u64 = match axis {
+        "x" => 0
+        "y" => 1
+        "z" => 2
+        _ => fail versioning.Error.value("axis must be x, y, or z (optionally prefixed with '+').")
+    }
+    let diameter = plain_number(versioning.need(settings, "diameter_mm")?, "diameter_mm")?
+    let diameter_tolerance = plain_number(versioning.need(settings, "tolerance_mm")?, "tolerance_mm")?
+    let positions = validate_positions(versioning.need(settings, "positions_mm")?, "positions_mm")?
+    let tolerance = plain_number(versioning.need(settings, "position_tolerance_mm")?, "position_tolerance_mm")?
+    let candidates: Vec<json.Json> = []
+    for cylinder in cylinders.items() {
+        let direction: Vec<f64> = if cylinder.at("direction").truthy() { floats(cylinder.at("direction"))? } else { [0.0, 0.0, 0.0] }
+        if direction.len() <= index { fail versioning.Error.value("list index out of range") }
+        if direction[index].abs() < 1.0 - 1.0e-10 { continue }
+        let size = plain_number(versioning.need(cylinder, "diameter_mm")?, "diameter_mm")?
+        if (size - diameter).abs() > diameter_tolerance + 1.0e-9 { continue }
+        candidates.push(json.obj([
+            ("diameter_mm", .Float(size)),
+            ("position_mm", json.arr(planar(axis, floats(versioning.need(cylinder, "center_mm")?)?)?)),
+            ("face_indices", .Arr(cylinder.at("face_indices").items().to_vec())),
+        ]))
+    }
+    if candidates.len() > 200 {
+        fail versioning.Error.value(
+            "Positioned-cylinder check matched more than 200 measured cylinders; narrow the diameter or axis.",
+        )
+    }
+    let costs: Vec<Vec<f64>> = []
+    for position in positions.items() {
+        let want = floats(position)?
+        let row: Vec<f64> = []
+        for c in candidates {
+            let have = floats(c.at("position_mm"))?
+            row.push((want[0] - have[0]).hypot(want[1] - have[1]))
+        }
+        costs.push(row)
+    }
+    let assigned = Vec.filled(candidates.len(), Option<u64>.None)
+    for i in 0..costs.len() {
+        let _ = assign_positions(costs, tolerance, i, mut Vec.filled(candidates.len(), false), mut assigned)
+    }
+    let (matches, missing): (Vec<json.Json>, Vec<json.Json>) = ([], [])
+    let (matched, errors, nearest): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    let i: u64 = 0
+    for position in positions.items() {
+        let near = positioned_smallest(costs[i])
+        if near is .Some(n) { nearest.push(n) }
+        match (seq.position(assigned, { a => seq.is(a, i) })) {
+            .None => {
+                missing.push(position.clone())
+                if near is .Some(n) { errors.push(n) }
+                matches.push(json.obj([
+                    ("expected_mm", position.clone()),
+                    ("measured_mm", json.Json.Null),
+                    ("error_mm", json.Json.Null),
+                    ("nearest_error_mm", json.of(near)),
+                ]))
+            }
+            .Some(j) => {
+                let error = costs[i][j]
+                matched.push(error)
+                errors.push(error)
+                matches.push(json.obj([
+                    ("expected_mm", position.clone()),
+                    ("measured_mm", candidates[j].at("position_mm").to_owned()),
+                    ("error_mm", .Float(error)),
+                    ("nearest_error_mm", json.of(near)),
+                    ("diameter_mm", candidates[j].at("diameter_mm").to_owned()),
+                    ("face_indices", candidates[j].at("face_indices").to_owned()),
+                ]))
+            }
+        }
+        i += 1
+    }
+    let extra: Vec<json.Json> = [candidates[j].clone() for j in (0..candidates.len()) if assigned[j].is_none()]
+    let passed = missing.is_empty() && extra.is_empty() && candidates.len() == positions.items().len() && !matched.is_empty()
+        && seq.all(matched, { e => e <= tolerance + 1.0e-9 })
+    let observed = json.obj([
+        ("expected_count", .Int(positions.items().len().to_i64())),
+        ("measured_count", .Int(candidates.len().to_i64())),
+        ("axis", .Str(axis.to_owned())),
+        ("positions_mm", positions.clone()),
+        ("diameter_mm", .Float(diameter)),
+        ("diameter_tolerance_mm", .Float(diameter_tolerance)),
+        ("position_tolerance_mm", .Float(tolerance)),
+        ("matches", .Arr(matches)),
+        ("missing_positions_mm", .Arr(missing)),
+        ("extra_cylinders", .Arr(extra)),
+        ("max_position_error_mm", largest(errors)),
+        ("max_nearest_position_error_mm", largest(nearest)),
+        ("max_matched_position_error_mm", largest(matched)),
+        ("affected_face_indices", face_indices(candidates)),
+        ("units", .Str("mm")),
+        ("coordinate_frame", .Str("assembly")),
+    ])
+    (passed, observed)
+}
+
+priv fn positioned_smallest(row: Vec<f64>) -> Option<f64> {
+    {
+        let m = .None
+        for v in row { m = .Some(match m { .Some(m) => if v < m { v } else { m }, .None => v }) }
+        m
+    }
+}
+
+priv fn probe(rows: json.Json, kind: str, box_mm: json.Json, threshold: json.Json) -> (bool, json.Json) fails { versioning.Error } {
+    let limits = normalize_box(box_mm)?
+    let shown = json.arr(limits.clone()).dumps()
+    let row: Option<view json.Json> = .None
+    for r in rows.items() {
+        let have = floats(versioning.need(r, "box_mm")?)?
+        if have == limits { row = .Some(r) }
+    }
+    let .Some(row) = row else { fail versioning.Error.value("Material probe evidence is unavailable for box ${shown}.") }
+    if row.has("error") {
+        let detail = if row.at("error").truthy() { versioning.py_str(row.at("error")) } else { "unknown probe failure" }
+        fail versioning.Error.value("Material probe failed for box ${shown}: ${detail}.")
+    }
+    if !row.has("volume_mm3") { fail versioning.Error.value("Material probe evidence is incomplete for box ${shown}.") }
+    let volume = match row.at("volume_mm3").num() {
+        .Some(v) => if v.is_finite() { v } else {
+            fail versioning.Error.value("Material probe measured a non-finite volume for box ${shown}.")
+        }
+        .None => fail versioning.Error.value("could not convert to float")
+    }
+    let threshold = plain_number(threshold, "threshold")?
+    let passed = if kind == "keepout" { volume <= threshold + 1.0e-9 } else { volume >= threshold - 1.0e-9 }
+    let observed = json.obj([
+        ("kind", .Str(text.copy(kind))),
+        ("box_mm", json.arr(limits)),
+        ("volume_mm3", .Float(volume)),
+        ("units", .Str("mm3")),
+        ("coordinate_frame", .Str("assembly")),
+    ])
+    observed.set(if kind == "keepout" { "max_volume_mm3" } else { "min_volume_mm3" }, .Float(threshold))
+    (passed, observed)
+}
+
+/// The observed values and the state of one declared check.
+priv fn measure(spec: json.Json, measurements: json.Json, baselines: [(str, json.Json)]) -> (str, json.Json) fails { versioning.Error } {
+    let settings = versioning.need(spec, "settings")?
+    let kind: view str = versioning.need(settings, "kind")?.str() ?? ""
+    let tolerance = settings.at("tolerance_mm")
+    let slack = tolerance.num() ?? 0.0
+    match kind {
+        "dimension" => {
+            let axis: view str = versioning.need(settings, "axis")?.str() ?? ""
+            let value = versioning.need(versioning.need(measurements, "dimensions")?, axis)?
+            let measured = plain_number(value, "measured dimension")?
+            let expected = plain_number(versioning.need(settings, "expected_mm")?, "expected_mm")?
+            let observed = json.obj([
+                ("expected_mm", settings.at("expected_mm").to_owned()),
+                ("measured_mm", value.to_owned()),
+                ("tolerance_mm", tolerance.to_owned()),
+                ("units", .Str("mm")),
+                ("coordinate_frame", .Str("assembly")),
+            ])
+            (if (measured - expected).abs() <= slack + 1.0e-9 { "pass" } else { "fail" }, observed)
+        }
+        "cylinders" | "preserve_cylinders" => {
+            let found = selected(measurements, settings, true)?
+            if found.len() > 200 {
+                fail versioning.Error.value("Selected cylinder budget exceeded (200); narrow the requirement.")
+            }
+            let observed = json.obj([
+                ("cylinders", .Arr(selected(measurements, settings, false)?)),
+                ("matched_count", .Int(found.len().to_i64())),
+                ("tolerance_mm", tolerance.to_owned()),
+                ("units", .Str("mm")),
+                ("coordinate_frame", .Str("assembly")),
+                ("affected_face_indices", face_indices(found)),
+            ])
+            if kind == "cylinders" {
+                observed.set("expected_diameter_mm", versioning.need(settings, "diameter_mm")?.to_owned())
+                observed.set("expected_count", versioning.need(settings, "count")?.to_owned())
+                (
+                    if json.same(.Int(found.len().to_i64()), settings.at("count")) { "pass" } else { "fail" },
+                    observed,
+                )
+            } else {
+                let id: view str = versioning.need(spec, "check_id")?.str() ?? ""
+                let baseline: view json.Json = match seq.find(baselines, { pair => pair.0 == id }) {
+                    .Some(pair) => pair.1
+                    .None => fail versioning.Error.value("Pinned preservation baseline is unavailable.")
+                }
+                let before = selected(baseline, settings, true)?
+                if before.is_empty() || before.len() > 200 {
+                    fail versioning.Error.value("Baseline must identify 1..200 cylinders; inspect the requirement.")
+                }
+                let change: Option<(f64, f64)> = if before.len() == found.len() { .Some(displacement(before, found)?) } else { .None }
+                observed.set("baseline_revision_id", versioning.need(settings, "baseline_revision_id")?.to_owned())
+                observed.set("baseline_cylinders", .Arr(before))
+                observed.set("expected_displacement_mm", .Int(0))
+                observed.set("max_displacement_mm", json.of(if change is .Some(c) { .Some(c.0) } else { .None }))
+                observed.set("max_diameter_change_mm", json.of(if change is .Some(c) { .Some(c.1) } else { .None }))
+                let kept = if change is .Some(c) { c.0.max(c.1) <= slack + 1.0e-9 } else { false }
+                (if kept { "pass" } else { "fail" }, observed)
+            }
+        }
+        "positioned_cylinders" => {
+            let (passed, observed) = positioned(versioning.need(measurements, "cylinders")?, settings)?
+            observed.set("tolerance_mm", tolerance.to_owned())
+            (if passed { "pass" } else { "fail" }, observed)
+        }
+        "keepout" | "material" => {
+            let threshold = versioning.need(settings, if kind == "keepout" { "max_volume_mm3" } else { "min_volume_mm3" })?
+            let (passed, observed) = probe(measurements.at("material_volumes"), kind, versioning.need(settings, "box_mm")?, threshold)?
+            (if passed { "pass" } else { "fail" }, observed)
+        }
+        _ => fail versioning.Error.value("Unsupported check kind '${kind}'.")
+    }
+}
+
+/// `evaluate_checks`: every declared result. Missing evidence is never a measured failure.
+pub fn evaluate(candidate: json.Json, policy: json.Json, measurements: Option<view json.Json>, baselines: [(str, json.Json)], reason: Option<view str>) -> Vec<json.Json> fails { versioning.Error } {
+    let results: Vec<json.Json> = []
+    for spec in versioning.need(policy, "checks")?.items() {
+        let id: view str = versioning.need(spec, "check_id")?.str() ?? ""
+        if core_id(id) { continue }
+        let settings = versioning.need(spec, "settings")?
+        let state = "unavailable"
+        let observed = json.obj([("reason", .Str((reason ?? "Measurement evidence unavailable.").to_owned()))])
+        let evidence = {
+            let out: Vec<json.Json> = []
+            for a in versioning.need(candidate, "inputs")?.items() {
+                if !text.is(a.at("role").str(), "source") {
+                    out.push(json.obj([("artifact", a.at("path").to_owned()), ("sha256", a.at("sha256").to_owned())]))
+                }
+            }
+            out
+        }
+        if text.is(settings.at("kind").str(), "external") {
+            observed = json.obj([
+                ("reason", .Str((reason ?? "Validator adapter is not installed.").to_owned())),
+                ("validator", versioning.need(settings, "validator")?.to_owned()),
+            ])
+        } else if measurements is .Some(measurements) {
+            match (try measure(spec, measurements, baselines)) {
+                .Ok((s, o)) => {
+                    state = s
+                    observed = o
+                }
+                .Err(e) => { observed = json.obj([("reason", .Str(e.message))]) }
+            }
+        }
+        let action = json.obj([
+            (
+                "action",
+                .Str((if state == "pass" { "inspect" } else if state == "fail" { "repair" } else { "supply_evidence" })),
+            ),
+            ("check_id", .Str(id.to_owned())),
+            ("revision_id", versioning.need(candidate, "revision_id")?.to_owned()),
+            ("more_at", .Str("agentcad docs check-spec")),
+        ])
+        results.push(changes_core.contract.make_check_result(candidate, policy, id.to_owned(), state, observed, evidence, [action])?)
+    }
+    results
+}

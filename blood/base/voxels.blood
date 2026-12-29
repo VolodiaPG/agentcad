@@ -1,0 +1,67 @@
+namespace voxels
+
+/// A part of the space that two models take up.
+@derive(Copy)
+pub enum Region { Reference, Candidate, Shared, ReferenceOnly, CandidateOnly, Union }
+
+/// Whether a cell belongs to a region. A cell is 1 where only the reference is, 2 where only the candidate is, and 3
+/// where both are.
+pub fn Region.has(part: Region, cell: u8) -> bool {
+    match part {
+        .Reference => cell == 1 || cell == 3,
+        .Candidate => cell == 2 || cell == 3,
+        .Shared => cell == 3,
+        .ReferenceOnly => cell == 1,
+        .CandidateOnly => cell == 2,
+        .Union => cell >= 1 && cell <= 3,
+    }
+}
+
+/// The cells of a grid, by rows along x, then y, then z.
+pub struct Grid {
+    priv cells: Vec<u8>,
+    priv nx: u64,
+    priv ny: u64,
+    priv nz: u64,
+}
+
+/// None if there are no cells, or not as many as a grid of that size has.
+pub fn Grid.new(move cells: Vec<u8>, nx: u64, ny: u64, nz: u64) -> Option<Grid> {
+    let count = cells.len()
+    if count == 0 || nx == 0 || ny == 0 || nz == 0 { return .None }
+    if nx > count || ny > count / nx || nz > count / nx / ny || nx * ny * nz != count { return .None }
+    .Some(Grid { cells, nx, ny, nz })
+}
+
+/// How many cells a region has.
+pub fn Grid.count(grid: Grid, part: Region) -> u64 {
+    let found: u64 = 0
+    for cell in grid.cells { if part.has(cell) { found += 1 } }
+    found
+}
+
+/// How many cells of a region have a side that they don't share with another cell of it.
+pub fn Grid.surface(grid: Grid, part: Region) -> u64 {
+    let found: u64 = 0
+    let at: u64 = 0
+    for z in 0..grid.nz {
+        for y in 0..grid.ny {
+            for x in 0..grid.nx {
+                if part.has(grid.cells[at]) && !grid.is_enclosed(part, at, x, y, z) { found += 1 }
+                at += 1
+            }
+        }
+    }
+    found
+}
+
+/// Whether the region has all six cells beside one.
+priv fn Grid.is_enclosed(grid: Grid, part: Region, at: u64, x: u64, y: u64, z: u64) -> bool {
+    let layer = grid.nx * grid.ny
+    x > 0 && part.has(grid.cells[at - 1])
+        && x + 1 < grid.nx && part.has(grid.cells[at + 1])
+        && y > 0 && part.has(grid.cells[at - grid.nx])
+        && y + 1 < grid.ny && part.has(grid.cells[at + grid.nx])
+        && z > 0 && part.has(grid.cells[at - layer])
+        && z + 1 < grid.nz && part.has(grid.cells[at + layer])
+}

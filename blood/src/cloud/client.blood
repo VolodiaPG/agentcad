@@ -1,0 +1,1097 @@
+// cloud.py: the hosted CAD API, shared by the CLI and the MCP server.
+namespace cloud.client
+
+pub const VERSION: str = "0.8.5"
+
+priv const JSON_LIMIT: u64 = 8 * 1024 * 1024
+
+priv const SCRIPT_LIMIT: u64 = 256 * 1024
+
+priv const IMPORT_LIMIT: u64 = 20 * 1024 * 1024
+
+priv const STEP_LIMIT: u64 = 150 * 1024 * 1024
+
+priv const MESH_LIMIT: u64 = 32 * 1024 * 1024
+
+pub fn agent() -> str { "agentcad-native/${VERSION}" }
+
+/// `json.loads(bytes)`, without the UTF-16 and UTF-32 that no service sends.
+pub fn loads(raw: [u8]) -> Option<json.Json> {
+    let text_ = text.utf8(raw)?
+    let text_: view str = text.strip_prefix(text_, "\u{feff}") ?? text_
+    json.parse(text_).ok()
+}
+
+pub struct Error {
+    reason: str,
+    message: str,
+    details: Vec<(str, json.Json)>,
+}
+
+pub fn fail_(reason: str, message: str) -> Error { Error { reason: text.copy(reason), message: text.copy(message), details: [] } }
+
+priv fn Error.detail(mut error: Error, key: str, move value: json.Json) {
+    for item in mut error.details {
+        if item.0 == key {
+            item.1 = value
+            return
+        }
+    }
+    error.details.push((text.copy(key), value))
+}
+
+priv fn Error.http_status(error: Error) -> Option<i64> {
+    if (seq.find(error.details, { pair => pair.0 == "http_status" })) is .Some(pair) { pair.1.int() } else { .None }
+}
+
+pub fn Error.payload(this: Error, operation: str) -> json.Json {
+    let result = json.obj([
+        ("command", .Str("cloud")),
+        ("mode", .Str("cloud")),
+        ("operation", .Str(text.copy(operation))),
+        ("status", .Str("error")),
+        ("reason", .Str(this.reason.clone())),
+        ("message", .Str(this.message.clone())),
+    ])
+    for (key, value) in this.details { result.set(key, value.clone()) }
+    result.set("more_at", .Str("agentcad docs cloud"))
+    result
+}
+
+priv fn prefixed(value: json.Json, prefix: str) -> Option<str> {
+    let text_ = value.str()?
+    let rest = text.strip_prefix(text.strip_prefix(text_, prefix)?, "_")?
+    if cloud.python.is_hex(rest, 24) { .Some(text_.to_owned()) } else { .None }
+}
+
+priv fn id(value: json.Json, prefix: str) -> str fails { Error } {
+    match prefixed(value, prefix) { .Some(v) => v, .None => fail fail_("invalid_reference", "Use the returned ${prefix} ID, not a local path.") }
+}
+
+priv fn version_number(value: json.Json) -> i64 fails { Error } {
+    match value {
+        .Int(v) if v >= 1 => v
+        _ => fail fail_("invalid_version", "Version must be a positive integer.")
+    }
+}
+
+priv fn revision_id(value: str) -> bool {
+    if text.strip_prefix(value, "r_") is .Some(r) { cloud.python.is_hex(r, 32) } else { false }
+}
+
+priv fn retry_key_ok(key: str) -> bool { cloud.python.made_of(key, "._:-", 1, 128) }
+
+priv fn label_ok(label: str) -> bool {
+    let n = label.len()
+    n >= 1 && n <= 64 && text.starts_char(label, { c => text.is_ascii_alpha(c) }) && !label.ends_with(" ") && {
+        let whole = true
+        for c in label.chars() {
+            if !(text.is_ascii_alnum(c) || c == ' ' || c == '_' || c == '-') {
+                whole = false
+                break
+            }
+        }
+        whole
+    }
+}
+
+/// `(?:0|[1-9]\d{0,more})(?:\.\d{1,places})?`, as a count of the smallest unit.
+priv fn amount(text_: str, whole_digits: u64, places: u64) -> Option<(u64, u64)> {
+    let (whole, part): (str, Option<str>) = match text.split_once(text_, ".") {
+        .Some((w, p)) => (w, .Some(p))
+        .None => (text.copy(text_), .None)
+    }
+    if (whole.is_empty() || whole.len() > whole_digits
+        || !seq.all(text.bytes(whole), { c => std.text.is_ascii_digit(c) })) { return .None }
+    if whole.len() > 1 && whole.starts_with("0") { return .None }
+    let part = match move part {
+        .Some(p) => {
+            if (p.is_empty() || p.len() > places || !seq.all(text.bytes(p), { c => std.text.is_ascii_digit(c) })) { return .None }
+            p
+        }
+        .None => ""
+    }
+    let scaled: u64 = 0
+    for c in text.bytes(part) { scaled = scaled * 10 + (c - '0').to_u64() }
+    for _ in part.len()..places { scaled *= 10 }
+    let whole_value = text.u64(whole)?
+    .Some((whole_value, scaled))
+}
+
+priv fn cents(value: json.Json) -> Option<u64> {
+    let (w, p): (u64, u64) = amount(value.str()?, 4, 2)?
+    .Some(w * 100 + p)
+}
+
+priv fn statement_cursor(text_: str) -> bool {
+    // dddd-dd-ddTdd:dd:dd.ddddddZ|name
+    let pattern = "0000-00-00T00:00:00.000000Z|"
+    let b = text.bytes(text_)
+    if b.len() <= pattern.len() { return false }
+    let i: u64 = 0
+    for want in text.bytes(pattern) {
+        if want == '0' { if !std.text.is_ascii_digit(b[i]) { return false } } else if b[i] != want { return false }
+        i += 1
+    }
+    cloud.python.made_of(text_[pattern.len()..], "_.:-", 1, 128)
+}
+
+priv fn activity_cursor(text_: str) -> bool {
+    let b = text.bytes(text_)
+    if b.len() != 20 + 5 + 24 + 5 || !std.text.is_ascii(text_) { return false }
+    {
+        let whole = true
+        for c in b[..20] {
+            if !std.text.is_ascii_digit(c) {
+                whole = false
+                break
+            }
+        }
+        whole
+    } && text_[20..25] == "_job_" && cloud.python.is_hex(text_[25..49], 24) && text_[49..] == ".json"
+}
+
+/// `_local_path`.
+priv fn local_path(value: str, cwd: Option<view str>) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if value.is_empty() || value.contains("\u{0}") { fail fail_("invalid_file", "Supply an explicit local file path.") }
+    let base_ = match cwd {
+        .Some(c) if !c.is_empty() => paths.resolve(cloud.account.expand(c)).clone()
+        _ => paths.cwd().clone()
+    }
+    if !files.is_dir(base_) { fail fail_("invalid_directory", "cwd must name an existing directory.") }
+    let path = cloud.account.expand(value)
+    if path.starts_with("/") { path } else if path == "." { base_ } else { cloud.account.pathlib("${base_}/${path}") }
+}
+
+priv fn file_name(path: str) -> view str from { path } { text.last_part(path, "/") ?? path }
+
+/// `_input`: the name and the bytes of an explicit local file.
+priv fn input(value: str, limit: u64, cwd: Option<view str>, suffixes: [str]) -> (str, Vec<u8>) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = local_path(value, cwd)?
+    match (try files.stat(path)) {
+        .Ok(m) => if !(m.kind == .File) { fail input_missing() }
+        // ENOENT, ENOTDIR and ELOOP make `is_file` false. Others are raised.
+        .Err(e) => fail if (match files.code(e) { .Some(2) | .Some(9) | .Some(20) | .Some(62) => true, _ => false }) { input_missing() } else { input_unreadable() }
+    }
+    let name = file_name(path).to_owned()
+    if !suffixes.is_empty() {
+        let suffix = match text.rfind(name, ".") {
+            .Some(i) if i > 0 && i + 1 < name.len() => name[i..].lower()
+            _ => ""
+        }
+        if (!seq.any(suffixes, { s => s == suffix })) { fail fail_("invalid_file", "Use a file ending in ${text.join(suffixes, " or ")}.") }
+    }
+    let data = files.read_head(path, limit + 1) catch { _ => fail input_unreadable() }
+    if data.is_empty() || data.len() > limit {
+        fail fail_("invalid_file", "The file must be nonempty and no larger than ${limit} bytes.")
+    }
+    if (std.text.char_count(name) > 128 || !{
+        let whole = true
+        for c in name.chars() {
+            if !cloud.python.printable(c) {
+                whole = false
+                break
+            }
+        }
+        whole
+    } || cloud.url.hides_separator(name)) { fail fail_("invalid_file", "Use a simple filename no longer than 128 characters.") }
+    (name, data)
+}
+
+priv fn input_unreadable() -> Error { fail_("invalid_file", "The selected file could not be read.") }
+
+priv fn input_missing() -> Error { fail_("invalid_file", "The selected file is missing or is not a regular file.") }
+
+priv enum Body {
+    Nothing,
+    Json(json.Json),
+    Form { fields: Vec<(str, str)>, name: str, data: Vec<u8>, kind: str },
+}
+
+/// A form value or file name, escaped as httpx does it.
+priv fn form_name(text_: str) -> str {
+    let out = ""
+    for c in text_.chars() {
+        if c == '"' { out.push("%22") } else if c == '\\' { out.push("\\\\") } else if c < 32 && c != 27 { out.push("%${text.hex(c.to_u64(), 2, true)}") } else { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn multipart(fields: [(str, str)], name: str, data: [u8], kind: str) -> (str, Vec<u8>) needs { host.C } {
+    let boundary = cloud.http.hex(host.random(16))
+    let out: Vec<u8> = []
+    for (key, value) in fields {
+        seq.append(mut out, text.bytes("--${boundary}\r\nContent-Disposition: form-data; name=\"${key}\"\r\n\r\n"))
+        seq.append(mut out, text.bytes(value))
+        seq.append(mut out, text.bytes("\r\n"))
+    }
+    seq.append(mut out, text.bytes("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${form_name(name)}\"\r\nContent-Type: ${kind}\r\n\r\n"))
+    seq.append(mut out, data)
+    seq.append(mut out, text.bytes("\r\n--${boundary}--\r\n"))
+    ("multipart/form-data; boundary=${boundary}", out)
+}
+
+priv fn params(move items: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = ["${k}=${cloud.url.quote(v, "").replace("%20", "+")}" for (k, v) in items]
+    "?${text.join(parts, "&")}"
+}
+
+pub struct Client {
+    base: str,
+    /// What is removed from every response: the credential, or the pilot key's secret.
+    secret: str,
+    headers: Vec<(str, str)>,
+}
+
+priv fn Client.new(api_url: json.Json, key_id: Option<view str>, secret: Option<view str>, credential: Option<view json.Json>, mode: str) -> Client needs { host.C } fails { Error } {
+    let text_: view str = match api_url.str() { .Some(v) => v, .None => fail new_not_origin() }
+    let parsed = match cloud.url.split(text_) { .Some(v) => v, .None => fail new_not_origin() }
+    let host_ = parsed.hostname.clone() ?? ""
+    let local = host_ == "localhost" || cloud.url.loopback_address(host_)
+    let valid = cloud.url.plain(text_) && !host_.is_empty() && !seq.is(parsed.port, 0) && !parsed.has_username
+        && (parsed.path.is_empty() || parsed.path == "/") && parsed.query.is_empty() && parsed.fragment.is_empty() && (parsed.scheme == "https" || (parsed.scheme == "http" && local)) && cloud.url.simple_netloc(parsed.netloc)
+    if !valid { fail new_not_origin() }
+    let headers: Vec<(str, str)> = []
+    let kept: str = ""
+    match credential {
+        .Some(c) => {
+            let text_: view str = match c.str() { .Some(v) => v, .None => fail wrong_credential() }
+            if !(cloud.account.is_credential(text_) || personal_key(text_)) { fail wrong_credential() }
+            headers.push(("Authorization", "Bearer ${text_}"))
+            kept = text_.to_owned()
+        }
+        .None => {
+            let key: view str = match key_id { .Some(v) => v, .None => fail wrong_key_pair() }
+            let secret: view str = match secret { .Some(v) => v, .None => fail wrong_key_pair() }
+            let n = std.text.char_count(secret)
+            if !(prefixed(.Str(key.to_owned()), "key").is_some() && n >= 20 && n <= 128) { fail wrong_key_pair() }
+            // Python can't put other characters in a header.
+            if !std.text.is_ascii(secret) { fail wrong_key_pair() }
+            headers.push(("X-AgentCAD-Key-ID", key.to_owned()))
+            headers.push(("X-AgentCAD-Key-Secret", secret.to_owned()))
+            kept = secret.to_owned()
+        }
+    }
+    headers.push(("X-AgentCAD-Client-Mode", text.copy(mode)))
+    headers.push(("X-AgentCAD-Client-Version", VERSION.clone()))
+    headers.push(("X-AgentCAD-Client-Source", if mode == "local_mcp" { "mcp_client" } else { "cli" }))
+    headers.push(("User-Agent", agent()))
+    // httpx puts the host and the scheme in lower case, and leaves out a default port.
+    let netloc = std.text.ascii_lower_str(parsed.netloc)
+    let default = if parsed.scheme == "https" { ":443" } else { ":80" }
+    if text.strip_suffix(netloc, default) is .Some(short) { netloc = short.to_owned() }
+    Client { base: "${parsed.scheme}://${netloc}", secret: kept, headers }
+}
+
+priv fn new_not_origin() -> Error {
+    fail_(
+        "invalid_config",
+        "AGENTCAD_API_URL must be an HTTPS origin without credentials, a path, query, or fragment. HTTP is allowed only for loopback development.",
+    )
+}
+
+priv fn wrong_credential() -> Error {
+    fail_("invalid_config", "Use an API key from account settings or reconnect with agentcad account connect.")
+}
+
+priv fn wrong_key_pair() -> Error {
+    fail_("invalid_config", "Set the issued AGENTCAD_KEY_ID and AGENTCAD_KEY_SECRET in the process environment.")
+}
+
+pub fn Client.from_env(mode: str) -> Client needs { host.C, std.sys.Env, std.sys.Fs } fails { Error } {
+    let values: Vec<Option<str>> = [cloud.python.env(n) for n in ["AGENTCAD_API_URL", "AGENTCAD_KEY_ID", "AGENTCAD_KEY_SECRET"]]
+    let url_value = match from_env_as_str(values, 0) {
+        .Some(v) => json.Json.Str(v.to_owned())
+        .None => json.Json.Null
+    }
+    if cloud.python.env("AGENTCAD_API_KEY") is .Some(key) {
+        if !from_env_given(values, 0) || from_env_given(values, 1) || from_env_given(values, 2) {
+            fail fail_(
+                "invalid_config",
+                "Set AGENTCAD_API_URL and AGENTCAD_API_KEY together; unset pilot KEY_ID and KEY_SECRET when using a personal key.",
+            )
+        }
+        return Client.new(url_value, .None, .None, .Some(.Str(key)), mode)?
+    }
+    if !from_env_given(values, 1) && !from_env_given(values, 2) {
+        let saved = cloud.account.State.new().load() catch { e => fail fail_(e.reason, e.message) }
+        let credential = cloud.python.field(saved, "credential")
+        if credential.truthy() {
+            let api = cloud.python.field(saved, "api_url")
+            if cloud.python.env_set("AGENTCAD_API_URL") is .Some(v) {
+                if !text.is(api.str(), text.trim_end_matches(v, "/")) {
+                    fail fail_(
+                        "profile_origin_mismatch",
+                        "The saved connection belongs to another cloud API. Use its original API or a separate AGENTCAD_ACCOUNT_STATE profile.",
+                    )
+                }
+            }
+            return Client.new(api, .None, .None, .Some(credential), mode)?
+        }
+    }
+    if !(from_env_given(values, 0) && from_env_given(values, 1) && from_env_given(values, 2)) {
+        fail fail_(
+            "missing_config",
+            "Run agentcad account connect, approve in the browser, then agentcad account status. Existing pilot credentials can still use AGENTCAD_API_URL, AGENTCAD_KEY_ID, and AGENTCAD_KEY_SECRET.",
+        )
+    }
+    Client.new(url_value, from_env_as_str(values, 1), from_env_as_str(values, 2), .None, mode)?
+}
+
+priv fn from_env_given(values: Vec<Option<str>>, i: u64) -> bool { if values[i] is .Some(v) { !v.is_empty() } else { false } }
+
+priv fn from_env_as_str(values: Vec<Option<str>>, i: u64) -> Option<view str> { if values[i] is .Some(v) { .Some(v) } else { .None } }
+
+priv fn Client.redact_text(client: Client, text_: str) -> str { text_.replace(client.secret, "<redacted>") }
+
+pub fn Client.redact(client: Client, value: json.Json) -> json.Json {
+    match value {
+        .Str(s) => .Str(client.redact_text(s))
+        .Obj(items) => {
+            let out = json.Json.Obj([])
+            for (key, item) in items { out.set(client.redact_text(key), client.redact(item)) }
+            out
+        }
+        .Arr(items) => .Arr([client.redact(v) for v in items])
+        other => other.clone()
+    }
+}
+
+priv fn Client.send(client: Client, method: str, path: str, move extra: Vec<(str, str)>, move body: Body, timeout: f64) -> cloud.http.Response needs { host.C } fails { cloud.http.Lost } {
+    let headers = client.headers.clone()
+    headers.append_move(extra)
+    let body: Option<Vec<u8>> = match move body {
+        .Nothing => .None
+        .Json(value) => {
+            headers.push(("Content-Type", "application/json"))
+            .Some(text.to_bytes(cloud.python.body_json(value)))
+        }
+        .Form { fields, name, data, kind } => {
+            let (header, bytes) = multipart(fields, name, data, kind)
+            headers.push(("Content-Type", header))
+            .Some(bytes)
+        }
+    }
+    cloud.http.send(cloud.http.Request { method: text.copy(method), url: "${client.base}${path}", headers, body, timeout })?
+}
+
+priv fn Client.response_error(client: Client, status: i32, raw: [u8]) fails { Error } {
+    if (status >= 300 && status < 400) {
+        let error = fail_("redirect_not_allowed", "The API redirected the request. Check AGENTCAD_API_URL; credentials were not forwarded.")
+        error.detail("http_status", .Int(status.to_i64()))
+        fail error
+    }
+    if (status >= 400 && status < 600) {
+        let found = loads(raw) ?? json.Json.Null
+        let detail = found.get("detail").cloned() ?? json.Json.Str("API request rejected")
+        let reason = match detail.get("reason") { .Some(v) => cloud.python.str_of(v), .None => "http_error" }
+        let message = if detail.is_obj() {
+            match detail.get("message") { .Some(v) => cloud.python.str_of(v), .None => "API request rejected" }
+        } else { cloud.python.str_of(detail) }
+        let reason = {
+            let out = ""
+            let count: u64 = 0
+            for item in client.redact_text(reason).chars() {
+                if count == 80 { break }
+                count += 1
+                out.push_scalar(item)
+            }
+            out
+        }
+        let message = {
+            let out = ""
+            let count: u64 = 0
+            for item in client.redact_text(message).chars() {
+                if count == 500 { break }
+                count += 1
+                out.push_scalar(item)
+            }
+            out
+        }
+        let error = fail_(reason, message)
+        error.detail("http_status", .Int(status.to_i64()))
+        if status == 402 {
+            if detail.get("billing") is .Some(billing) { if billing.is_obj() { error.detail("billing", client.redact(billing)) } }
+        }
+        fail error
+    }
+}
+
+priv fn Client.request_with(this: Client, method: str, path: str, move extra: Vec<(str, str)>, move body: Body, timeout: f64) -> json.Json needs { host.C } fails { Error } {
+    let response = this.send(text.copy(method), path, extra, body, timeout) catch { _ => fail request_with_lost(method) }
+    defer cloud.http.Response.close(move response)
+    let .Some(raw) = (response.body(JSON_LIMIT) catch { _ => fail request_with_lost(method) }) else { fail fail_("response_too_large", "API JSON exceeds the 8 MiB client limit.") }
+    this.response_error(response.status, raw)?
+    match loads(raw) {
+        .Some(result) if result.is_obj() && cloud.python.finite(result) => this.redact(result)
+        _ => fail fail_("invalid_response", "The API did not return a finite JSON object.")
+    }
+}
+
+priv fn request_with_lost(method: str) -> Error {
+    fail_(
+        if method == "POST" { "request_outcome_unknown" } else { "request_failed" },
+        "The API response was not received. Retry the same submission with its idempotency key; poll the same job rather than submitting again.",
+    )
+}
+
+priv fn Client.get(client: Client, path: str) -> json.Json needs { host.C } fails { Error } { client.request_with("GET", path, [], Body.Nothing, 30.0)? }
+
+priv fn Client.post(client: Client, path: str, move value: json.Json) -> json.Json needs { host.C } fails { Error } { client.request_with("POST", path, [], .Json(value), 30.0)? }
+
+priv fn Client.topup_result(move data: json.Json, environment: str, require_link: bool) -> json.Json fails { Error } {
+    let good = cloud.python.is_(data, "status", "success") && cloud.python.is_(data, "currency", "USD")
+        && cloud.python.is_(data, "environment", environment) && prefixed(cloud.python.field(data, "top_up_id"), "tup").is_some() && (match cloud.python.field(data, "checkout_state").str() { .Some("creating") | .Some("open") | .Some("paid") | .Some("expired") => true, _ => false }) && cents(cloud.python.field(data, "amount_usd")).is_some()
+    if !good {
+        fail fail_("invalid_checkout_response", "The service did not return a verified checkout.")
+    }
+    match cloud.python.field(data, "checkout_url") {
+        .Null => if require_link { fail topup_result_unverified() }
+        .Str(link) => {
+            let parsed = match cloud.url.split(link) { .Some(v) => v, .None => fail topup_result_unverified() }
+            if parsed.scheme != "https" || parsed.netloc != "checkout.stripe.com" || parsed.username_set
+                || parsed.password_set { fail topup_result_unverified() }
+        }
+        _ => fail topup_result_unverified()
+    }
+    data
+}
+
+priv fn topup_result_unverified() -> Error { fail_("invalid_checkout_response", "The checkout link could not be verified.") }
+
+pub fn Client.billing_top_up(client: Client, amount_usd: json.Json, key: json.Json, terms: json.Json, test_mode: bool) -> json.Json needs { host.C } fails { Error } {
+    let asked = match (if cents(amount_usd) is .Some(v) && v >= 1000 && v <= 100000 { Option<u64>.Some(v) } else { Option<u64>.None }) { .Some(v) => v, .None => fail billing_top_up_invalid() }
+    let request_key: view str = match (if key.str() is .Some(k) && cloud.python.made_of(k, "_.:-", 16, 128) { Option<view str>.Some(k) } else { Option<view str>.None }) { .Some(v) => v, .None => fail billing_top_up_invalid() }
+    let version: view str = match (if terms.str() is .Some(value) && terms_length_fits(value) { Option<view str>.Some(value) } else { Option<view str>.None }) { .Some(v) => v, .None => fail billing_top_up_invalid() }
+    let environment = if test_mode { "test" } else { "live" }
+    let payload = json.obj([
+        ("amount_usd", amount_usd.clone()),
+        ("idempotency_key", .Str(request_key.to_owned())),
+        ("accepted_credit_terms_version", .Str(version.to_owned())),
+    ])
+    if test_mode { payload.set("test_mode", .Bool(true)) }
+    let outcome: Result<json.Json, Error> = match (match (try client.post("/v1/billing/top-ups", payload)) { .Ok(data) => (try Client.topup_result(data, environment, true)), .Err(e) => Result<json.Json, Error>.Err(e) }) { .Ok(data) => if seq.is(cents(cloud.python.field(data, "amount_usd")), asked) { .Ok(data) } else {
+        .Err(fail_("invalid_checkout_response", "The checkout amount does not match the reviewed amount."))
+    }, .Err(e) => .Err(e) }
+    match outcome { .Ok(v) => v, .Err(error) => fail {
+        error.detail("idempotency_key", .Str(request_key.to_owned()))
+        error.detail("test_mode", .Bool(test_mode))
+        error
+    } }
+}
+
+priv fn billing_top_up_invalid() -> Error {
+    fail_(
+        "invalid_top_up",
+        "Use a USD amount from 10 to 1000, a saved 16–128 character request key, and the reviewed credit terms version.",
+    )
+}
+
+priv fn terms_length_fits(t: str) -> bool {
+    let n = std.text.char_count(t)
+    n >= 1 && n <= 80
+}
+
+pub fn Client.billing_top_up_status(client: Client, top_up_id: json.Json, test_mode: bool) -> json.Json needs { host.C } fails { Error } {
+    let wanted = match prefixed(top_up_id, "tup") { .Some(v) => v, .None => fail fail_("invalid_top_up", "Use the top_up_id returned by checkout.") }
+    let environment = if test_mode { "test" } else { "live" }
+    let query = if test_mode { "?test_mode=true" } else { "" }
+    let data = Client.topup_result(client.get("/v1/billing/top-ups/${wanted}${query}")?, environment, false)?
+    let credited = cents(cloud.python.field(data, "credited_usd"))
+    if !text.is(cloud.python.field(data, "top_up_id").str(), wanted) || credited.is_none()
+        || cloud.python.field(data, "dispute_open").bool().is_none() {
+        fail fail_("invalid_checkout_response", "The service did not return a verified payment receipt.")
+    }
+    let credited = credited ?? 0
+    if credited > (cents(cloud.python.field(data, "amount_usd")) ?? 0)
+        || (!cloud.python.is_(data, "checkout_state", "paid") && credited != 0) {
+        fail fail_("invalid_checkout_response", "The payment receipt has inconsistent confirmation.")
+    }
+    data
+}
+
+pub fn Client.billing_prices(client: Client) -> json.Json needs { host.C } fails { Error } { client.get("/v1/billing/prices")? }
+
+pub fn Client.billing(client: Client) -> json.Json needs { host.C } fails { Error } {
+    let data = client.get("/v1/billing")?
+    let amounts: [str; 7] = [
+        "signup_credit_usd",
+        "trial_credit_usd",
+        "paid_credit_usd",
+        "reserved_credit_usd",
+        "available_credit_usd",
+        "amount_due_usd",
+        "payment_shortfall_usd",
+    ]
+    let good = cloud.python.is_(data, "status", "success") && cloud.python.is_(data, "currency", "USD")
+        && cloud.python.is_(data, "environment", "live") && cloud.python.field(data, "spending_blocked").bool().is_some() && (match cloud.python.field(data, "billing_mode").str() { .Some("trial") | .Some("prepaid") | .Some("free_preview") => true, _ => false }) && cloud.python.field(data, "payments_enabled").bool().is_some() && seq.all(amounts, { k => (if cloud.python.field(data, k).str() is .Some(v) { amount(v, 18, 12) } else { Option<(u64, u64)>.None }).is_some() })
+    if !good {
+        fail fail_(
+            "invalid_billing_response",
+            "The service did not return a verified balance. Retry the same read; no payment was started.",
+        )
+    }
+    data
+}
+
+pub fn Client.billing_statement(client: Client, limit: json.Json, before: json.Json) -> json.Json needs { host.C } fails { Error } {
+    let count = match (if limit.int() is .Some(v) && v >= 1 && v <= 100 { Option<i64>.Some(v) } else { Option<i64>.None }) { .Some(v) => v, .None => fail billing_statement_wrong() }
+    let query: Vec<(str, str)> = [("limit", "${count}")]
+    if !before.is_null() {
+        let cursor: view str = match (if before.str() is .Some(c) && statement_cursor(c) { Option<view str>.Some(c) } else { Option<view str>.None }) { .Some(v) => v, .None => fail billing_statement_wrong() }
+        query.push(("before", cursor.to_owned()))
+    }
+    let data = client.get("/v1/billing/statement${params(query)}")?
+    let entries = cloud.python.field(data, "entries")
+    let good = cloud.python.is_(data, "status", "success") && cloud.python.is_(data, "currency", "USD") && entries is .Arr(_)
+        && entries.items().len() <= count.to_u64() && (cloud.python.field(data, "next_cursor").is_null() || cloud.python.field(data, "next_cursor").str().is_some())
+    if !good {
+        fail fail_("invalid_billing_response", "The service did not return a verified statement. Retry the same read.")
+    }
+    data
+}
+
+priv fn billing_statement_wrong() -> Error {
+    fail_("invalid_billing_query", "Use a limit from 1 to 100 and the exact returned next_cursor.")
+}
+
+pub fn Client.retention(client: Client) -> json.Json needs { host.C } fails { Error } { client.get("/v1/retention")? }
+
+priv fn Client.duration(value: json.Json) fails { Error } {
+    match value {
+        .Null | .Int(3600) | .Int(86400) | .Int(604800) | .Int(2592000) => {}
+        _ => fail fail_("invalid_retention", "Use 3600, 86400, 604800, 2592000 seconds, or null for Keep.")
+    }
+}
+
+pub fn Client.retention_preview(client: Client, seconds: json.Json) -> json.Json needs { host.C } fails { Error } {
+    Client.duration(seconds)?
+    client.post("/v1/retention/preview", json.obj([("delete_after_seconds", seconds.clone())]))?
+}
+
+pub fn Client.retention_set(client: Client, seconds: json.Json, revision: json.Json, confirmation: json.Json) -> json.Json needs { host.C } fails { Error } {
+    Client.duration(seconds)?
+    if (!((if revision.int() is .Some(v) { v >= 0 } else { false })
+        && (if confirmation.str() is .Some(c) { cloud.python.is_hex(c, 64) } else { false }))) {
+        fail fail_("invalid_retention_confirmation", "Use the revision and confirmation returned by a fresh policy preview.")
+    }
+    let body = json.obj([
+        ("delete_after_seconds", seconds.clone()),
+        ("expected_revision", revision.clone()),
+        ("confirmation", confirmation.clone()),
+    ])
+    client.request_with("PUT", "/v1/retention", [], .Json(body), 30.0)?
+}
+
+pub fn Client.activity(client: Client, limit: json.Json, cursor: json.Json) -> json.Json needs { host.C } fails { Error } {
+    let count = match (if limit.int() is .Some(v) && v >= 1 && v <= 100 { Option<i64>.Some(v) } else { Option<i64>.None }) { .Some(v) => v, .None => fail activity_wrong() }
+    let query: Vec<(str, str)> = [("limit", "${count}")]
+    if !cursor.is_null() {
+        let c: view str = match (if cursor.str() is .Some(c) && activity_cursor(c) { Option<view str>.Some(c) } else { Option<view str>.None }) { .Some(v) => v, .None => fail activity_wrong() }
+        query.push(("cursor", c.to_owned()))
+    }
+    let data = client.get("/v1/activity${params(query)}")?
+    let next = cloud.python.field(data, "next_cursor").clone()
+    let items = cloud.python.field(data, "items")
+    let good = items is .Arr(_) && items.items().len() <= count.to_u64()
+        && (next.is_null() || (if next.str() is .Some(c) { activity_cursor(c) } else { false }))
+    if !good {
+        fail fail_("invalid_response", "The activity response is invalid. Retry the same request.")
+    }
+    if next.truthy() {
+        data.set("next_actions", json.arr(["agentcad cloud activity --limit ${count} --cursor ${next.str() ?? ""}"]))
+    }
+    data.set("more_at", .Str("agentcad docs cloud"))
+    data
+}
+
+priv fn activity_wrong() -> Error {
+    fail_("invalid_activity_query", "Use a limit from 1 to 100 and the returned activity cursor.")
+}
+
+priv fn Client.project_route(client: Client, project_: json.Json) -> str fails { Error } { "/v1/projects/${id(project_, "prj")?}" }
+
+priv fn Client.version_route(client: Client, project_: json.Json, version: json.Json) -> str fails { Error } {
+    let route = client.project_route(project_)?
+    "${route}/versions/${version_number(version)?}"
+}
+
+priv fn Client.submit(client: Client, path: str, kind: str, idempotency_key: json.Json, move body: Body) -> json.Json needs { host.C } fails { Error } {
+    let key = match idempotency_key {
+        .Null => cloud.http.uuid4().replace("-", "")
+        other => (match (if other.str() is .Some(k) && retry_key_ok(k) { Option<view str>.Some(k) } else { Option<view str>.None }) { .Some(v) => v, .None => fail submit_wrong_key() }).to_owned()
+    }
+    let outcome: Result<json.Json, Error> = match (try client.request_with("POST", path, [("Idempotency-Key", key.clone())], body, 30.0)) { .Ok(value) => (try checked_job(kind, path, value)), .Err(e) => .Err(e) }
+    let result = match outcome { .Ok(v) => v, .Err(error) => fail {
+        error.detail("idempotency_key", .Str(client.redact_text(key)))
+        error
+    } }
+    result.set("idempotency_key", .Str(key))
+    let action = "agentcad cloud job ${cloud.python.field(result, "project_id").str() ?? ""} ${cloud.python.field(result, "id").str() ?? ""} --wait"
+    result.set("next_actions", json.arr([action]))
+    result.set("more_at", .Str("agentcad docs cloud"))
+    result
+}
+
+priv fn submit_wrong_key() -> Error {
+    fail_("invalid_idempotency_key", "Use 1 to 128 letters, digits, or . _ : - for the retry key.")
+}
+
+priv fn checked_job(kind: str, path: str, move result: json.Json) -> json.Json fails { Error } {
+    if (!((match cloud.python.field(result, "status").str() { .Some("queued") | .Some("running") | .Some("succeeded") | .Some("failed") => true, _ => false })
+        && cloud.python.is_(result, "kind", kind))) { fail fail_("invalid_response", "The API did not return the expected cloud job.") }
+    let steps = std.text.split_views(path, "/")
+    let project_: view str = if steps.len() > 3 { steps[3] } else { "" }
+    if (prefixed(cloud.python.field(result, "id"), "job").is_none()
+        || !text.is(if prefixed(cloud.python.field(result, "project_id"), "prj") is .Some(p) { .Some(p) } else { .None }, project_)) { fail fail_("invalid_response", "The API returned an invalid project or job reference.") }
+    result
+}
+
+pub fn Client.create_project(client: Client, name: json.Json, runtime: json.Json) -> json.Json needs { host.C } fails { Error } {
+    let good = (if name.str() is .Some(n) { !n.trim_view().is_empty() && std.text.char_count(n) <= 100 } else { false })
+        && (match runtime.str() { .Some("build123d") | .Some("cadquery") => true, _ => false })
+    if !good {
+        fail fail_("invalid_project", "Supply a short project name and runtime build123d or cadquery.")
+    }
+    client.post("/v1/projects", json.obj([("name", name.clone()), ("runtime", runtime.clone())])) catch { error => fail {
+        if error.reason == "request_outcome_unknown" {
+            error.message = "Project creation may have succeeded. Check cloud_projects before creating another project."
+        }
+        error
+    } }
+}
+
+pub fn Client.projects(client: Client) -> json.Json needs { host.C } fails { Error } { client.get("/v1/projects")? }
+
+pub fn Client.project(client: Client, project_: json.Json) -> json.Json needs { host.C } fails { Error } {
+    let route = client.project_route(project_)?
+    client.get(route)?
+}
+
+pub fn Client.run(client: Client, project_: json.Json, script: json.Json, label: json.Json, cwd: json.Json, key: json.Json, export_glb: bool) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { Error } {
+    let route = client.project_route(project_)?
+    let label: view str = match (if label.str() is .Some(l) && label_ok(l) { Option<view str>.Some(l) } else { Option<view str>.None }) { .Some(v) => v, .None => fail fail_(
+        "invalid_label",
+        "Use 1 to 64 ASCII letters, digits, spaces, _ or -; start with a letter and do not end with a space.",
+    ) }
+    let (name, data) = input(script.str() ?? "", SCRIPT_LIMIT, cwd.str(), [".py"])?
+    if (text.utf8(data).is_none() || seq.any(data, { b => b == 0 })) { fail fail_("invalid_script", "The script must be UTF-8 Python source without NUL bytes.") }
+    let fields: Vec<(str, str)> = [("label", label.to_owned())]
+    if export_glb { fields.push(("export_glb", "true")) }
+    let result = client.submit("${route}/runs", "run", key, Body.Form { fields, name, data, kind: "text/x-python" })?
+    if export_glb && !seq.is(cloud.python.field(result, "export_glb").bool(), true) {
+        let used = cloud.python.field(result, "idempotency_key").to_owned()
+        let error = fail_(
+            "build_export_unconfirmed",
+            "The host did not confirm the GLB request. Preserve this job and poll it; do not submit another build. Use a matching host build for build-time GLB.",
+        )
+        error.detail("job", result)
+        error.detail("idempotency_key", used)
+        fail error
+    }
+    result
+}
+
+priv fn Client.opt_in(experimental: bool) fails { Error } {
+    if experimental {} else {
+        fail fail_("experimental_changes_required", "WIP: explicitly supply experimental_changes=true on every change call.")
+    }
+}
+
+pub fn Client.stage(client: Client, project_: json.Json, script: json.Json, label: json.Json, cwd: json.Json, key: json.Json, experimental: bool, requirements_file: json.Json) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { Error } {
+    Client.opt_in(experimental)?
+    if (!(if key.str() is .Some(k) { retry_key_ok(k) } else { false })) {
+        fail fail_("invalid_idempotency_key", "Save and supply an Idempotency-Key before submitting a staged change.")
+    }
+    let route = client.project_route(project_)?
+    let label: view str = match (if label.str() is .Some(l) && label_ok(l) { Option<view str>.Some(l) } else { Option<view str>.None }) { .Some(v) => v, .None => fail fail_("invalid_label", "Use a short run label starting with a letter and without trailing spaces.") }
+    let (name, data) = input(script.str() ?? "", SCRIPT_LIMIT, cwd.str(), [".py"])?
+    if (text.utf8(data).is_none() || seq.any(data, { b => b == 0 })) { fail fail_("invalid_script", "Supply nonempty UTF-8 Python without NUL bytes.") }
+    let fields: Vec<(str, str)> = [("label", label.to_owned()), ("experimental_changes", "true")]
+    if requirements_file.str() is .Some(file) {
+        let (_, raw): (str, Vec<u8>) = input(file, SCRIPT_LIMIT, cwd.str(), [])?
+        let requirements = match (if loads(raw) is .Some(v) && v.is_obj() && cloud.python.finite(v) { Option<json.Json>.Some(v) } else { Option<json.Json>.None }) { .Some(v) => v, .None => fail stage_wrong() }
+        let encoded = requirements.dumps()
+        if encoded.len() > SCRIPT_LIMIT { fail stage_wrong() }
+        fields.push(("requirements", encoded))
+    }
+    let result = client.submit("${route}/changes/runs", "staged_run", key, Body.Form { fields, name, data, kind: "text/x-python" })?
+    let action = "agentcad cloud job ${project_.str() ?? ""} ${cloud.python.field(result, "id").str() ?? ""} --wait --experimental-changes"
+    result.set("next_actions", json.arr([action]))
+    result
+}
+
+priv fn stage_wrong() -> Error {
+    fail_("invalid_requirements", "Requirements must be a finite JSON object no larger than 256 KiB.")
+}
+
+pub fn Client.change(client: Client, project_: json.Json, revision: json.Json, experimental: bool) -> json.Json needs { host.C } fails { Error } {
+    Client.opt_in(experimental)?
+    let wanted: view str = match (if revision.str() is .Some(r) && revision_id(r) { Option<view str>.Some(r) } else { Option<view str>.None }) { .Some(v) => v, .None => fail fail_("invalid_revision", "Use the returned retained revision ID.") }
+    let result = client.get("${client.project_route(project_)?}/changes/${wanted}?experimental_changes=true")?
+    if !(cloud.python.is_(result, "revision_id", wanted) && cloud.python.field(result, "project_id") == project_
+        && cloud.python.is_(result, "promotion_mode", "staged") && seq.is(cloud.python.field(result, "current_advanced").bool(), false)) { fail fail_("invalid_response", "The API returned a mismatched staged revision.") }
+    result
+}
+
+pub fn Client.change_download(client: Client, project_: json.Json, revision: json.Json, destination: json.Json, kind: str, cwd: json.Json, overwrite: bool, experimental: bool) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { Error } {
+    Client.opt_in(experimental)?
+    if kind != "step" && kind != "source" {
+        fail fail_("invalid_artifact", "Choose diagnostic step or saved source, with boolean overwrite.")
+    }
+    let base_ = client.project_route(project_)?
+    let wanted: view str = match (if revision.str() is .Some(r) && revision_id(r) { Option<view str>.Some(r) } else { Option<view str>.None }) { .Some(v) => v, .None => fail fail_("invalid_revision", "Use the returned retained revision ID.") }
+    let route = "${base_}/changes/${wanted}"
+    let info: Result<(json.Json, json.Json), Error> = match (try client.get("${route}/artifact-info/${kind}?experimental_changes=true")) { .Ok(value) => (try checked_artifact(project_, wanted, kind, experimental, value)), .Err(e) => .Err(e) }
+    let (artifact, experimental): (json.Json, json.Json) = match move info {
+        .Ok(x) => x
+        .Err(error) => {
+            if !seq.is(error.http_status(), 404) { fail error }
+            // Hosts of the first staged API have no artifact-only read.
+            let change = client.change(project_, revision, true)?
+            let artifact = cloud.python.field(cloud.python.field(change, "artifacts"), if kind == "step" { "geometry" } else { "source" }).to_owned()
+            (artifact, cloud.python.field(change, "experimental_changes").to_owned())
+        }
+    }
+    if !seq.is(cloud.python.field(artifact, "available").bool(), true) {
+        fail fail_(
+            "artifact_unavailable",
+            "This candidate has no available artifact of that kind; accepted geometry is never substituted.",
+        )
+    }
+    let limit = if kind == "step" { STEP_LIMIT } else { SCRIPT_LIMIT }
+    let digest: Option<view str> = if cloud.python.field(artifact, "sha256").str() is .Some(d) && cloud.python.is_hex(d, 64) { .Some(d) } else { .None }
+    let size: Option<i64> = if cloud.python.field(artifact, "size_bytes").int() is .Some(s) && s > 0 && s <= limit.to_i64() { .Some(s) } else { .None }
+    let (digest, size): (str, u64) = match (digest, size) {
+        (.Some(d), .Some(s)) => (d.to_owned(), s.to_u64())
+        _ => fail fail_("invalid_artifact", "The API returned an invalid retained artifact binding.")
+    }
+    let suffix = if kind == "step" { "geometry/output.step" } else { "source.py" }
+    let route = "${route}/artifacts/${suffix}?experimental_changes=true"
+    let result = client.fetch_artifact(route, project_, destination, kind, cwd, overwrite, limit, .Some((digest, size)))?
+    result.set("revision_id", revision.clone())
+    result.set("diagnostic", .Bool(true))
+    result.set("experimental_changes", experimental)
+    result
+}
+
+priv fn checked_artifact(project_: json.Json, wanted: str, kind: str, experimental: bool, move artifact: json.Json) -> (json.Json, json.Json) fails { Error } {
+    if !(cloud.python.field(artifact, "project_id") == project_ && cloud.python.is_(artifact, "revision_id", wanted)
+        && cloud.python.is_(artifact, "kind", kind)) { fail fail_("invalid_artifact", "The API returned mismatched artifact metadata.") }
+    let experimental = cloud.python.field(artifact, "experimental_changes").to_owned()
+    (artifact, experimental)
+}
+
+pub fn Client.import_step(client: Client, project_: json.Json, file: json.Json, cwd: json.Json, key: json.Json) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { Error } {
+    let route = client.project_route(project_)?
+    let (name, data) = input(file.str() ?? "", IMPORT_LIMIT, cwd.str(), [".step", ".stp"])?
+    client.submit("${route}/imports", "import", key, Body.Form { fields: [], name, data, kind: "model/step" })?
+}
+
+pub fn Client.measure(client: Client, project_: json.Json, version: json.Json) -> json.Json needs { host.C } fails { Error } {
+    let route = client.version_route(project_, version)?
+    client.get("${route}/measure")?
+}
+
+pub fn Client.export(client: Client, project_: json.Json, version: json.Json, formats: json.Json, key: json.Json) -> json.Json needs { host.C } fails { Error } {
+    let route = client.version_route(project_, version)?
+    let names: Vec<str> = []
+    let good = formats is .Arr(_) && formats.items().len() >= 1 && formats.items().len() <= 3
+    for item in formats.items() {
+        let name = (item.str() ?? "").to_owned()
+        if (name == "stl" || name == "obj" || name == "glb") && !text.among(name, names) { names.push(name) } else { good = false }
+    }
+    if !good {
+        fail fail_("invalid_formats", "Choose each format once from stl, obj, glb; supply a nonempty list.")
+    }
+    names.sort()
+    client.submit("${route}/exports", "export", key, .Json(json.obj([("formats", json.arr(names))])))?
+}
+
+pub fn Client.inspect(client: Client, project_: json.Json, version: json.Json, ids: bool, summary: bool, limit: json.Json, validate_only: bool, key: json.Json) -> json.Json needs { host.C } fails { Error } {
+    let route = client.version_route(project_, version)?
+    let good = (if limit.int() is .Some(v) { v >= 1 && v <= 1000 } else { false }) && !(validate_only && (ids || summary))
+    if !good {
+        fail fail_(
+            "invalid_options",
+            "Use boolean inspection options and limit 1 to 1000; validate_only cannot be combined with ids or summary.",
+        )
+    }
+    let body = json.obj([
+        ("ids", .Bool(ids)),
+        ("summary", .Bool(summary)),
+        ("limit", limit.clone()),
+        ("validate_only", .Bool(validate_only)),
+    ])
+    client.submit("${route}/inspect", "inspect", key, .Json(body))?
+}
+
+pub fn Client.check_spec(client: Client, project_: json.Json, version: json.Json, spec_file: json.Json, cwd: json.Json, key: json.Json) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { Error } {
+    let route = client.version_route(project_, version)?
+    let (_, data): (str, Vec<u8>) = input(spec_file.str() ?? "", SCRIPT_LIMIT, cwd.str(), [])?
+    let spec = match (if loads(data) is .Some(v) && v.is_obj() && cloud.python.finite(v) { Option<json.Json>.Some(v) } else { Option<json.Json>.None }) { .Some(v) => v, .None => fail fail_("invalid_spec", "The selected spec must be a finite JSON object.") }
+    client.submit("${route}/check-spec", "check_spec", key, .Json(spec))?
+}
+
+pub fn Client.render(client: Client, project_: json.Json, version: json.Json, key: json.Json) -> json.Json needs { host.C } fails { Error } {
+    let route = client.version_route(project_, version)?
+    client.submit("${route}/render", "render", key, .Json(.Obj([])))?
+}
+
+pub fn Client.diff(client: Client, project_: json.Json, from: json.Json, to: json.Json, key: json.Json) -> json.Json needs { host.C } fails { Error } {
+    let route = client.project_route(project_)?
+    let body = json.obj([("from_version", .Int(version_number(from)?)), ("to_version", .Int(version_number(to)?))])
+    client.submit("${route}/diff", "diff", key, .Json(body))?
+}
+
+pub fn Client.job(client: Client, project_: json.Json, job: json.Json, wait_seconds: json.Json, experimental: bool) -> json.Json needs { host.C, std.sys.Clock } fails { Error } {
+    let base_ = client.project_route(project_)?
+    let route = "${base_}/jobs/${id(job, "job")?}"
+    let wait = match (if wait_seconds.int() is .Some(v) && v >= 0 && v <= 60 { Option<i64>.Some(v) } else { Option<i64>.None }) { .Some(v) => v, .None => fail fail_("invalid_wait", "wait_seconds must be an integer from 0 to 60. Poll the same job again if it is still running.") }
+    let flag = if experimental { "?experimental_changes=true" } else { "" }
+    let started = std.sys.Clock.now()
+    let result = json.Json.Null
+    loop {
+        let timeout = if wait > 0 { job_left(wait, started).max(0.1).min(30.0) } else { 30.0 }
+        match (try client.request_with("GET", "${route}${flag}", [], Body.Nothing, timeout)) {
+            .Ok(next) => { result = next }
+            .Err(error) => {
+                // A last bounded read can outlast the window. Keep a pending answer that was really given.
+                if job_pending(result) && wait > 0 && job_left(wait, started) <= 0.0 && error.reason == "request_failed"
+                    && error.http_status().is_none() { break }
+                fail error
+            }
+        }
+        if ((match cloud.python.field(result, "status").str() { .Some("succeeded") | .Some("failed") => true, _ => false })
+            || job_left(wait, started) <= 0.0) { break }
+        std.sys.Clock.sleep(std.time.millis((job_left(wait, started).max(0.0).min(2.0) * 1000.0).to_i64()))
+        if job_left(wait, started) <= 0.0 { break }
+    }
+    if cloud.python.is_(result, "kind", "staged_run") && cloud.python.field(result, "revision_id").truthy() {
+        let revision = cloud.python.field(result, "revision_id").clone()
+        let change = client.change(project_, revision, experimental) catch { e => fail job_with_job(e, result) }
+        result.set("change", change)
+    }
+    if cloud.python.is_(result, "status", "succeeded") {
+        if cloud.python.field(result, "result_url").truthy() {
+            let value = client.get("${route}/result") catch { e => fail job_with_job(e, result) }
+            result.set("result", value)
+        } else if cloud.python.field(result, "measure_url").truthy() {
+            let version = cloud.python.field(result, "version").clone()
+            let value = client.measure(project_, version) catch { e => fail job_with_job(e, result) }
+            result.set("measurement", value)
+        }
+    } else if job_pending(result) {
+        let action = "agentcad cloud job ${project_.str() ?? ""} ${job.str() ?? ""} --wait${if experimental { " --experimental-changes" } else { "" }}"
+        result.set("next_actions", json.arr([action]))
+        result.set("more_at", .Str("agentcad docs cloud"))
+    }
+    result
+}
+
+priv fn job_left(wait: i64, started: u64) -> f64 needs { std.sys.Clock } { wait.to_f64() - (std.sys.Clock.now() - started).to_f64() / 1.0e9 }
+
+priv fn job_pending(result: json.Json) -> bool {
+    match cloud.python.field(result, "status").str() { .Some("queued") | .Some("running") => true, _ => false }
+}
+
+priv fn job_with_job(move error: Error, result: json.Json) -> Error {
+    error.detail("job", result.clone())
+    error
+}
+
+pub fn Client.download(client: Client, project_: json.Json, destination: json.Json, job: json.Json, kind: str, version: json.Json, path: json.Json, cwd: json.Json, overwrite: bool) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { Error } {
+    let route = client.project_route(project_)?
+    let mesh = kind == "stl" || kind == "obj" || kind == "glb"
+    if !(mesh || (kind == "step" || kind == "render" || kind == "report")) {
+        fail fail_("invalid_artifact", "Choose artifact kind step, render, report, stl, obj, or glb.")
+    }
+    let version = version.clone()
+    let path = path.clone()
+    if !job.is_null() {
+        if !version.is_null() || !path.is_null() { fail fail_("invalid_artifact", "Choose a job or a version/path reference, not both.") }
+        let job = id(job, "job")?
+        if kind == "step" {
+            let record = client.get("${route}/jobs/${job}")?
+            let artifact = cloud.python.field(record, "artifact")
+            if !(cloud.python.is_(record, "status", "succeeded") && cloud.python.field(artifact, "project") == project_) { fail fail_("artifact_unavailable", "This job has no completed STEP download.") }
+            version = cloud.python.field(artifact, "version").to_owned()
+            path = cloud.python.field(artifact, "path").to_owned()
+        } else {
+            let name = if mesh { "output.${kind}" } else if kind == "render" { "iso.png" } else { "result.json" }
+            route = "${route}/jobs/${job}/artifacts/${name}"
+        }
+    } else if version.is_null() || path.is_null() || kind != "step" {
+        fail fail_("invalid_artifact", "STEP needs a version/path reference or job ID; render/report/mesh needs a job ID.")
+    }
+    if kind == "step" {
+        let number = version_number(version)?
+        let name = (path.str() ?? "").to_owned()
+        let good = std.text.char_count(name) <= 256 && !name.contains("\\") && !name.starts_with("/")
+            && !seq.any(std.text.split(name, "/"), { part => part == "." || part == ".." }) && cloud.account.pathlib(name) == name && name.ends_with("/output.step")
+        if !good { fail fail_("invalid_artifact", "Use the returned version-relative output.step path.") }
+        route = "${route}/versions/${number}/artifacts/${cloud.url.quote(name, "/")}"
+    }
+    let limit = if kind == "step" { STEP_LIMIT } else if mesh { MESH_LIMIT } else { JSON_LIMIT }
+    client.fetch_artifact(route, project_, destination, kind, cwd, overwrite, limit, .None)?
+}
+
+priv fn Client.fetch_artifact(this: Client, route: str, project_: json.Json, destination: json.Json, kind: str, cwd: json.Json, overwrite: bool, limit: u64, move expected: Option<(str, u64)>) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { Error } {
+    let target = local_path(destination.str() ?? "", cwd.str())?
+    let folder = match text.rsplit_once(target, "/") {
+        .Some((f, _)) => if f.is_empty() { "/" } else { f.clone() }
+        .None => "."
+    }
+    let found = (try std.sys.Fs.stat(target))
+    if (!files.is_dir(folder) || found.map { move m => (m.kind == .Symlink) || (m.kind == .Dir) }.unwrap_or(false)) {
+        fail fail_(
+            "invalid_destination",
+            "Choose a file in an existing directory; symlinks and directories are not download destinations.",
+        )
+    }
+    if files.exists(target) && !overwrite { fail fetch_artifact_taken() }
+    let response = this.send("GET", route, [], Body.Nothing, 30.0) catch { _ => fail fetch_artifact_interrupted() }
+    defer cloud.http.Response.close(move response)
+    if response.status >= 300 {
+        let .Some(raw) = (response.body(JSON_LIMIT) catch { _ => fail fetch_artifact_interrupted() }) else { fail fail_("response_too_large", "API error exceeds the client limit.") }
+        this.response_error(response.status, raw)?
+    }
+    let encoded = if response.header("content-encoding") is .Some(v) { !v.is_empty() } else { false }
+    let declared: Option<i64> = match response.header("content-length") {
+        .Some(text_) if !encoded => .Some(match text.int(text_.trim_view()) { .Some(v) => v, .None => fail fail_("invalid_response", "The API returned an invalid artifact length.") })
+        _ => .None
+    }
+    if declared is .Some(n) {
+        if n < 0 || n.to_u64() > limit { fail fail_("artifact_too_large", "Artifact exceeds the client download limit.") }
+    }
+    let name = host.terminated("${folder}/.agentcad-download-XXXXXXXX")
+    let file = host.C.temporary(mut name)
+    if file < 0 { fail fetch_artifact_unwritten() }
+    let _ = name.try_pop()
+    let temporary = text.lossy(name)
+    let received = try this.receive(response, file, limit, declared, expected)
+    host.C.close(file)
+    let published: Result<(), Error> = if received.is_ok() { (try publish(temporary, target, overwrite)) } else { .Ok(()) }
+    // After a rename there is nothing left to remove.
+    let _ = try std.sys.Fs.remove(temporary)
+    let (size, sha) = received?
+    published?
+    json.obj([
+        ("command", .Str("cloud")),
+        ("status", .Str("success")),
+        ("project", project_.clone()),
+        ("kind", .Str(text.copy(kind))),
+        ("destination", .Str(cloud.account.absolute(target))),
+        ("bytes", .Int(size.to_i64())),
+        ("sha256", .Str(sha)),
+    ])
+}
+
+priv fn fetch_artifact_taken() -> Error {
+    fail_("destination_exists", "The destination exists. Choose a new filename or explicitly set overwrite.")
+}
+
+priv fn fetch_artifact_interrupted() -> Error {
+    fail_("download_failed", "The download was interrupted. No partial destination was published; retry this download.")
+}
+
+priv fn fetch_artifact_unwritten() -> Error {
+    fail_("download_failed", "The destination could not be written. Check its directory and permissions.")
+}
+
+/// `getattr(client, operation)(**kwargs)`. An argument that isn't given is null, which every method reads as
+/// its Python default.
+priv fn Client.call(client: Client, operation: str, args: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    let project_ = call_get(args, "project")
+    let kind = (call_get(args, "kind").str() ?? "step").to_owned()
+    match operation {
+        "billing_prices" => client.billing_prices()?
+        "billing_top_up" => client.billing_top_up(call_get(args, "amount_usd"), call_get(args, "idempotency_key"), call_get(args, "accepted_credit_terms_version"), call_flag(args, "test_mode"))?
+        "billing_top_up_status" => client.billing_top_up_status(call_get(args, "top_up_id"), call_flag(args, "test_mode"))?
+        "billing" => client.billing()?
+        "billing_statement" => client.billing_statement(call_or(args, "limit", .Int(50)), call_get(args, "before"))?
+        "create_project" => client.create_project(call_get(args, "name"), call_or(args, "runtime", .Str("build123d")))?
+        "projects" => client.projects()?
+        "project" => client.project(project_)?
+        "run" => client.run(project_, call_get(args, "script"), call_get(args, "label"), call_get(args, "cwd"), call_get(args, "idempotency_key"), call_flag(args, "export_glb"))?
+        "import_step" => client.import_step(project_, call_get(args, "file"), call_get(args, "cwd"), call_get(args, "idempotency_key"))?
+        "measure" => client.measure(project_, call_get(args, "version"))?
+        "inspect" => client.inspect(project_, call_get(args, "version"), call_flag(args, "ids"), call_flag(args, "summary"), call_or(args, "limit", .Int(100)), call_flag(args, "validate_only"), call_get(args, "idempotency_key"))?
+        "check_spec" => client.check_spec(project_, call_get(args, "version"), call_get(args, "spec_file"), call_get(args, "cwd"), call_get(args, "idempotency_key"))?
+        "render" => client.render(project_, call_get(args, "version"), call_get(args, "idempotency_key"))?
+        "diff" => client.diff(project_, call_get(args, "from_version"), call_get(args, "to_version"), call_get(args, "idempotency_key"))?
+        "export" => client.export(project_, call_get(args, "version"), call_get(args, "formats"), call_get(args, "idempotency_key"))?
+        "job" => client.job(project_, call_get(args, "job"), call_or(args, "wait_seconds", .Int(0)), call_flag(args, "experimental_changes"))?
+        "download" => client.download(project_, call_get(args, "destination"), call_get(args, "job"), kind, call_get(args, "version"), call_get(args, "path"), call_get(args, "cwd"), call_flag(args, "overwrite"))?
+        "activity" => client.activity(call_or(args, "limit", .Int(25)), call_get(args, "cursor"))?
+        "stage" => client.stage(project_, call_get(args, "script"), call_get(args, "label"), call_get(args, "cwd"), call_get(args, "idempotency_key"), call_flag(args, "experimental_changes"), call_get(args, "requirements_file"))?
+        "change" => client.change(project_, call_get(args, "revision"), call_flag(args, "experimental_changes"))?
+        "change_download" => client.change_download(project_, call_get(args, "revision"), call_get(args, "destination"), kind, call_get(args, "cwd"), call_flag(args, "overwrite"), call_flag(args, "experimental_changes"))?
+        "retention" => client.retention()?
+        "retention_preview" => client.retention_preview(call_get(args, "delete_after_seconds"))?
+        "retention_set" => client.retention_set(call_get(args, "delete_after_seconds"), call_get(args, "expected_revision"), call_get(args, "confirmation"))?
+        _ => fail fail_("invalid_operation", "Unknown cloud operation.")
+    }
+}
+
+priv fn call_get(args: json.Json, k: str, null: json.Json = .Null) -> view json.Json from { args, null } { args.at(k, null) }
+
+priv fn call_flag(args: json.Json, k: str) -> bool { call_get(args, k).bool() ?? false }
+
+priv fn call_or(args: json.Json, k: str, move default: json.Json) -> json.Json { match args.get(k) { .Some(v) => v.to_owned(), .None => default } }
+
+priv fn personal_key(text_: str) -> bool {
+    let .Some(rest) = text.strip_prefix(text_, "acad_sk_") else { return false }
+    let (key, secret): (str, str) = match text.split_once(rest, ".") { .Some(x) => x, .None => return false }
+    cloud.python.is_hex(key, 24) && cloud.python.made_of(secret, "_-", 43, 43)
+}
+
+/// `cloud_call`: one path for the CLI and the MCP server. `args` holds the method's arguments by name.
+pub fn cloud_call(operation: str, mode: str, args: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let client = Client.from_env(mode) catch { e => return e.payload(operation) }
+    match (try client.call(operation, args)) {
+        .Ok(result) => {
+            if !result.has("command") { result.set("command", .Str("cloud")) }
+            if !result.has("status") { result.set("status", .Str("success")) }
+            result.set("mode", .Str("cloud"))
+            result.set("operation", .Str(text.copy(operation)))
+            client.redact(result)
+        }
+        .Err(e) => e.payload(operation)
+    }
+}
+
+/// The size and hash of the body of a response, which it writes to `file`.
+priv fn Client.receive(_client: Client, response: cloud.http.Response, file: i32, limit: u64, declared: Option<i64>, expected: Option<(str, u64)>) -> (u64, str) needs { host.C } fails { Error } {
+    let digest = std.crypto.Sha256.new()
+    let size: u64 = 0
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let got = response.read(mut part) catch { _ => fail fetch_artifact_interrupted() }
+        if got == 0 { break }
+        size += got
+        if size > limit { fail fail_("artifact_too_large", "Artifact exceeds the client download limit.") }
+        digest.update(part[..got])
+        if host.C.write(file, part[..got]) != 0 { fail fetch_artifact_unwritten() }
+    }
+    if size == 0 { fail fail_("invalid_response", "The API returned an empty artifact.") }
+    if declared is .Some(n) && n.to_u64() != size {
+        fail fail_("invalid_response", "The artifact ended before its declared length. No partial destination was published.")
+    }
+    let sha = std.enc.hex_32(digest.finish())
+    if expected is .Some((wanted_hash, wanted_size)) && (size != wanted_size || sha != wanted_hash) {
+        fail fail_("artifact_mismatch", "Retained artifact bytes do not match the saved size/hash. No destination was published.")
+    }
+    (size, sha)
+}
+
+/// Puts a finished download in its place. Without `overwrite` it never replaces a file.
+priv fn publish(temporary: str, target: str, overwrite: bool) needs { host.C, std.sys.Fs } fails { Error } {
+    if overwrite {
+        std.sys.Fs.rename(temporary, target) catch { _ => fail fetch_artifact_unwritten() }
+        return
+    }
+    let failed = host.C.link(host.terminated(temporary), host.terminated(target))
+    if failed == 17 { fail fetch_artifact_taken() }
+    if failed != 0 { fail fetch_artifact_unwritten() }
+}

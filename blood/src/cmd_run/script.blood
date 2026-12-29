@@ -1,0 +1,96 @@
+// Option values, runtime selection and the call to the script's Python process.
+namespace cmd_run.script
+
+/// `parse_export_formats`
+pub fn export_formats(text_: str) -> Vec<str> {
+    {
+        let out: Vec<str> = []
+        for f in std.text.split_views(text_, ",") {
+            let f = f.trim_view()
+            if !f.is_empty() {
+                let f = f.trim_view()
+                out.push(f.to_owned())
+            }
+        }
+        out
+    }
+}
+
+/// The options that a retry key pins.
+pub fn semantic(args: cmdline.Args, label: Option<str>, requirements: json.Json) -> json.Json {
+    json.obj([
+        ("label", json.of(label.clone())),
+        ("render", semantic_value(args, "render")),
+        ("export", semantic_value(args, "export")),
+        ("preview", semantic_value(args, "preview")),
+        ("auto_diff", semantic_value(args, "auto_diff")),
+        ("open_view", semantic_value(args, "open_view")),
+        ("params", semantic_value(args, "params")),
+        ("runtime", semantic_value(args, "runtime")),
+        ("validation_profile", semantic_value(args, "validation_profile")),
+        ("requirements", requirements.clone()),
+        ("defer_checks", .Bool(args.flag("defer_checks"))),
+        ("stage", .Bool(args.flag("stage"))),
+    ])
+}
+
+priv fn semantic_value(args: cmdline.Args, name: str) -> json.Json { args.get(name).to_owned() }
+
+/// `begin_run_change`: retains the attempt before the script runs, once.
+pub fn begin_change(mut change: changes_core.retention.Change, call: cmd_run.reply.Invocation, source: [u8], name: str, request: Option<view changes_core.requests.RunRequest>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
+    if change.start_error.is_some() { return }
+    let label = call.label.clone() ?? "unlabeled"
+    let model = call.model.clone()
+    model.set("runtime", json.of(call.runtime.clone()))
+    if change.begin("run", label, source, name, model, .None)? {
+        if request is .Some(request) && change.attempt is .Some(attempt) { request.bind_attempt(attempt)? }
+        if (try viewer.live.Home.for_layout(call.layout)) is .Ok(home) { let _ = change_geometry.enable(home, call.layout.build_root) }
+    }
+}
+
+/// Whether the text alone settles the runtime: no other library's name is in it, so there is nothing to parse.
+pub fn needs_detection(source: str, over: Option<view str>, project_: Option<view str>) -> bool {
+    let chosen: Option<view str> = if over is .Some(first) { .Some(first) } else { project_ }
+    if text.is(chosen, "cadquery") || !std.text.is_ascii(source) { return true }
+    if over.is_some() { return false }
+    let bytes = text.bytes(source)
+    source.contains("cadquery") || {
+        let found = false
+        let i: u64 = 0
+        for item in seq.windows(bytes, 2) {
+            if (item == text.bytes("cq") && (i == 0 || !needs_detection_word(bytes[i - 1]))
+                && (if seq.get(bytes, i + 2) is .Some(b) { !needs_detection_word(b) } else { true })) {
+                found = true
+                break
+            }
+            i += 1
+        }
+        found
+    }
+}
+
+priv fn needs_detection_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+/// One request to the script's process.
+pub fn ask(move request: json.Json, use_daemon: bool) -> worker.Answer needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cmd_run.Fail } {
+    let answer = match worker.run(request, use_daemon) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.Raise(e) }
+    if answer.warm && !answer.version.is_empty() && answer.version != texts.version().trim_view() {
+        std.sys.Stdio.eprintln("warning: daemon is running agentcad v${answer.version}; installed agentcad is v${texts.version().trim_view()}. Run `agentcad daemon restart` to refresh.")
+    }
+    answer
+}
+
+/// `--params` pairs need an `=`, as `_parse_params` requires.
+pub fn param_error(raw: str) -> Option<str> {
+    if ({
+        let found: Option<view str> = .None
+        for p in std.text.split_views(raw, ",") {
+            let p = p.trim_view()
+            if !p.contains("=") {
+                found = .Some(p.trim_view())
+                break
+            }
+        }
+        found
+    }) is .Some(p) { .Some("Invalid param format: '${p}'. Expected key=value.") } else { .None }
+}

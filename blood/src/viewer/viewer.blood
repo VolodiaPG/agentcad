@@ -1,0 +1,19 @@
+// The viewer without its server: ViewerConfig, the live project viewer's state, and viewer.html.
+//
+// For `run`, `import` and `diff`: `render::render_unified` writes viewer.html, `canonical::build_viewer_context`
+// makes its context, `live::handoff` registers a version, `live::record_failure` a failed attempt, and
+// `live::handoff_view` publishes any other page.
+namespace viewer
+
+pub fn feedback_url() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("AGENTCAD_FEEDBACK_URL") is .Some(v) && !v.is_empty() { v } else { viewer.texts.FEEDBACK_URL_TXT.clone() }
+}
+
+pub fn protocol() -> i64 { text.int(viewer.texts.PROTOCOL_TXT) ?? 0 }
+
+pub fn page() -> str { viewer.texts.PAGE_HTML }
+
+pub fn favicon_svg() -> str { viewer.texts.FAVICON_SVG }
+
+/// The argument that starts a program as the viewer service.
+pub const SERVICE_ARG: str = "__viewer-service"

@@ -1,0 +1,165 @@
+// The native agentcad. A ported command adds its line to `run_command`.
+namespace agentcad
+
+/// Runs a command. False: this program doesn't have it.
+priv fn run_command(name: str, mut ctx: project.Ctx, args: cmdline.Args) -> bool needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { project.Stop } {
+    match name {
+        "account connect" => cmd_account.connect(mut ctx, args)?
+        "account disconnect" => cmd_account.disconnect(mut ctx, args)?
+        "account status" => cmd_account.status(mut ctx, args)?
+        "changes compare" => cmd_changes.compare(mut ctx, args)?
+        "changes list" => cmd_changes.list(mut ctx, args)?
+        "changes repair" => cmd_changes.repair(mut ctx, args)?
+        "changes restore" => cmd_changes.restore(mut ctx, args)?
+        "changes show" => cmd_changes.show(mut ctx, args)?
+        "check-spec" => cmd_check_spec.run(mut ctx, args)?
+        "cloud activity" => cmd_cloud.activity(mut ctx, args)?
+        "cloud billing prices" => cmd_cloud.billing_prices(mut ctx, args)?
+        "cloud billing statement" => cmd_cloud.billing_statement(mut ctx, args)?
+        "cloud billing status" => cmd_cloud.billing_status(mut ctx, args)?
+        "cloud billing top-up" => cmd_cloud.billing_top_up(mut ctx, args)?
+        "cloud billing top-up-status" => cmd_cloud.billing_top_up_status(mut ctx, args)?
+        "cloud changes download" => cmd_cloud.changes_download(mut ctx, args)?
+        "cloud changes run" => cmd_cloud.changes_run(mut ctx, args)?
+        "cloud changes show" => cmd_cloud.changes_show(mut ctx, args)?
+        "cloud check-spec" => cmd_cloud.check_spec(mut ctx, args)?
+        "cloud diff" => cmd_cloud.diff(mut ctx, args)?
+        "cloud docs" => cmd_cloud.docs(mut ctx, args)?
+        "cloud download" => cmd_cloud.download(mut ctx, args)?
+        "cloud export" => cmd_cloud.export(mut ctx, args)?
+        "cloud import" => cmd_cloud.import(mut ctx, args)?
+        "cloud inspect" => cmd_cloud.inspect(mut ctx, args)?
+        "cloud job" => cmd_cloud.job(mut ctx, args)?
+        "cloud measure" => cmd_cloud.measure(mut ctx, args)?
+        "cloud projects create" => cmd_cloud.projects_create(mut ctx, args)?
+        "cloud projects get" => cmd_cloud.projects_get(mut ctx, args)?
+        "cloud projects list" => cmd_cloud.projects_list(mut ctx, args)?
+        "cloud render" => cmd_cloud.render(mut ctx, args)?
+        "cloud retention preview" => cmd_cloud.retention_preview(mut ctx, args)?
+        "cloud retention set" => cmd_cloud.retention_set(mut ctx, args)?
+        "cloud retention status" => cmd_cloud.retention_status(mut ctx, args)?
+        "cloud run" => cmd_cloud.run(mut ctx, args)?
+        "context" => cmd_context.run(mut ctx, args)?
+        "diff" => cmd_diff.run(mut ctx, args)?
+        "docs" => cmd_docs.run(mut ctx, args)?
+        "export" => cmd_export.run(mut ctx, args)?
+        "feedback" => cmd_feedback.run(mut ctx, args)?
+        "import" => cmd_import.run(mut ctx, args)?
+        "init" => cmd_setup.init(mut ctx, args)?
+        "inspect" => cmd_inspect.run(mut ctx, args)?
+        "instructions install" => cmd_setup.instructions_install(mut ctx, args)?
+        "instructions show" => cmd_setup.instructions_show(mut ctx, args)?
+        "measure" => cmd_measure.run(mut ctx, args)?
+        "parts list" => cmd_parts.list(mut ctx, args)?
+        "parts show" => cmd_parts.show(mut ctx, args)?
+        "parts view" => cmd_viewer.parts_view.run(mut ctx, args)?
+        "promote" => cmd_promote.run(mut ctx, args)?
+        "recover" => cmd_recover.run(mut ctx, args)?
+        "render" => cmd_render.run(mut ctx, args)?
+        "review comment" => cmd_review.comment(mut ctx, args)?
+        "review list" => cmd_review.list(mut ctx, args)?
+        "review mark-addressed" => cmd_review.mark_addressed(mut ctx, args)?
+        "review reopen" => cmd_review.reopen(mut ctx, args)?
+        "review reply" => cmd_review.reply(mut ctx, args)?
+        "review resolve" => cmd_review.resolve(mut ctx, args)?
+        "review show" => cmd_review.show(mut ctx, args)?
+        "review submit" => cmd_review.submit(mut ctx, args)?
+        "run" => cmd_run.run(mut ctx, args)?
+        "skill install" => cmd_setup.skill_install(mut ctx, args)?
+        "skill show" => cmd_setup.skill_show(mut ctx, args)?
+        "subscribe" => cmd_feedback.subscribe(mut ctx, args)?
+        "view" => cmd_viewer.view.run(mut ctx, args)?
+        "viewer" => cmd_viewer.viewer_cmd.run(mut ctx, args)?
+        _ => return false
+    }
+    true
+}
+
+/// The status of a command that failed. None: the Python command has to run instead.
+priv fn stopped(move stop: project.Stop, mut ctx: project.Ctx, detached: bool, name: str) -> Option<i32> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match move stop {
+        .Exit(status) => {
+            if !detached { ctx.log() }
+            .Some(status)
+        }
+        .Defer => .None
+        .Fault(fault) => {
+            let payload = fault.payload(name)
+            if detached {
+                project.say(payload.dumps())
+            } else {
+                // Project errors leave no line in the session log.
+                ctx.quiet = true
+                ctx.emit(payload)
+            }
+            .Some(1)
+        }
+    }
+}
+
+/// Runs one command line: natively if this program has the command, else with the Python package.
+priv fn run(argv: [str], path: [str], levels: [cmdline.Args]) -> i32 needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let args = levels[levels.len() - 1]
+    // A cloud or account command belongs to no project and prints its responses itself.
+    let detached = path[0] == "cloud" || path[0] == "account"
+    let build_dir: Option<str> = .None
+    for level in levels { if level.str("build_dir") is .Some(folder) { build_dir = .Some(folder.to_owned()) } }
+    let ctx = if detached { project.Ctx.detached(path[0], argv) } else {
+        project.Ctx.new(path[0], argv, seq.as_view(build_dir)) catch { fault => {
+            if fault.reason == project.layout.NEEDS_PYTHON { return app.hand_over(argv) }
+            project.say(fault.payload(path[0]).dumps())
+            return 1
+        } }
+    }
+    let ran = try run_command(text.join(path, " "), mut ctx, args)
+    match move ran {
+        .Ok(known) => {
+            if !known { return app.hand_over(argv) }
+            if !detached { ctx.log() }
+            0
+        }
+        .Err(stop) => stopped(move stop, mut ctx, detached, path[0]) ?? app.hand_over(argv)
+    }
+}
+
+priv fn status() -> i32 needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let argv = std.os.args()
+    // This program also runs as the viewer's service, as the worker of a background inspection, and as the process
+    // that draws the previews of a run.
+    if argv.len() > 0 {
+        if viewer_server.serves(argv) is .Some(code) { return code }
+        if inspection.jobs.works(argv) is .Some(code) { return code }
+        if cmd_run.beside.draws(argv) is .Some(code) { return code }
+    }
+    let spec = cmdline.spec()
+    let parsed = cmdline.parse(spec, argv)
+    if parsed is .Help { path, .. } {
+        // The other help texts are stored for the standard width only.
+        if !path.is_empty() && !usage.help.standard_width() { return app.hand_over(argv) }
+        if path.is_empty() && usage.help.top_help(spec) is .Some(help) {
+            project.say(help)
+            return 0
+        }
+    } else if usage.check(spec, argv) is .Some((payload, code)) {
+        // A `Run` line can still be refused: cli.json leaves out a bound of 0, environment variables and callbacks.
+        project.say(payload.dumps())
+        return code
+    }
+    match parsed {
+        .Run { path, levels } => run(argv, path, levels)
+        .Help { path, text } => {
+            // The top-level help ends with a guide that depends on the project's runtime.
+            if path.is_empty() { return app.hand_over(argv) }
+            project.say(text)
+            0
+        }
+        .Defer => app.hand_over(argv)
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.C, compare.Quiet } {
+        // Tasks can share this copy of the environment, but not the live one.
+        provide { std.sys.Env.Snapshot } { std.sys.Process.exit(status().to_u8()) }
+    }
+}

@@ -1,0 +1,61 @@
+// Library functions that the parity checks call without a command. Each call prints its result.
+//
+//     probes geometry NAME FILE       parity/geom_api.py
+//     probes history NAME ARGS...     parity/cases/history_interop.py
+//     probes drawing JOB.json         parity/drawing.py
+//     probes formats < CASES          parity/formats.py
+namespace probes
+
+priv fn geometry(name: str, file: str) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if name == "assembly" {
+        let a = geom_step.assembly.read(file)?
+        return .Ok(json.obj([
+            ("definitions", .Arr(a.definitions.clone())),
+            ("occurrences", .Arr(a.occurrences.clone())),
+            ("source_length_units", json.arr(a.source_length_units)),
+            ("hierarchy_status", .Str(a.hierarchy_status.clone())),
+        ]))
+    }
+    if name == "bounded" {
+        let report = geom_validation.bounded_validate_file(file, "deliverable", .None, 20)?
+        report.remove("timings")
+        return .Ok(report)
+    }
+    let shape = geom_step.load(text.copy(file), .None)?
+    .Ok(match name {
+        "vertices" => .Arr(geom_topo.vertex_entries(shape, .None)?)
+        "faces_legacy" => .Arr(geom_topo.face_entries(shape, .None, true)?)
+        "markers" => {
+            let report = geom_validation.validate_shape(shape, geom_validation.Options.new("deliverable"))?
+            json.Json.Arr(geom_validation.guidance.validation_markers(shape, report)?)
+        }
+        "kernel_profile" => geom_validation.validate_shape(shape, geom_validation.Options.new("kernel"))?
+        "roundtrip" => {
+            let options = geom_validation.Options.new("deliverable")
+            options.skip_layers = geom_validation.round_trip_skip_layers(shape)?
+            options.skip_reason = .Some(text.copy(geom_validation.ROUND_TRIP_SKIP_REASON))
+            let before = geom_validation.validate_shape(shape, options)?
+            let after = geom_validation.validate_file(file, "deliverable", 20)?
+            geom_export.compare_step_reports(before, after)
+        }
+        _ => return .Err("no probe ${name}")
+    })
+}
+
+priv fn drawing(job: str) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let read = (try versioning.read_json(job)).map_err { move e => e.message }
+    match read { .Ok(found) => .Ok(json.obj([("result", probes.drawing.run(found)?)])), .Err(why) => .Err(why.clone()) }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, host.C } {
+        let args = std.os.args()
+        let answer = match args[0] {
+            "geometry" => geometry(args[1], args[2])
+            "drawing" => drawing(args[1])
+            "formats" => return probes.formats.run()?
+            _ => host.leave<Result<json.Json, str>>(probes.history.run(args[1..]))
+        }
+        project.say(match answer { .Ok(found) => found.dumps(), .Err(why) => json.obj([("error", .Str(why.clone()))]).dumps() })
+    }
+}

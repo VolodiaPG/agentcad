@@ -1,0 +1,172 @@
+// `agentcad changes list|show|compare|restore|repair` (commands/changes.py). The script run of a repair is not
+// ported.
+namespace cmd_changes
+
+priv fn enabled(ctx: project.Ctx) -> bool { seq.any(ctx.argv, { a => a == changes_core.experimental.FLAG }) }
+
+priv fn action_name(ctx: project.Ctx) -> str {
+    (seq.find(ctx.argv, { a => match a { "list" | "show" | "compare" | "restore" | "repair" => true, _ => false } }) ?? "").clone()
+}
+
+/// `ChangesGroup.invoke`: every error of a subcommand has the same shape.
+priv fn stop(mut ctx: project.Ctx, move error: versioning.Error) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    if error.kind == versioning.Kind.Unported { return project.Stop.Defer }
+    let payload = if error.kind == versioning.Kind.Project {
+        project.layout.Fault.new(error.reason, error.message, error.suggestion).payload("changes")
+    } else {
+        json.obj([
+            ("command", .Str("changes")),
+            ("status", .Str("error")),
+            ("reason", .Str("change_history_unavailable")),
+            ("message", .Str(error.message)),
+            (
+                "suggestion",
+                .Str("Inspect the selected build directory and retained evidence; see agentcad docs changes."),
+            ),
+        ])
+    }
+    payload.set("action", .Str(action_name(ctx)))
+    payload.set("current_advanced", .Bool(false))
+    payload.set("more_at", .Str("agentcad docs changes"))
+    let on = enabled(ctx)
+    changes_core.experimental.emit(mut ctx, payload, on)
+    .Exit(1)
+}
+
+priv fn fault(mut ctx: project.Ctx, move fault: project.layout.Fault) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } { stop(mut ctx, versioning.Error.from_fault(fault)) }
+
+/// The checks of `project_options`.
+priv fn options(mut ctx: project.Ctx, writes: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    // Python leaves no session log line for this group.
+    ctx.quiet = true
+    if !enabled(ctx) {
+        fail stop(mut ctx, changes_core.experimental.required(changes_core.experimental.DEFAULT_REQUIRED))
+    }
+    if ctx.layout.configured() && files.exists(ctx.layout.manifest_path()) { if (try ctx.layout.read_manifest(false)) is .Err(f) { fail fault(mut ctx, f) } }
+    if writes { if (try ctx.layout.preflight()) is .Err(f) { fail fault(mut ctx, f) } }
+}
+
+priv fn load_manifest(mut ctx: project.Ctx) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let on = enabled(ctx)
+    // An error of the manifest itself has the group's shape, and a missing one does not.
+    if files.exists(ctx.layout.manifest_path()) || ctx.layout.configured() { if (try ctx.layout.read_manifest(false)) is .Err(f) { fail fault(mut ctx, f) } }
+    (try changes_core.experimental.manifest(mut ctx, on)).map { move _ => () }?
+}
+
+priv fn root(ctx: project.Ctx) -> str {
+    if ctx.layout.configured() { " --build-dir ${shlex.quote(ctx.layout.build_root.clone())}" } else { "" }
+}
+
+priv fn emit(mut ctx: project.Ctx, action: str, move result: json.Json, move actions: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let out = json.obj([
+        ("command", .Str("changes")),
+        ("action", .Str(text.copy(action))),
+        ("status", .Str("success")),
+        ("current_advanced", .Bool(false)),
+    ])
+    out.update(result)
+    if !actions.is_empty() { out.set("next_actions", json.arr(actions)) }
+    out.set("more_at", .Str("agentcad docs changes"))
+    changes_core.experimental.emit(mut ctx, out, true)
+}
+
+priv fn text(args: cmdline.Args, name: str) -> view str { args.str(name) ?? "" }
+
+pub fn list(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    options(mut ctx, false)?
+    load_manifest(mut ctx)?
+    let history = changes_core.history.ChangeHistory.new(ctx.layout.build_root)
+    let result = history.list(args.int("limit") ?? 20, args.str("before")) catch { e => fail stop(mut ctx, e) }
+    let actions: Vec<str> = match seq.first(result.at("changes").items()) {
+        .Some(first) => [
+            "agentcad changes show ${versioning.py_str(first.at("revision_id"))}${root(ctx)} — inspect the saved attempt",
+        ]
+        .None => []
+    }
+    emit(mut ctx, "list", result, actions)
+}
+
+pub fn show(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    options(mut ctx, false)?
+    load_manifest(mut ctx)?
+    let history = changes_core.history.ChangeHistory.new(ctx.layout.build_root)
+    let result = history.show(text(args, "revision")) catch { e => fail stop(mut ctx, e) }
+    if result.at("promotions").truthy() {
+        result.set("notes", json.arr([
+            "Checks are the latest saved evidence; promotion receipts preserve their original decision and evidence. A later passing check does not reopen a final refusal.",
+        ]))
+    }
+    let revision = versioning.py_str(result.at("change").at("revision_id"))
+    let actions: Vec<str> = ["agentcad check-spec ${revision}${root(ctx)} — inspect the pinned check receipt"]
+    if result.at("geometry").truthy() {
+        seq.insert(mut actions, 0, "agentcad view ${revision}${root(ctx)} — open this fixed candidate snapshot")
+    }
+    emit(mut ctx, "show", result, actions)
+}
+
+pub fn compare(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    options(mut ctx, false)?
+    load_manifest(mut ctx)?
+    let history = changes_core.history.ChangeHistory.new(ctx.layout.build_root)
+    let result = history.compare(text(args, "baseline"), text(args, "revision")) catch { e => fail stop(mut ctx, e) }
+    let geometry = result.at("geometry_comparison")
+    let (before, after) = (geometry.at("baseline"), geometry.at("candidate"))
+    let actions: Vec<str> = if before.truthy() && after.truthy() {
+        let quoted = "${shlex.quote(versioning.py_str(before.at("path")))} ${shlex.quote(versioning.py_str(after.at("path")))}"
+        ["agentcad diff ${quoted} --no-daemon${root(ctx)} — compare the exact saved occupied geometry"]
+    } else {
+        [
+            "agentcad changes show ${versioning.py_str(result.at("candidate").at("revision_id"))}${root(ctx)} — inspect retained source and failure evidence",
+        ]
+    }
+    emit(mut ctx, "compare", result, actions)
+}
+
+priv fn finish(mut ctx: project.Ctx, move reply: changes_core.requests.Reply) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    changes_core.experimental.emit(mut ctx, reply.payload, true)
+    if reply.code == 0 {} else { fail .Exit(reply.code.to_i32()) }
+}
+
+priv fn recover(mut ctx: project.Ctx, args: cmdline.Args, action: str) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let status = args.flag("request_status")
+    options(mut ctx, !status)?
+    load_manifest(mut ctx)?
+    let revision = args.str("revision")
+    let source = args.str("source")
+    let label = args.str("label")
+    let params = args.str("params")
+    let key = text(args, "idempotency_key")
+    if status {
+        if revision.is_some() || source.is_some() || label.is_some() || params.is_some() {
+            fail stop(mut ctx, versioning.Error.project(
+                "recovery_status_options",
+                "Status accepts only the key and build directory.",
+                "Omit revision, source, label and params with --status.",
+            ))
+        }
+    } else if revision.is_none() || label.is_none() || (action == "repair" && source.is_none()) {
+        fail stop(mut ctx, versioning.Error.project(
+            "recovery_inputs_required",
+            "Supply a revision, --label, and an edited Python source for repair.",
+            "See agentcad docs changes; use --status with a key to read an existing operation.",
+        ))
+    }
+    let request = changes_core.recovery.RecoveryRequest.new(ctx.layout.clone(), action, key) catch { e => fail stop(mut ctx, e) }
+    let found: Result<Option<changes_core.requests.Reply>, versioning.Error> = if status { (try request.status()).map { move r => .Some(r) } } else { (try request.check(revision ?? "", source, label ?? "", params)) }
+    match move found {
+        .Ok(.Some(reply)) => finish(mut ctx, reply)?
+        .Ok(.None) => {
+            // A repair runs the edited script.
+            if action != "restore" { fail project.Stop.Defer }
+            match (try request.restore(revision ?? "", label ?? "")) {
+                .Ok(reply) => finish(mut ctx, reply)?
+                .Err(e) => fail stop(mut ctx, e)
+            }
+        }
+        .Err(e) => fail stop(mut ctx, e)
+    }
+}
+
+pub fn restore(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } { recover(mut ctx, args, "restore")? }
+
+pub fn repair(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } { recover(mut ctx, args, "repair")? }

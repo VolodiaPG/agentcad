@@ -1,0 +1,77 @@
+// `part_overlap.bounded_overlaps`: the shared volume of part pairs, computed in a forked copy under a time limit.
+// Finished pairs survive a timeout. `overlaps` has the signature `geom_validation::guidance::Overlaps`.
+namespace build_core.overlap
+
+priv const MAX_PAIRS: u64 = 128
+
+priv const TIMEOUT_S: f64 = 5.0
+
+priv fn unavailable(move reason: json.Json) -> json.Json { json.obj([("status", .Str("unavailable")), ("reason", reason)]) }
+
+priv fn check(a: geom_base.Shape, b: geom_base.Shape) -> json.Json needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let nobody = compare.Recorder.new()
+    let found = compare.compare_with_fallback(a, b, mut nobody)
+    // Voxels can't prove an overlap, so only the exact answer counts.
+    let approximate = text.is(found.data.str_at("accuracy"), "approximate")
+    if approximate || !found.available() {
+        let failed = if approximate { found.data.at("exact_attempt") } else { seq.lent(found.data) }
+        if !approximate || found.data.has("exact_attempt") { return unavailable(failed.get("reason").cloned() ?? .Str("solid_comparison_unavailable")) }
+    }
+    // An empty shared region has no properties to ask for; its rounded volume is then the answer.
+    let measured: Option<f64> = if found.shared is .Some(shape) && kernel.call("properties", json.obj([("shape", .Int(shape.at0))])).ok() is .Some(p) { p.num_at("volume") } else { .None }
+    let volume: Option<f64> = if measured is .Some(first) { .Some(first) } else { found.data.at("volumes").num_at("shared") }
+    match volume {
+        .Some(v) if v.is_finite() && v >= 0.0 => {
+            let tolerance = 1.0e-6f64.max(check_largest(found, "reference").max(check_largest(found, "candidate")) * 1.0e-12)
+            json.obj([("status", .Str("complete")), ("volume_mm3", .Float(v)), ("volume_tolerance_mm3", .Float(tolerance))])
+        }
+        _ => unavailable(.Str("solid_comparison_failed"))
+    }
+}
+
+priv fn check_largest(found: compare.Comparison, name: str) -> f64 {
+    (if found.data.get("volumes") is .Some(v) && v.get(name) is .Some(v) { v.num() } else { Option<f64>.None }) ?? 0.0
+}
+
+/// Writes each row as soon as it is known, so that a timeout keeps the earlier ones.
+priv fn run(shapes: [geom_base.Shape], pairs: [(u64, u64)], results: str) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for (a, b) in pairs {
+        let row = check(shapes[a], shapes[b])
+        let _ = try files.append(results, text.bytes("${row.dumps()}\n"))
+    }
+}
+
+pub fn overlaps(shapes: [geom_base.Shape], pairs: [(u64, u64)]) -> Vec<json.Json> needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let rows: Vec<json.Json> = [unavailable(.Str("pair_limit")) for _ in pairs]
+    let selected = pairs[..std.num.min(pairs.len(), MAX_PAIRS)]
+    if selected.is_empty() { return rows }
+    let folder = (try geom_validation.worker.scratch("agentcad-part-overlap-"))
+    let reason = "worker_failed"
+    let done = ""
+    if folder is .Ok(folder) {
+        let results = paths.join(folder, "results.jsonl")
+        let child = geom_validation.worker.split()
+        if child == 0 {
+            run(shapes, selected, results)
+            geom_validation.worker.leave(0)
+        }
+        if child > 0 {
+            reason = match geom_validation.worker.wait(child, .Some(TIMEOUT_S)) {
+                .None => "timeout"
+                .Some(0) => "worker_result_missing"
+                .Some(_) => "worker_failed"
+            }
+        }
+        done = (try files.read_text(results)).ok() ?? ""
+        let _ = try files.remove_all(folder)
+    }
+    let count: u64 = 0
+    for row in mut rows {
+        if count == selected.len() { break }
+        count += 1
+        row = unavailable(.Str(reason.clone()))
+    }
+    let right: Vec<str> = [line.to_owned() for line in std.text.lines_views(done)]
+    for i in 0..std.num.min(rows.len(), right.len()) { if json.parse(right[i]) is .Ok(found) { rows[i] = found } }
+    rows
+}

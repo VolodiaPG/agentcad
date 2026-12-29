@@ -1,0 +1,116 @@
+// image_delivery.py: saved PNG bytes to a workspace that the client names. No geometry work.
+namespace inspection.png
+
+priv const MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024
+
+priv fn refused(reason: str, move message: str) -> inspection.Failure { inspection.Failure.of("ImageDeliveryError", message, reason) }
+
+/// The bytes and resolved name of a saved PNG, read under its cache.
+priv fn saved_png(file: str) -> (str, Vec<u8>) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let path = inspection.util.absolute(file)
+    if geom_step.suffix(path).lower() != ".png" { fail refused("invalid_image", "Delivery accepts saved PNG files only.") }
+    // The Inspect cache's lifetime holds, and protects the read from eviction.
+    let folder = inspection.util.parent(path)
+    if geom_step.name(folder) != "inspection" { return read_png(path)? }
+    let root = inspection.util.parent(folder)
+    let layout = project.layout.resolve(.None, .Some(root)) catch { f => fail refused("image_unavailable", f.message) }
+    let lease = inspection.cache.Lease.open(layout, .Some(root), [path.clone()]) catch { e => fail saved_png_unavailable(e) }
+    defer inspection.cache.Lease.close(move lease)
+    lease.validate([path.clone()], .None) catch { e => fail saved_png_unavailable(e) }
+    read_png(path)?
+}
+
+/// Reads a PNG file that must not change in the meantime.
+priv fn read_png(path: str) -> (str, Vec<u8>) needs { std.sys.Fs } fails { inspection.Failure } {
+    if inspection.util.is_link(path) { fail refused("invalid_image", "Image delivery cannot read a symlink.") }
+    let before = saved_png_stamp(path) catch { e => fail saved_png_io(path, e) }
+    if !before.0 || before.1 < 8 || before.1 > MAX_IMAGE_BYTES { fail refused("invalid_image", "Use a regular, nonempty PNG of at most 128 MiB.") }
+    let data = files.read(path) catch { e => fail saved_png_io(path, e) }
+    if !seq.starts_with(data, PNG_START) { fail refused("invalid_image", "Saved file is not a PNG image.") }
+    if ((saved_png_stamp(path) catch { e => fail saved_png_io(path, e) }) != before) {
+        fail refused("image_changed", "Source image changed during delivery; request a fresh reference.")
+    }
+    (text.copy(path), data)
+}
+
+priv fn saved_png_unavailable(move e: inspection.Failure) -> inspection.Failure { if e.kind == "ImageDeliveryError" { e } else { refused("image_unavailable", e.message) } }
+
+priv fn saved_png_io(path: str, move e: std.sys.IoError) -> inspection.Failure { refused("image_unavailable", geom_manifest.os_text(e, path)) }
+
+priv fn saved_png_stamp(path: str) -> (bool, u64, i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = files.stat(path)?
+    (found.kind == .File, found.len, found.modified.ns)
+}
+
+priv fn reference(move path: str, data: [u8]) -> json.Json {
+    json.obj([
+        ("source_path", .Str(path)),
+        ("sha256", .Str(geom_base.sha256(data))),
+        ("mime_type", .Str("image/png")),
+        ("total_bytes", .Int(data.len().to_i64())),
+    ])
+}
+
+/// `image_reference`
+pub fn image_reference(file: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    (try saved_png(file)).map { move one =>
+        let (path, data) = one
+        reference(path, data)
+    }?
+}
+
+/// `read_saved_png`
+pub fn read_saved_png(file: str, sha256_: str, max_bytes: u64) -> Vec<u8> needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let (_, data) = saved_png(file)?
+    if data.len() > max_bytes { fail refused("image_too_large", "Saved PNG exceeds the viewer limit.") }
+    if geom_base.sha256(data) != sha256_ {
+        fail refused("image_hash_mismatch", "Saved PNG changed before display preparation; no replacement image was used.")
+    }
+    data
+}
+
+/// `validate_delivery_dir`
+pub fn validate_delivery_dir(delivery_dir: str) -> str needs { std.sys.Fs } fails { inspection.Failure } {
+    if !delivery_dir.starts_with("/") {
+        fail refused("invalid_delivery_dir", "delivery_dir must be the current client-supplied absolute workspace directory.")
+    }
+    if !files.is_dir(delivery_dir) {
+        fail refused(
+            "delivery_dir_unavailable",
+            "The delivery directory does not exist on this server filesystem. Supply an existing shared workspace directory.",
+        )
+    }
+    geom_step.posix(delivery_dir)
+}
+
+/// `deliver_png`: copies the pinned bytes, without ever overwriting.
+pub fn deliver_png(file: str, sha256_: str, delivery_dir: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    if !inspection.util.is_hex(sha256_, 64) {
+        fail refused("invalid_image_hash", "sha256 must be the saved image's 64-character SHA-256.")
+    }
+    let directory = validate_delivery_dir(delivery_dir)?
+    let target = inspection.util.join(directory, "agentcad-${sha256_}.png")
+    let (path, data) = saved_png(file)?
+    if geom_base.sha256(data) != sha256_ {
+        fail refused(
+            "image_hash_mismatch",
+            "Source image hash changed; no replacement bytes were delivered. Use the original saved image and hash.",
+        )
+    }
+    let fresh = versioning.publish_new(target, data) catch { e => fail refused("delivery_write_failed", "Cannot publish the PNG in the supplied workspace: ${e.message}") }
+    let status = "copied"
+    if !fresh {
+        let existing = image_reference(target) catch { _ => fail refused("delivery_conflict", "The existing destination is not the expected regular PNG; it was left unchanged.") }
+        if !text.is(existing.str_at("sha256"), sha256_) {
+            fail refused("delivery_conflict", "The existing destination has different bytes; it was left unchanged.")
+        }
+        status = "reused"
+    }
+    let out = reference(path, data)
+    out.set("delivered_path", .Str(target))
+    out.set("status", .Str(status.clone()))
+    out
+}
+
+/// How each PNG file begins.
+pub const PNG_START: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]

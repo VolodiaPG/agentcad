@@ -1,0 +1,196 @@
+// commands/view.py: GLB files for STEP and BREP inputs, the comparison images and the review data. `diff` uses them too.
+namespace cmd_viewer.models
+
+/// A GLB to show, and the geometry behind it for a STEP or BREP input.
+pub struct Model {
+    glb: str,
+    shape: Option<geom_base.Shape>,
+}
+
+priv fn newer(glb: str, step: str) -> bool needs { std.sys.Fs } {
+    let filled = (try files.stat(glb)).map { move m => m.len > 0 }.unwrap_or(false)
+    filled
+        && (match (newer_time(glb), newer_time(step)) { (.Some(a), .Some(b)) if a >= b - 1.0e-3 => true, _ => false })
+}
+
+priv fn newer_time(p: str) -> Option<f64> needs { std.sys.Fs } {
+    if (try files.stat(p)) is .Ok(found) { .Some(found.modified.ns.to_f64() / 1.0e9) } else { .None }
+}
+
+/// Writes the GLB, with the recorded parts naming its nodes when they cover the shape.
+priv fn export(shape: geom_base.Shape, glb: str, parts: [json.Json]) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let named: Vec<geom_export.Part> = []
+    if !parts.is_empty() {
+        if render.parts.saved_render_parts(shape.at0, json.Json.Arr(parts.to_vec()))? is .Some(mapped) {
+            for i in 0..std.num.min(mapped.len(), parts.len()) {
+                let saved = parts[i]
+                let name = if saved.at("id").truthy() { geom_base.py_str(saved.at("id")) } else if saved.at("name").truthy() { geom_base.py_str(saved.at("name")) } else { "part_${i}" }
+                if mapped[i].shape is .Some(s) { named.push(geom_export.Part { shape: geom_base.Shape { at0: s }, name, color: saved.get("color").cloned() }) }
+            }
+        }
+    }
+    geom_export.glb(shape, text.copy(glb), geom_export.LINEAR_DEFLECTION, named)
+}
+
+/// `_resolve_to_glb_and_shape`. The inner Err is the command's error message. `loaded` is the file's shape, when
+/// the caller read it already.
+pub fn resolve(layout: project.layout.Layout, file: str, need_shape: bool, loaded: Option<geom_base.Shape>) -> Result<Model, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { project.layout.Fault } {
+    let path = paths.resolve(file)
+    if !files.exists(path) { return .Err("File '${file}' not found") }
+    let suffix = viewer.util.suffix(path).lower()
+    if (!seq.any([".glb", ".step", ".stp", ".brep"], { s => s == suffix })) { return .Err("Unsupported format '${suffix}'. Use .glb, .step, or .brep") }
+    if suffix == ".glb" { return .Ok(Model { glb: path, shape: .None }) }
+    let recorded = viewer.canonical.resolve_recorded_version_assets(layout, path.clone())
+    let own = if recorded is .Some(r) { path == paths.resolve(paths.join(r.version_dir, "output.step")) } else { false }
+    if own {
+        if ((if ((if recorded is .Some(r) { r.glb.clone() } else { Option<str>.None })) is .Some(g) && newer(g, path) { Option<str>.Some(g) } else { Option<str>.None }) is .Some(glb)) {
+            if !need_shape { return .Ok(Model { glb, shape: .None }) }
+            return resolve_load(loaded, path).map { move shape => Model { glb, shape: .Some(shape) } }
+        }
+    }
+    let shape = match resolve_load(loaded, path) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let glb = paths.join(viewer.render.derived_dir(layout, "view", [path.clone()])?, "${viewer.util.stem(path)}.glb")
+    if layout.configured() { glb = layout.artifact_path(glb.clone())? }
+    let parts: Vec<json.Json> = if recorded is .Some(r) && own { r.parts.clone() } else { [] }
+    export(shape, glb, parts).map { move _ => Model { glb, shape: .Some(shape) } }
+}
+
+priv fn resolve_load(loaded: Option<geom_base.Shape>, path: str) -> Result<geom_base.Shape, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match loaded { .Some(s) => .Ok(s), .None => geom_step.load(text.copy(path), .None) }
+}
+
+/// Runs a phase whose failure ends the command.
+priv fn observed<T>(mut recorder: compare.Recorder, name: str, run: () -> Result<T, str>) -> Result<T, str> needs { compare.Watch, std.sys.Clock } {
+    let phase = recorder.start(name)
+    let result = run()
+    match result {
+        .Ok(_) => recorder.finish(phase, "success", "")
+        .Err(e) => recorder.finish(phase, "failed", "RuntimeError: ${e}")
+    }
+    result
+}
+
+pub struct Images {
+    side: str,
+    overlay: str,
+    projection: json.Json,
+}
+
+/// `_render_diff_png` and `_render_diff_overlay_png`.
+pub fn images(mut recorder: compare.Recorder, a: geom_base.Shape, b: geom_base.Shape, glb_a: str, glb_b: str, out_dir: str) -> Result<Images, str> needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (name_a, name_b) = viewer.render.diff_name_parts(glb_a, glb_b)
+    let (label_a, label_b) = viewer.render.diff_display_labels(glb_a, glb_b)
+    let side = paths.join(out_dir, "diff_${name_a}_${name_b}.png")
+    let overlay = paths.join(out_dir, "diff_${name_a}_${name_b}_overlay.png")
+    let views = observed(
+        mut recorder,
+        "comparison_rendering",
+        { => render.compose.render_diff_side_by_side(a.at0, b.at0, label_a, label_b, side, 512, 512, [], [], .None) },
+    )?
+    let projection = observed(
+        mut recorder,
+        "projection_comparison",
+        { => render.compose.render_diff_overlay(a.at0, b.at0, label_a, label_b, overlay, 1024, 1024, [], [], .Some(views)) },
+    )?
+    .Ok(Images { side, overlay, projection })
+}
+
+/// The difference artifacts of an available comparison: (GLB, PNG). It ends the export phase either way.
+pub fn volume_files(mut recorder: compare.Recorder, comparison: Option<view compare.Comparison>, glb_a: str, glb_b: str, out_dir: str) -> Option<(str, str)> needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let comparison: view compare.Comparison = match comparison {
+        .Some(c) if c.available() => c
+        _ => {
+            recorder.skip("difference_artifact_export", "3D comparison produced no exportable geometry.")
+            return .None
+        }
+    }
+    let (name_a, name_b) = viewer.render.diff_name_parts(glb_a, glb_b)
+    let base_ = paths.join(out_dir, "diff_${name_a}_${name_b}_volume")
+    // `Path.with_suffix` replaces what follows the last dot of the whole name.
+    let (glb, png) = (paths.with_extension(base_, "glb"), paths.with_extension(base_, "png"))
+    let phase = recorder.start("difference_artifact_export")
+    // The numbers stay authoritative when the files can't be written.
+    match compare.write_artifacts(comparison, glb, png) {
+        .Ok(true) => {
+            recorder.finish(phase, "success", "")
+            .Some((glb, png))
+        }
+        _ => {
+            recorder.finish(phase, "unavailable", "3D difference artifacts were not available.")
+            .None
+        }
+    }
+}
+
+priv fn review_error(move message: str) -> str {
+    "${message} Review mode requires a STEP/STP source model (or BREP) so agentcad can measure B-rep geometry."
+}
+
+/// `_load_spec_json`
+priv fn spec_of(spec_file: str) -> Result<json.Json, str> needs { std.sys.Fs } {
+    let raw = match (try files.read_text(spec_file)) {
+        .Ok(t) => t
+        .Err(e) => if e.kind == std.sys.IoKind.NotFound { return .Err("Spec file '${spec_file}' not found") } else { return .Err("Spec file '${spec_file}' could not be read: ${files.reason(e)}") }
+    }
+    let data = match json.parse(raw) { .Ok(v) => v, .Err(why) => return .Err({
+        let message = if text.rfind(why, ": line ") is .Some(at) { why[..at].clone() } else { why.clone() }
+        "Spec file '${spec_file}' is not valid JSON: ${message}"
+    }) }
+    let errors = cmd_check_spec.validate_spec(data)
+    if !errors.is_empty() { return .Err("Spec file does not match check-spec schema: ${text.join(errors, "; ")}") }
+    .Ok(data)
+}
+
+/// `_build_review_payload`, for a command that asked for review data.
+pub fn review(file: str, include_measure: bool, spec_file: Option<view str>, include_validation: bool) -> Result<Option<json.Json>, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !include_measure && spec_file.is_none() && !include_validation { return .Ok(.None) }
+    let path = paths.resolve(file)
+    let shown = path.clone()
+    if !files.exists(path) { return .Err("File '${file}' not found") }
+    if (!seq.any([".step", ".stp", ".brep"], { s => s == viewer.util.suffix(path).lower() })) { return .Err(review_error("Unsupported review input '${viewer.util.suffix(path)}'.")) }
+    let detection = geom_step.detect.detect(shown)
+    if !text.is(detection.str_at("category"), "tier0_brep") { return .Err(review_error("Could not measure '${file}' for viewer review.")) }
+    let spec: Option<json.Json> = match spec_file { .Some(s) => .Some(spec_of(s)?), .None => .None }
+    let options = cmd_measure.Options.new()
+    if spec is .Some(spec) {
+        let features = spec.at("features").items()
+        options.precise_cylinders = seq.any(features, { f => review_kind(f) == "positioned_cylinders" })
+        options.probe_boxes = [f.at("box_mm").to_owned() for f in features if review_kind(f) == "keepout" || review_kind(f) == "material"]
+    }
+    let measurement = match cmd_measure.payload(shown, detection, options) { .Ok(v) => v, .Err(e) => return .Err(review_unmeasured(file, e)) }
+    let check: Option<json.Json> = if spec is .Some(s) { .Some(cmd_check_spec.check_measurement(mut measurement, s)) } else { .None }
+    let review = json.obj([("measure", measurement.clone())])
+    if include_validation {
+        let report = measurement.at("validation").to_owned()
+        let shape = geom_step.load(shown, .None)?
+        let markers = geom_validation.guidance.validation_markers(shape, report)?
+        review.set("validation", report)
+        review.set("validation_markers", .Arr(markers))
+    }
+    if check is .Some(check) && spec_file is .Some(spec_file) {
+        let metrics = measurement.at("metrics").to_owned()
+        let spec_path = paths.resolve(spec_file).clone()
+        let passed = if check.get("passed") is .Some(p) { p.truthy() } else { false }
+        let next = if passed { ["record this check-spec result with the completed model", "agentcad measure ${shown}"] } else {
+            [
+                "revise the CAD so each missing or failed feature matches the spec",
+                "agentcad check-spec ${shown} ${spec_path}",
+            ]
+        }
+        check.update(json.obj([
+            ("command", .Str("check-spec")),
+            ("status", .Str("success")),
+            ("file", .Str(shown.clone())),
+            ("spec_file", .Str(spec_path)),
+            ("validity", cmd_measure.validity_from_metrics(metrics, .None)),
+            ("metrics", metrics),
+            ("next_actions", json.arr(next)),
+        ]))
+        review.set("check_spec", check.clone())
+    }
+    .Ok(.Some(review))
+}
+
+priv fn review_kind(f: json.Json) -> str { (f.str_at("type") ?? "").to_owned() }
+
+priv fn review_unmeasured(file: str, move why: str) -> str { "Could not measure '${file}' for viewer review: ${why}" }

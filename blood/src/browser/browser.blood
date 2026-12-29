@@ -1,0 +1,27 @@
+// `webbrowser.open` on macOS: the programs of `BROWSER` first, then the system's `open`.
+namespace browser
+
+/// Runs a program to its end, with this program's own streams. True if it reports success.
+priv fn started(program: str, arguments: [str]) -> bool needs { std.sys.Process } {
+    let command = std.sys.Command {
+        program: text.copy(program),
+        args: arguments.to_vec(),
+        cwd: "",
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    if (try std.sys.Process.run_status(command)) is .Ok(done) { done.status == .Code { code: 0 } } else { false }
+}
+
+pub fn open(link: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("BROWSER") is .Some(chosen) {
+        for entry in std.text.split_views(chosen, ":") {
+            let words: Vec<str> = [word.to_owned() for word in std.text.words_views(entry)]
+            if words.is_empty() { continue }
+            let program = seq.remove(mut words, 0)
+            if started(program, viewer.proc.addressed(words, link)) { return true }
+        }
+    }
+    started("/usr/bin/open", [text.copy(link)])
+}

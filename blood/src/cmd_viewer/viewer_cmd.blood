@@ -1,0 +1,171 @@
+// `agentcad viewer` (commands/viewer.py).
+namespace cmd_viewer.viewer_cmd
+
+/// What the project's viewer shows now, for the capabilities and the handoff context.
+priv struct Active {
+    version: json.Json,
+    label: json.Json,
+    revision_id: json.Json,
+    has_b: bool,
+    has_parts: bool,
+    has_agent_view: bool,
+    has_review: bool,
+}
+
+priv fn active(ctx: project.Ctx, home: viewer.live.Home) -> Result<Active, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let record = if home.has_config() { viewer.live.record(home, viewer.live.project_token(home, ctx.layout.build_root)?)? } else { json.obj([]) }
+    let shown = {
+        let answer: Option<view json.Json> = .None
+        for k in ["active", "latest", "last_view"] {
+            if record.get(k) is .Some(found) {
+                if found.truthy() {
+                    answer = .Some(found)
+                    break
+                }
+            }
+        }
+        answer
+    }.cloned() ?? json.obj([])
+    let kind: view str = shown.str_at("kind") ?? ""
+    let out = Active {
+        version: active_field(shown, "version"),
+        label: active_field(shown, "label"),
+        revision_id: active_field(shown, "revision_id"),
+        has_b: kind == "diff",
+        has_parts: kind == "parts_view",
+        has_agent_view: kind == "parts_view",
+        has_review: active_field(shown, "revision_id").truthy(),
+    }
+    if !out.version.is_null() && files.is_file(ctx.layout.manifest_path()) {
+        // Whatever is wrong here leaves what the record says.
+        if (try ctx.layout.read_manifest(false)) is .Ok(manifest) {
+            let versions_ = if manifest.get("versions") is .Some(v) { v.items().to_vec() } else { [] }
+            let entry: Option<view json.Json> = {
+                let found: Option<view json.Json> = .None
+                for back in 0..versions_.len() {
+                    let v = versions_[versions_.len() - 1 - back]
+                    if (match (v.num_at("version"), out.version.num()) {
+                        (.Some(a), .Some(b)) => a == b
+                        _ => seq.is(v.get("version"), out.version)
+                    }) {
+                        found = .Some(versions_[versions_.len() - 1 - back])
+                        break
+                    }
+                }
+                found
+            }
+            if entry is .Some(entry) {
+                if (try ctx.layout.version_dir(entry)) is .Ok(folder) {
+                    if viewer.util.read_json(paths.join(folder, "meta.json")) is .Ok(meta) {
+                        let meta = meta ?? json.obj([])
+                        if meta.at("viewer_context").at("models").has("b") { out.has_b = true }
+                        if (if meta.get("parts") is .Some(p) { p.truthy() } else { false }) { out.has_parts = true }
+                        if (seq.any(["preview.png", "diff_side.png", "diff_overlay.png", "diff_volume.png"], { n => files.is_file(paths.join(folder, n)) })) { out.has_agent_view = true }
+                        if !out.label.truthy() {
+                            out.label = (if ((if meta.get("label") is .Some(l) && l.truthy() { Option<view json.Json>.Some(l) } else { Option<view json.Json>.None })) is .Some(first) { Option<view json.Json>.Some(first) } else { entry.get("label") }).cloned() ?? json.Json.Null
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn active_field(shown: json.Json, key: str) -> json.Json { shown.at(key).to_owned() }
+
+priv enum Fail {
+    Message(str),
+    Stop(project.Stop),
+}
+
+pub fn Fail.from_string(move m: str) -> Fail { .Message(m) }
+
+priv fn say(message: str) -> Fail { .Message(text.copy(message)) }
+
+priv fn respond(mut ctx: project.Ctx, args: cmdline.Args) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    let action = (args.str("action") ?? "open").to_owned()
+    let viewer_config: Option<json.Json> = match viewer.config.build(cmd_viewer.flags(args)) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+    let reset = args.flag("reset_config")
+    let configures = viewer_config.is_some() || reset
+    if reset && viewer_config.is_some() { fail say("Cannot combine --reset-config with viewer configuration options.") }
+    let reading = action == "status" || action == "stop"
+    if reading && configures {
+        fail .Message(
+            "Viewer configuration options require 'viewer configure' or 'viewer open', not 'viewer ${action}'.",
+        )
+    }
+    if action == "configure" && !configures {
+        fail say(
+            "Provide at least one configuration option (such as --mode, --camera, --comments-open, --config-json) or --reset-config.",
+        )
+    }
+    let home = viewer.live.Home.for_layout(ctx.layout) catch { f => fail .Stop(project.Stop.from_fault(f)) }
+    let root = ctx.layout.build_root.clone()
+    if !reading {
+        // The change workflow's guard over its own history is Python's to judge.
+        let changes = paths.join(root, ".agentcad/changes")
+        if files.exists(paths.join(changes, "working.json")) || files.exists(paths.join(changes, "attempts")) { fail .Stop(project.Stop.Defer) }
+        if home.has_config() {
+            let record = match (viewer.live.record(
+                home,
+                match viewer.live.project_token(home, root) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) },
+            )) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+            if (if record.get("experimental_changes") is .Some(v) { v.truthy() } else { false }) { fail .Stop(project.Stop.Defer) }
+        }
+    }
+    if action == "status" {
+        ctx.quiet = true
+        if !home.has_config() { return json.obj([("running", .Bool(false)), ("port", json.Json.Null)]) }
+        let result = match viewer.live.service_status(home, true) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+        let record = match (viewer.live.record(
+            home,
+            match viewer.live.project_token(home, root) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) },
+        )) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+        if record.some("viewer_config") is .Some(c) { result.set("viewer_config", c.to_owned()) }
+        return result
+    }
+    if action == "stop" {
+        return match viewer.live.stop_service(home) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+    }
+    let result = if action == "configure" {
+        match viewer.live.configure_project(home, root, seq.as_view(viewer_config), args.flag("open_browser"), reset) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+    } else if configures {
+        match viewer.live.configure_project(home, root, seq.as_view(viewer_config), true, reset) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+    } else {
+        match viewer.live.open_project(home, root) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+    }
+    let shown = match active(ctx, home) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+    let capabilities = viewer.canonical.viewer_capabilities(result, shown.has_b, shown.has_parts, shown.has_agent_view, shown.has_review)
+    result.set("viewer_capabilities", capabilities)
+    let revision = shown.revision_id.str().cloned()
+    let context = viewer.canonical.viewer_handoff_context(
+        ctx.layout,
+        shown.version,
+        seq.as_view(revision),
+        shown.label,
+        .None,
+        cmd_viewer.selected_entities(viewer_config),
+    )
+    result.set("context", context)
+    result
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    if args.flag("experimental_changes") || args.str("revision").is_some() { fail project.Stop.Defer }
+    if ctx.layout.configured() && files.exists(ctx.layout.manifest_path()) { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
+    let response = json.obj([("command", .Str("viewer"))])
+    match (try respond(mut ctx, args)) {
+        .Ok(result) => {
+            response.set("status", .Str("success"))
+            response.update(result)
+            ctx.emit(response)
+        }
+        .Err(.Message(message)) => {
+            response.set("status", .Str("error"))
+            response.set("message", .Str(message))
+            fail ctx.fail_(response)
+        }
+        .Err(.Stop(stop)) => fail stop
+    }
+}

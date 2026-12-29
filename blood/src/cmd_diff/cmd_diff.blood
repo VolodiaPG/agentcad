@@ -1,0 +1,440 @@
+// `agentcad diff` (commands/diff.py).
+namespace cmd_diff
+
+priv fn refuse(mut ctx: project.Ctx, move message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    ctx.fail_(json.obj([("command", .Str("diff")), ("status", .Str("error")), ("message", .Str(message))]))
+}
+
+/// `_scalar_diff`
+priv fn changed(old: json.Json, new: json.Json) -> json.Json {
+    if json.same(old, new) { json.Json.Null } else { json.obj([("from", old.clone()), ("to", new.clone())]) }
+}
+
+priv fn sorted(move keys: Vec<str>) -> Vec<str> {
+    let keys = keys
+    keys.sort()
+    keys.dedup()
+    keys
+}
+
+priv fn keys_of(row: json.Json) -> Vec<str> { [k.clone() for (k, _) in row.entries()] }
+
+/// `_compute_set_diff`
+priv fn set_diff(old: [str], new: [str]) -> json.Json {
+    let (old, new) = (sorted(old.to_vec()), sorted(new.to_vec()))
+    json.obj([
+        ("added", json.arr(set_diff_only(new, old, false))),
+        ("removed", json.arr(set_diff_only(old, new, false))),
+        ("unchanged", json.arr(set_diff_only(old, new, true))),
+    ])
+}
+
+priv fn set_diff_only(a: [str], b: [str], within: bool) -> Vec<str> { [k.clone() for k in a if text.among(k, b) == within] }
+
+/// The change of each key of two objects, in the order of the sorted keys.
+priv fn each_change(a: json.Json, b: json.Json) -> Vec<(str, json.Json)> {
+    let keys = keys_of(a)
+    keys.append_move(keys_of(b))
+    {
+        let out: Vec<(str, json.Json)> = []
+        for k in move sorted(keys) {
+            let change = changed(a.at(k).to_owned(), b.at(k).to_owned())
+            out.push((k, change))
+        }
+        out
+    }
+}
+
+/// `_resolve_version`: the place of the version in `versions_`.
+priv fn version(versions_: [json.Json], reference: str) -> Option<u64> {
+    if text.int(reference.trim_view()) is .Some(number) {
+        if seq.position(versions_, { v => seq.is(v.int_at("version"), number) }) is .Some(i) { return .Some(i) }
+    }
+    seq.position(versions_, { v => text.is(v.str_at("label"), reference) })
+}
+
+/// `_part_keys` and `dict(zip(...))`
+priv fn keyed(parts: [json.Json]) -> Vec<(str, json.Json)> {
+    let out: Vec<(str, json.Json)> = []
+    for i in 0..parts.len() {
+        let id: Option<str> = if parts[i].get("id") is .Some(value) && !value.is_null() { .Some(geom_base.py_str(value)) } else { .None }
+        let fallback = if id is .Some(value) { "part_${value}" } else { "$i" }
+        let key = if id is .Some(value) && parts[i].has("id_source") { value } else {
+            let name = keyed_name(parts[i])
+            let count: u64 = 0
+            if name is .Some(n) { for p in parts { if text.is(keyed_name(p), n) { count += 1 } } }
+            if count == 1 { name ?? fallback } else { fallback }
+        }
+        match seq.position(out, { pair => pair.0 == key }) {
+            .Some(at) => { out[at].1 = parts[i].clone() }
+            .None => out.push((key, parts[i].clone()))
+        }
+    }
+    out
+}
+
+priv fn keyed_name(p: json.Json) -> Option<str> {
+    if p.get("name") is .Some(value) && !value.is_null() { .Some(geom_base.py_str(value)) } else { .None }
+}
+
+priv fn part_changes(old: [json.Json], new: [json.Json]) -> Option<json.Json> {
+    let (a, b) = (keyed(old), keyed(new))
+    if a.is_empty() && b.is_empty() { return .None }
+    let ids = set_diff(part_changes_names(a), part_changes_names(b))
+    // `names` is the same as `ids`, for older callers.
+    let out = json.obj([("ids", ids.clone()), ("names", ids)])
+    for key in move sorted(part_changes_names(a)) {
+        let (before, after): (view json.Json, view json.Json) = match ((seq.find(a, { r => r.0 == key }), seq.find(b, { r => r.0 == key }))) {
+            (.Some(x), .Some(y)) => (seq.lent(x.1), seq.lent(y.1))
+            _ => continue
+        }
+        let row = json.obj([
+            ("name", changed(before.at("name").to_owned(), after.at("name").to_owned())),
+            ("color", changed(before.at("color").to_owned(), after.at("color").to_owned())),
+        ])
+        for (metric, change) in move each_change(before.at("metrics").to_owned(), after.at("metrics").to_owned()) { row.set(metric, change) }
+        out.set(key, row)
+    }
+    .Some(out)
+}
+
+priv fn part_changes_names(rows: [(str, json.Json)]) -> Vec<str> { [r.0.clone() for r in rows] }
+
+/// `_add_exact_recovery_suggestion`
+priv fn suggest(mut data: json.Json, a: str, b: str) {
+    let command = "agentcad diff ${shlex.quote(a)} ${shlex.quote(b)}"
+    if data.has("exact_attempt") { data.edit_at("exact_attempt") { mut exact => suggest_exact(mut exact, command) } } else { suggest_exact(mut data, command) }
+    data.edit_at("approximate_attempt") { mut approximate =>
+        if text.is(approximate.str_at("status"), "timeout") {
+            let text_ = "Retry this saved-model comparison with `AGENTCAD_APPROX_DIFF_TIMEOUT_S=${suggest_later(approximate)} ${command}`; do not rerun the CAD build or import."
+            approximate.set("suggestion", .Str(text_))
+        }
+    }
+}
+
+priv fn suggest_later(row: json.Json) -> str { pyfmt.general(60.0f64.max((row.num_at("timeout_s") ?? 0.0) * 2.0)) }
+
+/// `os.path.expanduser` and `Path`'s own cleaning.
+priv fn pathlike(reference: str) -> str needs { std.sys.Env } {
+    let text_ = text.copy(reference)
+    if reference == "~" || reference.starts_with("~/") { if std.sys.Env.var("HOME") is .Some(home) { text_ = "${home}${reference[1..]}" } }
+    viewer.util.pure(text_).clone()
+}
+
+priv fn looks_like_file(reference: str) -> bool needs { std.sys.Env } {
+    let suffix = viewer.util.suffix(pathlike(reference)).lower()
+    suffix == ".step" || suffix == ".stp" || suffix == ".brep" || reference.contains("/")
+        || reference.contains("\\")
+}
+
+/// `_relative_to_cwd`
+priv fn shown(ctx: project.Ctx, path: str) -> str needs { std.sys.Fs } {
+    if ctx.layout.configured() { return paths.resolve(path).clone() }
+    paths.relative_to(path, paths.cwd()) ?? text.copy(path)
+}
+
+/// `_file_display_labels`
+priv fn file_labels(a: str, b: str) -> (str, str) {
+    let (name_a, name_b) = (viewer.util.file_name(a), viewer.util.file_name(b))
+    if name_a != name_b { return (name_a, name_b) }
+    (file_labels_above(a, name_a), file_labels_above(b, name_b))
+}
+
+priv fn file_labels_above(p: str, name: str) -> str {
+    "${if paths.parent(p) is .Some(value) { viewer.util.file_name(value) } else { "" }}/${name}"
+}
+
+priv struct Compared {
+    comparison: Option<compare.Comparison>,
+}
+
+priv fn load(path: str) -> Result<(geom_base.Shape, json.Json), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shape = geom_step.load(text.copy(path), .None)?
+    let metrics = geom_metrics.compute(shape, true)?
+    .Ok((shape, metrics))
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let ref1 = (args.str("ref1") ?? "").to_owned()
+    let ref2 = (args.str("ref2") ?? "").to_owned()
+    let visual = args.flag("visual")
+    let overlay = args.flag("overlay")
+    if args.flag("experimental_changes") { fail project.Stop.Defer }
+    if ctx.layout.configured() && (visual || files.exists(ctx.layout.manifest_path())) { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
+    let (file_a, file_b) = (run_is_file(ref1), run_is_file(ref2))
+    let files_ = file_a.is_some() || file_b.is_some() || looks_like_file(ref1) || looks_like_file(ref2)
+    // A new project's manifest and agent guide are written by `init`, which is not this program's to do.
+    if visual && files_ && file_a.is_some() && file_b.is_some() && !files.exists(ctx.layout.manifest_path())
+        && !ctx.layout.configured() { fail project.Stop.Defer }
+    if visual {
+        ctx.layout.preflight() catch { e => fail project.Stop.from_fault(e) }
+        viewer.canonical.validate_project_for_view(ctx.layout) catch { e => fail project.Stop.from_fault(e) }
+    }
+    if files_ {
+        let (file_a, file_b): (str, str) = match (file_a, file_b) {
+            (.Some(a), .Some(b)) => (a, b)
+            (.None, _) => fail refuse(mut ctx, "File '${ref1}' not found.")
+            (_, .None) => fail refuse(mut ctx, "File '${ref2}' not found.")
+        }
+        return compare_files(mut ctx, ref1, ref2, file_a, file_b, visual, overlay)?
+    }
+    compare_versions(mut ctx, ref1, ref2, visual, overlay)?
+}
+
+priv fn run_is_file(r: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = pathlike(r)
+    if files.is_file(path) { .Some(path) } else { .None }
+}
+
+priv fn compare_files(mut ctx: project.Ctx, ref1: str, ref2: str, file_a: str, file_b: str, visual: bool, overlay: bool) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let recorder = compare.Recorder.new()
+    let loading = recorder.start("source_loading")
+    let loaded: Result<((geom_base.Shape, json.Json), (geom_base.Shape, json.Json)), str> = match load(file_a) { .Ok(value) => with_second(file_b, value), .Err(e) => .Err(e) }
+    let ((shape_a, metrics_a), (shape_b, metrics_b)) = match move loaded { .Ok(found) => found, .Err(e) => fail refuse(mut ctx, e) }
+    recorder.finish(loading, "success", "")
+    let found = compare.compare_with_fallback(shape_a, shape_b, mut recorder)
+    suggest(mut found.data, ref1, ref2)
+    let (label_a, label_b) = file_labels(file_a, file_b)
+    let changes = each_change(metrics_a, metrics_b)
+    let response = json.obj([
+        ("command", .Str("diff")),
+        ("status", .Str("success")),
+        ("v1", json.obj([("file", .Str(shown(ctx, file_a))), ("label", .Str(label_a))])),
+        ("v2", json.obj([("file", .Str(shown(ctx, file_b))), ("label", .Str(label_b))])),
+        ("changes", json.obj([("metrics", .Obj(changes))])),
+        ("comparison_phases", json.Json.Null),
+        ("comparison_3d", found.data.clone()),
+    ])
+    if visual {
+        let compared = Compared { comparison: .Some(found) }
+        add_visual(mut ctx, mut response, (text.copy(file_a), shape_a), (text.copy(file_b), shape_b), overlay, compared, mut recorder)?
+    } else { recorder.finalize_pending("Visual comparison not requested.") }
+    response.set("comparison_phases", recorder.entries.clone())
+    ctx.emit(response)
+}
+
+priv fn with_second(file_b: str, move a: (geom_base.Shape, json.Json)) -> Result<((geom_base.Shape, json.Json), (geom_base.Shape, json.Json)), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok((a, load(file_b)?)) }
+
+/// `_find_step_path`
+priv fn step_of(ctx: project.Ctx, entry: json.Json, meta: json.Json) -> Option<str> needs { std.sys.Fs } fails { project.Stop } {
+    if ((if meta.at("outputs").str_at("step") is .Some(s) && !s.is_empty() { Option<view str>.Some(s) } else { Option<view str>.None }) is .Some(step)) {
+        let path = ctx.layout.artifact_path(step) catch { e => fail project.Stop.from_fault(e) }
+        if files.exists(path) { return .Some(path) }
+    }
+    let fallback = paths.join(ctx.layout.version_dir(entry) catch { e => fail project.Stop.from_fault(e) }, "output.step")
+    if files.exists(fallback) { .Some(fallback) } else { .None }
+}
+
+priv fn compare_versions(mut ctx: project.Ctx, ref1: str, ref2: str, visual: bool, overlay: bool) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let manifest = ctx.manifest()?
+    let entries: Vec<json.Json> = []
+    let versions_ = manifest.at("versions").items()
+    for reference in [text.copy(ref1), text.copy(ref2)] {
+        match version(versions_, reference) {
+            .Some(i) => entries.push(versions_[i].clone())
+            .None => fail refuse(mut ctx, "Version '${reference}' not found")
+        }
+    }
+    let recorder = compare.Recorder.new()
+    let loading = recorder.start("source_loading")
+    let metas: Vec<json.Json> = []
+    for entry in entries {
+        let path = paths.join(ctx.layout.version_dir(entry) catch { e => fail project.Stop.from_fault(e) }, "meta.json")
+        match project.read_json(path) {
+            .Ok(meta) => metas.push(meta)
+            .Err(e) => fail refuse(mut ctx, "Cannot read version metadata: ${e}")
+        }
+    }
+    recorder.finish(loading, "success", "")
+    let (meta1, meta2) = (metas[0].clone(), metas[1].clone())
+    let changes = json.obj([
+        ("label", changed(meta1.at("label").to_owned(), meta2.at("label").to_owned())),
+        ("status", changed(meta1.at("status").to_owned(), meta2.at("status").to_owned())),
+        (
+            "outputs",
+            set_diff(keys_of(compare_versions_of(meta1, "outputs")), keys_of(compare_versions_of(meta2, "outputs"))),
+        ),
+        (
+            "renders",
+            set_diff(keys_of(compare_versions_of(meta1, "renders")), keys_of(compare_versions_of(meta2, "renders"))),
+        ),
+    ])
+    for key in ["metrics", "params"] {
+        let (a, b) = (compare_versions_of(meta1, key), compare_versions_of(meta2, key))
+        if a.truthy() || b.truthy() { changes.set(key, .Obj(each_change(a, b))) }
+    }
+    if part_changes(compare_versions_parts(meta1), compare_versions_parts(meta2)) is .Some(found) { changes.set("parts", found) }
+    let response = json.obj([
+        ("command", .Str("diff")),
+        ("status", .Str("success")),
+        ("v1", compare_versions_head(meta1)),
+        ("v2", compare_versions_head(meta2)),
+        ("changes", changes),
+    ])
+    let step_a = step_of(ctx, entries[0], meta1)?
+    let step_b = step_of(ctx, entries[1], meta2)?
+    let shapes: Option<(geom_base.Shape, geom_base.Shape)> = .None
+    let comparison: Option<compare.Comparison> = .None
+    match (step_a, step_b) {
+        (.Some(a), .Some(b)) => {
+            let loading = recorder.start("source_loading")
+            match compare_versions_both(a, b) {
+                .Ok((x, y)) => {
+                    recorder.finish(loading, "success", "")
+                    let found = compare.compare_with_fallback(x, y, mut recorder)
+                    suggest(mut found.data, ref1, ref2)
+                    response.set("comparison_3d", found.data.clone())
+                    shapes = .Some((x, y))
+                    comparison = .Some(found)
+                }
+                .Err(e) => recorder.finish(loading, "failed", "ValueError: ${e}")
+            }
+        }
+        _ => recorder.skip("exact_3d_comparison", "No STEP outputs were available for exact comparison.")
+    }
+    if visual {
+        let (a, b): (str, str) = match (step_a, step_b) {
+            (.Some(a), .Some(b)) => (a.clone(), b.clone())
+            _ => fail refuse(mut ctx, "Could not find STEP outputs for one or both versions.")
+        }
+        let (x, y): (geom_base.Shape, geom_base.Shape) = match shapes {
+            .Some(found) => found
+            .None => match compare_versions_both(a, b) {
+                .Ok(found) => found
+                .Err(e) => fail refuse(mut ctx, e)
+            }
+        }
+        add_visual(mut ctx, mut response, (a.clone(), x), (b.clone(), y), overlay, Compared { comparison }, mut recorder)?
+    } else { recorder.finalize_pending("Visual comparison not requested.") }
+    response.set("comparison_phases", recorder.entries.clone())
+    ctx.emit(response)
+}
+
+priv fn compare_versions_of(meta: json.Json, key: str) -> json.Json { meta.get(key).cloned() ?? json.obj([]) }
+
+priv fn compare_versions_parts(meta: json.Json) -> Vec<json.Json> { if meta.get("parts") is .Some(p) { p.items().to_vec() } else { [] } }
+
+priv fn compare_versions_head(meta: json.Json) -> json.Json { json.obj([("version", meta.at("version").to_owned()), ("label", meta.at("label").to_owned())]) }
+
+priv fn compare_versions_load(p: str) -> Result<geom_base.Shape, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { geom_step.load(text.copy(p), .None) }
+
+/// `_add_visual_response`
+priv fn add_visual(mut ctx: project.Ctx, mut response: json.Json, move a: (str, geom_base.Shape), move b: (str, geom_base.Shape), overlay: bool, move compared: Compared, mut recorder: compare.Recorder) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let found: Vec<cmd_viewer.models.Model> = []
+    for (step, shape) in [a.clone(), b.clone()] {
+        match (cmd_viewer.models.resolve(ctx.layout, step.clone(), true, .Some(shape)) catch { e => fail project.Stop.from_fault(e) }) {
+            .Ok(model) => found.push(model)
+            .Err(e) => fail refuse(mut ctx, e)
+        }
+    }
+    let (glb_a, glb_b) = (found[0].glb.clone(), found[1].glb.clone())
+    let (step_a, step_b) = (a.0, b.0)
+    let out_dir = if ctx.layout.configured() {
+        viewer.render.derived_dir(ctx.layout, "diff", [step_a.clone(), step_b.clone()]) catch { e => fail project.Stop.from_fault(e) }
+    } else { paths.resolve(paths.cwd()) }
+    let images = match cmd_viewer.models.images(mut recorder, a.1, b.1, glb_a, glb_b, out_dir) {
+        .Ok(i) => i
+        .Err(e) => fail refuse(mut ctx, e)
+    }
+    let volume = cmd_viewer.models.volume_files(mut recorder, seq.as_view(compared.comparison), glb_a, glb_b, out_dir)
+    let recorded_a = viewer.canonical.resolve_recorded_version_assets(ctx.layout, step_a.clone())
+    let recorded_b = viewer.canonical.resolve_recorded_version_assets(ctx.layout, step_b.clone())
+    let (label_a, label_b) = (add_visual_labelled(recorded_a), add_visual_labelled(recorded_b))
+    let (name_a, name_b) = (add_visual_name(label_a, glb_a), add_visual_name(label_b, glb_b))
+    let both = "${viewer.util.str_of(name_a)} vs ${viewer.util.str_of(name_b)}"
+    let view_id = viewer.live.make_view_id()
+    let version_b = add_visual_version_of(recorded_b)
+    let home = viewer.live.Home.for_layout(ctx.layout) catch { e => fail project.Stop.from_fault(e) }
+    let context = viewer.canonical.build_viewer_context(home, viewer.canonical.Context {
+        root: .Some(ctx.layout.build_root.clone()),
+        label: .Some(.Str(both.clone())),
+        kind: "diff",
+        version: if version_b.is_null() { .None } else { .Some(version_b.clone()) },
+        view_id: .Some(view_id.clone()),
+        models: .Some(json.obj([
+            ("a", add_visual_model(add_visual_version_of(recorded_a), name_a, ctx.layout.response_path(step_a))),
+            ("b", add_visual_model(version_b.clone(), name_b, ctx.layout.response_path(step_b))),
+        ])),
+        ensure_live_url: true,
+        ..viewer.canonical.Context.empty(),
+    })
+    let context = match move context { .Ok(c) => c, .Err(e) => fail refuse(mut ctx, e) }
+    let generating = recorder.start("viewer_generation")
+    let page = viewer.render.Page {
+        label_a: if label_a is .Some(value) { .Some(viewer.util.str_of(value)) } else { .None },
+        label_b: if label_b is .Some(value) { .Some(viewer.util.str_of(value)) } else { .None },
+        parts: add_visual_parts(recorded_b),
+        groups: if recorded_b is .Some(r) { r.groups.clone() } else { [] },
+        previous_parts: add_visual_parts(recorded_a),
+        diff_side_png: .Some(images.side.clone()),
+        diff_overlay_png: .Some(images.overlay.clone()),
+        diff_volume_png: if volume is .Some(v) { .Some(v.1.clone()) } else { .None },
+        viewer_context: .Some(context),
+        ..viewer.render.Page.empty(),
+    }
+    let (html, mode): (str, str) = match viewer.render.render_diff(glb_a, glb_b, overlay, .Some(out_dir), page) {
+        .Ok(v) => v
+        .Err(e) => fail refuse(mut ctx, e)
+    }
+    recorder.finish(generating, "success", "")
+    let metadata = json.obj([("mode", .Str(mode.clone()))])
+    let project_viewer = viewer.live.handoff_view(home, ctx.layout.build_root, html, both, "diff", .Some(view_id), metadata, true, false)
+    let snapshot_url = viewer.util.as_uri(html)
+    let canonical_url: Option<json.Json> = if project_viewer.at("url").truthy() { .Some(project_viewer.at("url").to_owned()) } else { .None }
+    if canonical_url.is_none() { let _ = viewer.proc.open_browser(snapshot_url) }
+    let capabilities = viewer.canonical.viewer_capabilities(
+        project_viewer,
+        true,
+        !add_visual_parts(recorded_b).is_empty() || !add_visual_parts(recorded_a).is_empty(),
+        true,
+        false,
+    )
+    let handoff = viewer.canonical.viewer_handoff_context(
+        ctx.layout,
+        version_b,
+        .None,
+        .Str(both.clone()),
+        .None,
+        [],
+    )
+    let visual = json.obj([
+        ("mode", .Str(mode)),
+        ("html", .Str(shown(ctx, html))),
+        ("url", canonical_url ?? .Str(snapshot_url.clone())),
+        ("snapshot_url", .Str(snapshot_url)),
+        ("project_viewer", project_viewer),
+        ("viewer_capabilities", capabilities),
+        ("context", handoff),
+        ("png", .Str(shown(ctx, images.side))),
+        ("overlay_png", .Str(shown(ctx, images.overlay))),
+        ("projection_comparison", images.projection),
+    ])
+    if volume is .Some((glb, png)) {
+        visual.set("volume_glb", .Str(shown(ctx, glb)))
+        visual.set("volume_png", .Str(shown(ctx, png)))
+    }
+    response.set("visual", visual)
+}
+
+priv fn add_visual_labelled(r: Option<viewer.canonical.Recorded>) -> Option<json.Json> {
+    if ((if r is .Some(r) { Option<json.Json>.Some(r.label.clone()) } else { Option<json.Json>.None })) is .Some(l) && l.truthy() { .Some(l) } else { .None }
+}
+
+priv fn add_visual_name(label: Option<json.Json>, glb: str) -> json.Json { label.clone() ?? .Str(viewer.util.file_name(glb)) }
+
+priv fn add_visual_version_of(r: Option<viewer.canonical.Recorded>) -> json.Json { if r is .Some(r) { r.version.clone() } else { json.Json.Null } }
+
+priv fn add_visual_model(move version: json.Json, move label: json.Json, move source: str) -> json.Json { json.obj([("version", version), ("label", label), ("source", .Str(source))]) }
+
+priv fn add_visual_parts(r: Option<viewer.canonical.Recorded>) -> Vec<json.Json> { if r is .Some(r) { r.parts.clone() } else { [] } }
+
+priv fn suggest_exact(mut exact: json.Json, command: str) {
+    let status = (exact.str_at("status") ?? "").to_owned()
+    if status == "timeout" {
+        exact.set("suggestion", .Str("Retry this saved-model comparison with `AGENTCAD_DIFF_TIMEOUT_S=${suggest_later(exact)} ${command}`; do not rerun the CAD build or import."))
+    } else if status == "unavailable" && !exact.at("kernel").is_null() {
+        exact.set("suggestion", .Str("Review comparison_3d.kernel, then run `${command} --visual` to retain the independent projection comparison; an unavailable exact result does not mean the CAD build failed."))
+    }
+}
+
+priv fn compare_versions_both(a: str, b: str) -> Result<(geom_base.Shape, geom_base.Shape), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok((compare_versions_load(a)?, compare_versions_load(b)?)) }

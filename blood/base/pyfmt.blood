@@ -1,0 +1,116 @@
+// Numbers as Python prints them.
+namespace pyfmt
+
+/// The shortest digits that read back as the same value, without an exponent.
+pub fn shortest(v: f64) -> str {
+    if v.is_nan() { return "NaN" }
+    if v.is_infinite() { return if v > 0.0 { "inf" } else { "-inf" } }
+    let (digits, exponent) = parts(v)
+    let negative = digits.starts_with("-")
+    let digits: view str = if negative { digits[1..digits.len()] } else { digits }
+    let sign = if negative { "-" } else { "" }
+    let count = digits.len().to_i64()
+    if exponent < 0 { return "${sign}0.${"0".repeat((-exponent - 1).to_u64())}$digits" }
+    if exponent + 1 >= count { return "$sign$digits${"0".repeat((exponent + 1 - count).to_u64())}" }
+    let whole = (exponent + 1).to_u64()
+    "$sign${digits[0..whole]}.${digits[whole..digits.len()]}"
+}
+
+/// The shortest digits of a finite number, without a point, and the power of ten of the first one.
+priv fn parts(v: f64) -> (str, i64) {
+    let shown = ""
+    std.text.push_f64_shortest(mut shown, v)
+    let (mantissa, power) = match text.split_once(shown, "e") {
+        .Some(pair) => (pair.0.clone(), text.int(pair.1) ?? 0),
+        .None => (shown.clone(), 0i64),
+    }
+    let negative = mantissa.starts_with("-")
+    let plain = mantissa.replace("-", "")
+    let (whole, fraction) = match text.split_once(plain, ".") {
+        .Some(pair) => (pair.0.clone(), pair.1.clone()),
+        .None => (plain.clone(), ""),
+    }
+    let all = "$whole$fraction"
+    let digits = text.trim_start_matches(all, "0").to_owned()
+    if digits.is_empty() { return (if negative || std.f64.to_bits(v) >> 63 == 1 { "-0" } else { "0" }, 0) }
+    let lost = (all.len() - digits.len()).to_i64()
+    let digits = text.trim_end_matches(digits, "0").to_owned()
+    let first = whole.len().to_i64() - 1 - lost + power
+    (if negative { "-$digits" } else { digits }, first)
+}
+
+/// Rust's `{:e}`, for example `1.5e-7`.
+pub fn exponent(v: f64) -> str {
+    let (mantissa, power) = scientific(v)
+    "${mantissa}e$power"
+}
+
+priv fn scientific(v: f64) -> (str, i64) {
+    let (digits, power) = parts(v)
+    let head: u64 = if digits.starts_with("-") { 2 } else { 1 }
+    if digits.len() == head { return (digits, power) }
+    ("${digits[0..head]}.${digits[head..digits.len()]}", power)
+}
+
+priv fn signed(power: i64) -> str { "${if power < 0 { "-" } else { "+" }}${text.zeros(power.abs(), 2)}" }
+
+/// `repr(float)`: the shortest digits that read back as the same value.
+pub fn float_repr(v: f64) -> str {
+    if v.is_nan() { return "NaN" }
+    if v.is_infinite() { return if v > 0.0 { "Infinity" } else { "-Infinity" } }
+    let (mantissa, power) = scientific(v)
+    if power >= -4 && power < 16 {
+        let plain = shortest(v)
+        if plain.contains(".") { plain } else { "$plain.0" }
+    } else { "${mantissa}e${signed(power)}" }
+}
+
+/// `round(v, digits)`: rounds the exact binary value, ties to even, as Python does.
+pub fn round(v: f64, digits: u64) -> f64 {
+    if !v.is_finite() { return v }
+    text.float(fixed(v, digits)) ?? v
+}
+
+/// `f"{v:.{digits}f}"`.
+pub fn fixed(v: f64, digits: u64) -> str { std.text.fmt_f64_fixed_ties_even(v, digits) }
+
+/// `f"{v:g}"`: six significant digits, no trailing zeros.
+pub fn general(v: f64) -> str { general_digits(v, 6) }
+
+/// `f"{v:.{digits}g}"`.
+pub fn general_digits(v: f64, digits: u64) -> str {
+    if v.is_nan() { return "nan" }
+    if v.is_infinite() { return if v > 0.0 { "inf" } else { "-inf" } }
+    if v == 0.0 { return if std.f64.to_bits(v) >> 63 == 1 { "-0" } else { "0" } }
+    let digits = std.num.max(digits, 1)
+    let (mantissa, power) = scientific_digits(v, digits)
+    if power < -4 || power >= digits.to_i64() { return "${trim(mantissa)}e${signed(power)}" }
+    trim(fixed(v, (digits.to_i64() - 1 - power).to_u64())).to_owned()
+}
+
+/// `f"{v:.{digits - 1}e}"`: the mantissa and the power of ten. An exact half goes to the even digit, but Blood's
+/// formatter rounds it up.
+priv fn scientific_digits(v: f64, digits: u64) -> (str, i64) {
+    let (mantissa, power) = split_power(std.text.fmt_f64_sci(v, digits - 1))
+    if digits > 18 { return (mantissa, power) }
+    let (exact, exact_power) = split_power(std.text.fmt_f64_sci(v, 18))
+    let start: u64 = if exact.starts_with("-") { 1 } else { 0 }
+    let all = exact.replace("-", "").replace(".", "")
+    let half = all[digits..] == "5${"0".repeat(18 - digits)}"
+    if !half || (all.byte(digits - 1) - '0') % 2 == 1 { return (mantissa, power) }
+    let kept: view str = exact[..start + digits + (if digits > 1 { 1 } else { 0 })]
+    (kept.to_owned(), exact_power)
+}
+
+priv fn split_power(shown: str) -> (str, i64) {
+    match text.split_once(shown, "e") { .Some(pair) => (pair.0.clone(), text.int(pair.1) ?? 0), .None => (shown.clone(), 0i64) }
+}
+
+priv fn trim(shown: str) -> view str {
+    if shown.contains(".") { text.trim_end_matches(text.trim_end_matches(shown, "0"), ".") } else { shown }
+}
+
+/// `str.isspace()` for one character.
+pub fn is_space(c: u32) -> bool { text.is_space(c) || c >= 28 && c <= 31 }
+/// `str.strip()`.
+pub fn strip(s: str) -> view str { text.trim_matches_by(s, is_space) }

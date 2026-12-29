@@ -1,0 +1,30 @@
+// Prints what the base modules make of each line of standard input, for parity/formats.py to compare with Python.
+namespace probes.formats
+
+priv fn answer(kind: str, arg: json.Json) -> json.Json needs { std.sys.Fs } {
+    let word: view str = arg.str() ?? ""
+    match kind {
+        "dumps" => json.arr([arg.dumps(), arg.dumps_indent(2), arg.dumps_sorted(), arg.dumps_indent_sorted(2), arg.dumps_canonical(), arg.dumps_compact()])
+        "bad" => match json.parse(word) { .Ok(v) => .Str(v.dumps()), .Err(e) => .Str("error ${e}") }
+        "round" => {
+            let value = arg.items()[0].num() ?? 0.0
+            let digits = (arg.items()[1].int() ?? 0).to_u64()
+            json.arr([pyfmt.float_repr(pyfmt.round(value, digits)), pyfmt.fixed(value, digits), pyfmt.general(value), pyfmt.general_digits(value, digits)])
+        }
+        "sha" => .Str(sha256.hex(word))
+        "quote" => .Str(shlex.quote(word))
+        "resolve" => .Str(paths.resolve(word))
+        "relpath" => .Str(paths.relpath(arg.items()[0].str() ?? "", arg.items()[1].str() ?? ""))
+        "iso" => .Str(clock.iso(arg.int() ?? 0))
+        _ => .Null
+    }
+}
+
+pub fn run() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = text.lossy(std.sys.Stdio.read_all_bytes(std.u64.MAX)?)
+    for line in input.lines() {
+        let read = json.parse(line)
+        let case = match read { .Ok(v) => v.clone(), .Err(_) => json.Json.Null }
+        project.say(answer(case.items()[0].str() ?? "", case.items()[1]).dumps())
+    }
+}

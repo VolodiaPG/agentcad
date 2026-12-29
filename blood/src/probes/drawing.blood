@@ -1,0 +1,89 @@
+// Calls the public functions of `render` with a JSON job, for parity/drawing.py.
+namespace probes.drawing
+
+priv fn load(job: json.Json, key: str) -> Result<i64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { render.load_cad_shape(text.copy(job.text(key))) }
+
+priv fn listed(job: json.Json, key: str, shape: i64) -> Result<Vec<render.scene.Part>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(meta) = job.get(key) else { return .Ok([]) }
+    match render.parts.saved_render_parts(shape, meta)? { .Some(found) => .Ok(found), .None => .Err("parts were not matched") }
+}
+
+priv fn numbers(job: json.Json, key: str) -> Vec<i64> { [n for item in job.at(key).items() if item.int() is .Some(n)] }
+
+priv fn labels(job: json.Json, out: str) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let size = numbers(job, "size")
+    let (width, height) = (size[0], size[1])
+    let map = numbers(job, "labels")
+    let style = render.labels.LabelStyle.new(width, height, .None)
+    let sizes: Vec<(i64, i64)> = []
+    for k in 1..numbers(job, "count")[0] + 1 { sizes.push(style.box_size("$k")?) }
+    let fits = render.labels.fit_labels(map, width, sizes, style.padding * 3, .None)
+    let occupied = render.labels.Mask.new(width, height)
+    for i in 0..map.len() { occupied.data[i] = map[i] != 0 }
+    let canvas = render.canvas.Canvas.new(width, height, [200, 200, 200])?
+    let anchors: Vec<(f64, f64)> = []
+    let boxes: Vec<(i64, i64)> = []
+    let blocked: Vec<(i64, i64, i64, i64)> = []
+    let inside: Vec<json.Json> = []
+    for i in 0..fits.len() {
+        if fits[i] is .Labeled(x, y) {
+            inside.push(json.arr([x, y]))
+            blocked.push((x, y, sizes[i].0, sizes[i].1))
+            style.draw(canvas, "${i + 1}", (x, y))?
+            continue
+        }
+        inside.push(if fits[i] is .Hidden { .Str("hidden") } else { .Str("too_small") })
+        let mask = render.labels.Mask.new(width, height)
+        for at in 0..map.len() { mask.data[at] = map[at] == i.to_i64() + 1 }
+        if render.labels.interior_point(mask) is .Some((x, y)) {
+            anchors.push((x.to_f64(), y.to_f64()))
+            boxes.push(sizes[i])
+        }
+    }
+    let leaders = render.labels.place_leader_labels(occupied, anchors, boxes, blocked, .Some((width.to_f64() / 2.0, height.to_f64() / 2.0)), .None)
+    canvas.save(out)?
+    .Ok(json.obj([
+        ("sizes", .Arr([json.arr([s.0, s.1]) for s in sizes])),
+        ("inside", .Arr(inside)),
+        ("outside", .Arr([json.Json.Arr([json.arr([l.position.0, l.position.1]), .Bool(l.clear)]) for l in leaders])),
+    ]))
+}
+
+pub fn run(job: json.Json) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out = job.text("out")
+    let what = job.text("what")
+    if what == "labels" { return labels(job, out) }
+    let a = load(job, "a")?
+    match what {
+        "composite" => { render.compose.render_composite_4view(a, out, 512, listed(job, "parts_a", a)?, true)? }
+        "parts" => {
+            let named: Vec<(str, render.scene.Part)> = []
+            for part in move listed(job, "parts_a", a)? { named.push(("part${named.len()}", part)) }
+            render.scene.render_part_previews(named, out)?
+        }
+        "diff" => {
+            let b = load(job, "b")?
+            let (parts_a, parts_b) = (listed(job, "parts_a", a)?, listed(job, "parts_b", b)?)
+            let views = render.compose.render_diff_side_by_side(a, b, "v1_first · é", "v2_second", "${out}/side.png", 512, 512, parts_a, parts_b, .None)?
+            let shared = render.compose.render_diff_overlay(a, b, "v1_first", "v2_second", "${out}/shared.png", 1024, 1024, parts_a, parts_b, .Some(views))?
+            let alone = render.compose.render_diff_overlay(a, b, "v1_first", "v2_second", "${out}/alone.png", 700, 700, parts_a, parts_b, .None)?
+            return .Ok(json.obj([("shared", shared), ("alone", alone)]))
+        }
+        "solid" => { render.compose.render_solid_comparison(a, listed(job, "parts_a", a)?, out, 512, job.at("data"))? }
+        "sheet" => {
+            let target: Option<i64> = if job.has("b") { .Some(load(job, "b")?) } else { .None }
+            let bounds = render.sheet.bounds(a)?
+            let projections = render.sheet.render_geometry_sheet(a, out, job.at("annotations"), bounds.at("dimensions"), "MODEL v1", target)?
+            return .Ok(json.obj([("projections", projections), ("bounds", bounds), ("anchor", render.sheet.anchor(a)?)]))
+        }
+        "section" => {
+            let found: Option<Vec<render.scene.Part>> = if job.get("parts_a") is .Some(meta) { render.parts.saved_render_parts(a, meta)? } else { .None }
+            let axis: u32 = match job.text("axis") { "y" => 'y', "z" => 'z', _ => 'x' }
+            let cut = render.section.cut_shape_by_section(a, axis, job.num_at("offset"), false, found)?
+            let count: json.Json = if cut.parts is .Some(parts) { .Int(parts.len().to_i64()) } else { .Null }
+            return .Ok(json.obj([("metadata", cut.metadata.clone()), ("parts", count), ("evidence", render.section.analyze_cavity_evidence(a)?)]))
+        }
+        _ => return .Err("no job ${what}")
+    }
+    .Ok(.Null)
+}

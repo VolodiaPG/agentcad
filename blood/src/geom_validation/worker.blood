@@ -1,0 +1,32 @@
+// A forked copy of this process under a time limit, in place of Python's worker processes.
+namespace geom_validation.worker
+
+/// 0 in the child, the child's process ID in the parent, negative if there is no child.
+pub fn split() -> i32 needs { host.C } { host.C.fork_process() }
+
+/// Ends a child without running the parent's exit work a second time.
+pub fn leave(status: i32) needs { host.C } { host.C.leave(status) }
+
+/// Waits for the child. None means that the time ran out and the child was killed. Otherwise the exit status,
+/// negative for a signal.
+pub fn wait(child: i32, budget: Option<f64>) -> Option<i32> needs { host.C, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let status: i32 = 0
+    let pause: i64 = 1
+    while host.C.running(child, mut status) != 0 {
+        if budget is .Some(limit) && clock.since(started) >= limit {
+            host.C.kill(child)
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(pause))
+        if pause < 20 { pause += 1 }
+    }
+    .Some(status)
+}
+
+/// A new folder for a worker's files. The caller removes it.
+pub fn scratch(prefix: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = paths.join(files.temp_dir(), "${prefix}${std.sys.Process.pid()}-${clock.now_ns()}")
+    std.sys.Fs.make_dir_all(path)?
+    path
+}

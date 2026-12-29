@@ -1,0 +1,36 @@
+// `shlex.split`.
+namespace inspection.words
+
+/// The words of a command line, or None if a quote or an escape is not complete.
+pub fn split(line: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = ""
+    let started = false
+    let quote: u32 = 0
+    let chars = text.scalars(line)
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        i += 1
+        if quote == 0 && (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if started { words.push(std.mem.take(mut word)) }
+            started = false
+            continue
+        }
+        started = true
+        if c == quote {
+            quote = 0
+        } else if quote == 0 && (c == '\'' || c == '"') {
+            quote = c
+        } else if c == '\\' && quote != '\'' {
+            let next = seq.get(chars, i)?
+            i += 1
+            // Between double quotes, a backslash is only an escape before a quote or another backslash.
+            if quote == '"' && next != '"' && next != '\\' { word.push_scalar('\\') }
+            word.push_scalar(next)
+        } else { word.push_scalar(c) }
+    }
+    if quote != 0 { return .None }
+    if started { words.push(word) }
+    .Some(words)
+}

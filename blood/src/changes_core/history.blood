@@ -1,0 +1,500 @@
+// Read-only history and comparisons of retained changes (change_history.py).
+namespace changes_core.history
+
+pub fn history_error(reason: str, message: str) -> versioning.Error {
+    versioning.Error.project(
+        reason,
+        message,
+        "Use changes list to find a retained revision ID in the same build directory; see agentcad docs changes.",
+    )
+}
+
+priv fn policy_ref(policy: json.Json) -> json.Json {
+    if !policy.truthy() { return json.Json.Null }
+    json.obj([
+        ("policy_id", policy.at("policy_id").to_owned()),
+        ("version", policy.at("version").to_owned()),
+        ("sha256", policy.at("content_sha256").to_owned()),
+    ])
+}
+
+priv fn delta(before: json.Json, after: json.Json) -> json.Json {
+    let difference = match (before, after) {
+        (.Int(a), .Int(b)) => if num.checked_sub(b, a) is .Some(value) { json.Json.Int(value) } else { json.Json.Null }
+        _ => if delta_finite(before) && delta_finite(after) { json.Json.Float((after.num() ?? 0.0) - (before.num() ?? 0.0)) } else { json.Json.Null }
+    }
+    json.obj([("baseline", before.clone()), ("candidate", after.clone()), ("delta", difference)])
+}
+
+priv fn delta_finite(v: json.Json) -> bool { match v { .Int(_) => true, .Float(f) => f.is_finite(), _ => false } }
+
+priv fn head(value: json.Json) -> (str, bool) {
+    let text_ = if value.truthy() { versioning.py_str(value) } else { "" }
+    let start = text.start(text_, 2000).to_owned()
+    let long = start.len() < text_.len()
+    (start, long)
+}
+
+/// The rows of a list under their `check_id`.
+priv fn by_id(rows: [json.Json], id: str) -> Option<view json.Json> {
+    {
+        let found: Option<view json.Json> = .None
+        for back in 0..rows.len() {
+            let r = rows[rows.len() - 1 - back]
+            if text.is(r.at("check_id").str(), id) {
+                found = .Some(rows[rows.len() - 1 - back])
+                break
+            }
+        }
+        found
+    }
+}
+
+priv fn ids(rows: [json.Json]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows {
+        if r.at("check_id").str() is .Some(id) { if (!seq.any(out, { o => o == id })) { out.push(id.to_owned()) } }
+    }
+    out.sort()
+    out
+}
+
+priv struct Record {
+    saved: json.Json,
+    checked: json.Json,
+    core: json.Json,
+}
+
+pub struct ChangeHistory {
+    store: changes_core.store.ChangeStore,
+    promotions: changes_core.promotion.PromotionStore,
+}
+
+pub fn ChangeHistory.new(build_root: str) -> ChangeHistory needs { std.sys.Fs } {
+    ChangeHistory {
+        store: changes_core.store.ChangeStore.new(build_root),
+        promotions: changes_core.promotion.PromotionStore.new(build_root),
+    }
+}
+
+/// The current selections, and the promotion state.
+pub fn ChangeHistory.selection(change_history: ChangeHistory) -> (json.Json, json.Json) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let manifest = change_history.promotions.manifest()?
+    let state = change_history.promotions.state(manifest)?
+    let accepted = changes_core.promotion.current_target(manifest, state, "cad")
+    let working = change_history.store.state()?
+    let selection = json.obj([
+        ("working_revision_id", working.at("revision_id").to_owned()),
+        ("selection_generation", versioning.need(working, "selection_generation")?.to_owned()),
+        ("accepted_revision_id", accepted.at("revision_id").to_owned()),
+        ("accepted_version", changes_core.promotion.legacy_current(manifest).at("version").to_owned()),
+    ])
+    (selection, state)
+}
+
+pub fn ChangeHistory.resolve(change_history: ChangeHistory, reference: str, selection: json.Json) -> str fails { versioning.Error } {
+    if reference == "working" || reference == "accepted" {
+        let revision = selection.at("${reference}_revision_id")
+        return match revision.str() {
+            .Some(r) => if !r.is_empty() { r.to_owned() } else { fail unavailable(reference) }
+            .None => fail unavailable(reference)
+        }
+    }
+    if !changes_core.checks.is_revision(reference) {
+        fail history_error(
+            "invalid_revision_reference",
+            "Use a returned r_ revision ID, working, or accepted. Labels and file paths are not retained revision identities.",
+        )
+    }
+    text.copy(reference)
+}
+
+priv fn ChangeHistory.record(change_history: ChangeHistory, revision: str) -> Record needs { std.sys.Fs } fails { versioning.Error } {
+    let found = (try verified_record(change_history, revision))
+    match found { .Ok(v) => v, .Err(e) => fail if e.caught() {
+        history_error("change_evidence_unavailable", "Cannot verify retained change ${revision}: ${e.message}")
+    } else { e } }
+}
+
+priv fn verified_record(change_history: ChangeHistory, revision: str) -> Record needs { std.sys.Fs } fails { versioning.Error } {
+    let saved = change_history.store.read(revision)?
+    let checked = change_history.store.read_checks(revision)?
+    let core: json.Json = if saved.at("candidate").truthy() {
+        versioning.need(change_history.store.attempt(revision)?.read("core.json", "attempt_core")?, "response")?.to_owned()
+    } else { json.Json.Obj([]) }
+    Record { saved, checked, core }
+}
+
+/// The retained source, requirements and core response of a revision.
+pub fn ChangeHistory.saved(change_history: ChangeHistory, revision: str) -> (json.Json, json.Json) needs { std.sys.Fs } fails { versioning.Error } {
+    let record = change_history.record(revision)?
+    (record.saved, record.core)
+}
+
+priv fn ChangeHistory.summary(change_history: ChangeHistory, record: Record, selection: json.Json) -> json.Json {
+    let request = record.saved.at("request")
+    let receipt = record.checked.at("receipt")
+    let outcome = record.saved.at("outcome")
+    let candidate = record.saved.at("candidate")
+    let out = json.obj([])
+    for name in [
+        "revision_id",
+        "parent_revision_id",
+        "selection_generation",
+        "started_ns",
+        "label",
+        "command",
+        "promotion_mode",
+    ] { out.set(name, request.at(name).to_owned()) }
+    out.set("lifecycle", record.saved.at("status").to_owned())
+    out.set("result_status", outcome.at("response").at("status").to_owned())
+    out.set("core_available", .Bool((!candidate.is_null())))
+    out.set("geometry_available", .Bool(candidate.at("deliverables").at("cad").truthy()))
+    out.set("validation_state", if receipt.truthy() { receipt.at("validation_state").to_owned() } else { .Str("pending") })
+    out.set("check_lifecycle", record.checked.at("lifecycle").to_owned())
+    out.set("blocker_count", .Int(receipt.at("blockers").items().len().to_i64()))
+    out.set("warning_count", .Int(receipt.at("warnings").items().len().to_i64()))
+    out.set("is_working", .Bool(json.same(request.at("revision_id"), selection.at("working_revision_id"))))
+    out.set("is_accepted", .Bool(json.same(request.at("revision_id"), selection.at("accepted_revision_id"))))
+    out.set("integrity", .Str("verified"))
+    out
+}
+
+priv fn ChangeHistory.artifact(change_history: ChangeHistory, artifact: json.Json) -> json.Json fails { versioning.Error } {
+    if !artifact.truthy() { return json.Json.Null }
+    let out = artifact.clone()
+    out.set("path", .Str(paths.join(change_history.store.root, versioning.need_str(artifact, "path")?).clone()))
+    out
+}
+
+priv fn ChangeHistory.checks(change_history: ChangeHistory, record: Record) -> json.Json fails { versioning.Error } {
+    let receipt = record.checked.at("receipt")
+    let specs = record.saved.at("policy").at("checks").items()
+    let rows: Vec<json.Json> = []
+    for result in receipt.at("checks").items() {
+        let id = versioning.need_str(result, "check_id")?
+        let spec: view json.Json = match by_id(specs, id) { .Some(v) => v, .None => fail versioning.Error.key(id) }
+        let row = json.obj([])
+        for name in [
+            "check_id",
+            "state",
+            "definition_version",
+            "definition_sha256",
+            "settings",
+            "observed",
+            "evidence",
+            "actions",
+        ] { row.set(name, versioning.need(result, name)?.to_owned()) }
+        row.set("require_completion", versioning.need(spec, "require_completion")?.to_owned())
+        row.set("blocks_on_failure", versioning.need(spec, "blocks_on_failure")?.to_owned())
+        rows.push(row)
+    }
+    json.obj([
+        ("lifecycle", record.checked.at("lifecycle").to_owned()),
+        ("receipt", record.checked.at("receipt_path").to_owned()),
+        (
+            "validation_state",
+            if receipt.truthy() { receipt.at("validation_state").to_owned() } else { .Str("pending") },
+        ),
+        (
+            "promotion_ready",
+            if receipt.truthy() { receipt.at("promotion_ready").to_owned() } else { .Bool(false) },
+        ),
+        ("results", .Arr(rows)),
+        ("blockers", checks_list(receipt, "blockers")),
+        ("warnings", checks_list(receipt, "warnings")),
+    ])
+}
+
+priv fn checks_list(receipt: json.Json, name: str) -> json.Json { .Arr(receipt.at(name).items().to_vec()) }
+
+priv fn ChangeHistory.describe(change_history: ChangeHistory, revision: str, selection: json.Json, state: json.Json) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let record = change_history.record(revision)?
+    let request = record.saved.at("request")
+    let outcome = record.saved.at("outcome")
+    let candidate = record.saved.at("candidate")
+    let attempt = change_history.store.attempt(revision)?
+    let geometry = seq.first(candidate.at("deliverables").at("cad").items())
+    let response = outcome.at("response")
+    let diagnostics = json.obj([])
+    let truncated = false
+    for name in ["message", "error", "script_output"] {
+        let (text_, cut) = head(response.at(name))
+        truncated = truncated || cut
+        diagnostics.set(name, .Str(text_))
+    }
+    let outcome_path = describe_file(attempt, "outcome.json", outcome.truthy())
+    let found = if text.is(response.at("status").str(), "validation_error") { response.at("checks").items() } else { [] }
+    let listed: Vec<json.Json> = []
+    for i in 0..found.len() {
+        let row = json.obj([])
+        for name in ["check", "severity", "message"] {
+            let (text_, cut) = head(found[i].at(name))
+            truncated = truncated || cut
+            if i < 20 { row.set(name, .Str(text_)) }
+        }
+        if i < 20 { listed.push(row) }
+    }
+    diagnostics.set("path", outcome_path.clone())
+    diagnostics.set("truncated", .Bool((truncated || found.len() > 20)))
+    diagnostics.set("static_checks", .Arr(listed))
+    diagnostics.set("static_check_count", .Int(found.len().to_i64()))
+    diagnostics.set("static_checks_omitted", .Int((if found.len() > 20 { found.len() - 20 } else { 0 }).to_i64()))
+    let artifacts = outcome.at("artifacts").items()
+    let promotions: Vec<json.Json> = []
+    for (_, operation) in versioning.need(state, "operations")?.entries() {
+        if !text.is(operation.at("request").at("candidate").at("revision_id").str(), revision) { continue }
+        let fields = changes_core.promotion.fields_of(operation)
+        let _ = fields.remove("current_advanced")
+        promotions.push(fields)
+    }
+    let checks = change_history.checks(record)?
+    let policy: view json.Json = if record.saved.at("policy").truthy() { record.saved.at("policy") } else { request.at("check_policy") }
+    let has_core = candidate.truthy()
+    let shown: Vec<json.Json> = []
+    for a in seq.first_n(artifacts, 50) { shown.push(change_history.artifact(a)?) }
+    let out = json.obj([
+        ("change", change_history.summary(record, selection)),
+        ("selection", selection.clone()),
+        ("source", change_history.artifact(versioning.need(request, "source")?)?),
+        ("geometry", match geometry { .Some(g) => change_history.artifact(g)?, .None => json.Json.Null }),
+        ("model", versioning.need(request, "model")?.to_owned()),
+    ])
+    if request.at("recovery").truthy() { out.set("recovery", request.at("recovery").to_owned()) }
+    out.update(json.obj([
+        ("policy", policy.to_owned()),
+        ("checks", checks),
+        ("metrics", record.core.at("metrics").to_owned()),
+        ("parts", describe_list(record, "parts")),
+        ("groups", describe_list(record, "groups")),
+        ("params", record.core.at("params").to_owned()),
+        ("diagnostics", diagnostics),
+        (
+            "records",
+            json.obj([
+                ("request", .Str(paths.join(attempt.directory, "request.json").clone())),
+                ("core", describe_file(attempt, "core.json", has_core)),
+                ("candidate", describe_file(attempt, "candidate.json", has_core)),
+                ("policy", describe_file(attempt, "policy.json", record.saved.at("policy").truthy())),
+                ("original_receipt", describe_file(attempt, "receipt.json", record.saved.at("receipt").truthy())),
+                ("outcome", outcome_path),
+                ("promotion_history", .Str(paths.join(change_history.store.root, "agentcad.json").clone())),
+            ]),
+        ),
+        ("artifacts", .Arr(shown)),
+        ("artifact_count", .Int(artifacts.len().to_i64())),
+        ("artifacts_omitted", .Int((if artifacts.len() > 50 { artifacts.len() - 50 } else { 0 }).to_i64())),
+        ("unavailable_artifacts", outcome.get("unavailable_artifacts").cloned() ?? .Arr([])),
+        ("promotions", .Arr([item.clone() for item in seq.first_n(promotions, 20)])),
+        ("promotion_count", .Int(promotions.len().to_i64())),
+        (
+            "promotions_omitted",
+            .Int((if promotions.len() > 20 { promotions.len() - 20 } else { 0 }).to_i64()),
+        ),
+    ]))
+    out
+}
+
+priv fn describe_file(attempt: changes_core.store.Attempt, name: str, present: bool) -> json.Json { if present { .Str(paths.join(attempt.directory, name).clone()) } else { json.Json.Null } }
+
+priv fn describe_list(record: Record, name: str) -> json.Json { record.core.get(name).cloned() ?? .Arr([]) }
+
+pub fn ChangeHistory.show(change_history: ChangeHistory, reference: str) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let (selection, state) = change_history.selection()?
+    let revision = change_history.resolve(reference, selection)?
+    change_history.describe(revision, selection, state)?
+}
+
+pub fn ChangeHistory.list(change_history: ChangeHistory, limit: i64, before: Option<view str>) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    if limit < 1 || limit > 100 {
+        fail history_error("invalid_history_limit", "History limit must be an integer from 1 through 100.")
+    }
+    let (selection, _) = change_history.selection()?
+    let index: Vec<(i64, str, Option<str>)> = []
+    for (name, path) in move change_history.store.attempt_names()? {
+        if !files.is_dir(path) { continue }
+        let found: Result<i64, versioning.Error> = (try change_history.generation(name))
+        match move found {
+            .Ok(generation) => index.push((generation, name, .None))
+            .Err(e) => if e.caught() { index.push((-1, name, .Some(e.message))) } else { fail e }
+        }
+    }
+    index.sort_by { a, b => b.0.cmp(a.0).then_with { => b.1.cmp(a.1) } }
+    let start: u64 = 0
+    if before is .Some(before) {
+        match (seq.position(index, { item => item.1 == before })) {
+            .Some(i) => { start = i + 1 }
+            .None => fail history_error("invalid_history_cursor", "Use next_before from a history page in this build directory.")
+        }
+    }
+    let total = index.len()
+    let remaining = total - start
+    let changes: Vec<json.Json> = []
+    let last = json.Json.Null
+    for (_, revision, error) in index[start..std.num.min(index.len(), start + limit.to_u64())] {
+        let found: Result<Record, versioning.Error> = match error.clone() {
+            .Some(message) => .Err(history_error("change_evidence_unavailable", message))
+            .None => (try change_history.record(revision))
+        }
+        let row = match move found {
+            .Ok(record) => change_history.summary(record, selection)
+            .Err(e) => {
+                if e.kind != versioning.Kind.Project { fail e }
+                json.obj([
+                    ("revision_id", .Str(revision.clone())),
+                    ("integrity", .Str("unavailable")),
+                    ("message", .Str(e.message.clone())),
+                    ("is_working", .Bool(text.is(selection.at("working_revision_id").str(), revision))),
+                    ("is_accepted", .Bool(text.is(selection.at("accepted_revision_id").str(), revision))),
+                ])
+            }
+        }
+        last = .Str(revision.clone())
+        changes.push(row)
+    }
+    let next = if remaining > limit.to_u64() { last } else { json.Json.Null }
+    let count = changes.len()
+    json.obj([
+        ("selection", selection),
+        ("changes", .Arr(changes)),
+        ("count", .Int(count.to_i64())),
+        ("total", .Int(total.to_i64())),
+        ("limit", .Int(limit)),
+        ("next_before", next),
+    ])
+}
+
+priv fn listed_generation(name: str, move request: json.Json) -> i64 fails { versioning.Error } {
+    let generation = versioning.need(request, "selection_generation")?.int() ?? 0
+    if !text.is(versioning.need(request, "revision_id")?.str(), name) || generation < 1 { fail versioning.Error.store("Invalid request identity or selection generation.") }
+    generation
+}
+
+pub fn ChangeHistory.compare(change_history: ChangeHistory, baseline: str, revision: str) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let (selection, state) = change_history.selection()?
+    let first = change_history.resolve(baseline, selection)?
+    let base_ = change_history.describe(first, selection, state)?
+    let second = change_history.resolve(revision, selection)?
+    let candidate = change_history.describe(second, selection, state)?
+    let before = base_.at("metrics")
+    let after = candidate.at("metrics")
+    let dimensions = json.obj([])
+    for a in ["x", "y", "z"] { dimensions.set(a, delta(compare_axis(before, a), compare_axis(after, a))) }
+    let metrics = json.obj([
+        ("dimensions", dimensions),
+        ("volume", delta(before.at("volume"), after.at("volume"))),
+        ("surface_area", delta(before.at("surface_area"), after.at("surface_area"))),
+        (
+            "units",
+            json.obj([("dimensions", .Str("mm")), ("volume", .Str("mm^3")), ("surface_area", .Str("mm^2"))]),
+        ),
+        ("baseline_reliable", before.at("reliable").to_owned()),
+        ("candidate_reliable", after.at("reliable").to_owned()),
+    ])
+    let old_specs = base_.at("policy").at("checks").items()
+    let new_specs = candidate.at("policy").at("checks").items()
+    let old_checks = base_.at("checks").at("results").items()
+    let new_checks = candidate.at("checks").at("results").items()
+    let old_geometry = base_.at("geometry")
+    let new_geometry = candidate.at("geometry")
+    let both = old_geometry.truthy() && new_geometry.truthy()
+    let geometry = json.obj([
+        ("baseline", old_geometry.to_owned()),
+        ("candidate", new_geometry.to_owned()),
+        ("status", .Str((if both { "not_run" } else { "unavailable" }))),
+        (
+            "same_bytes",
+            if both { .Bool(json.same(old_geometry.at("sha256"), new_geometry.at("sha256"))) } else { json.Json.Null },
+        ),
+        (
+            "message",
+            .Str("Stored measurements and check verdicts are evidence summaries, not an occupied-space comparison. Missing candidate geometry is never replaced by the accepted model."),
+        ),
+    ])
+    let old_ids = ids(old_specs)
+    let new_ids = ids(new_specs)
+    let added: Vec<str> = [i.clone() for i in new_ids if !text.among(i, old_ids)]
+    let removed: Vec<str> = [i.clone() for i in old_ids if !text.among(i, new_ids)]
+    let changed: Vec<str> = [i.clone() for i in old_ids if text.among(i, new_ids) && compare_differs(old_specs, new_specs, i)]
+    let union = old_ids.clone()
+    for i in new_ids { if !text.among(i, union) { union.push(i.clone()) } }
+    union.sort()
+    let rows = {
+        let out: Vec<json.Json> = []
+        for id in union {
+            out.push(json.obj([
+                ("check_id", .Str(id.clone())),
+                ("baseline", by_id(old_checks, id).cloned() ?? json.Json.Null),
+                ("candidate", by_id(new_checks, id).cloned() ?? json.Json.Null),
+                ("definition_changed", .Bool(compare_differs(old_specs, new_specs, id))),
+            ]))
+        }
+        out
+    }
+    let old_policy = policy_ref(base_.at("policy"))
+    let new_policy = policy_ref(candidate.at("policy"))
+    let policy_changed = !json.same(old_policy, new_policy)
+    json.obj([
+        ("selection", selection.clone()),
+        ("baseline", base_.at("change").to_owned()),
+        ("candidate", candidate.at("change").to_owned()),
+        (
+            "source",
+            json.obj([
+                ("baseline", base_.at("source").to_owned()),
+                ("candidate", candidate.at("source").to_owned()),
+                (
+                    "same_bytes",
+                    .Bool(json.same(base_.at("source").at("sha256"), candidate.at("source").at("sha256"))),
+                ),
+            ]),
+        ),
+        ("model", compare_pair(base_, candidate, "model")),
+        ("params", compare_pair(base_, candidate, "params")),
+        ("metrics", metrics),
+        ("geometry_comparison", geometry),
+        (
+            "policy",
+            json.obj([
+                ("baseline", old_policy),
+                ("candidate", new_policy),
+                ("changed", .Bool(policy_changed)),
+                ("change", candidate.at("policy").at("change").to_owned()),
+                ("added_checks", json.arr(added)),
+                ("removed_checks", json.arr(removed)),
+                ("changed_checks", json.arr(changed)),
+            ]),
+        ),
+        ("checks", .Arr(rows)),
+    ])
+}
+
+priv fn compare_axis(m: json.Json, a: str) -> json.Json { m.at("dimensions").at(a).to_owned() }
+
+priv fn compare_pair(base_: json.Json, candidate: json.Json, name: str) -> json.Json {
+    json.obj([
+        ("baseline", base_.at(name).to_owned()),
+        ("candidate", candidate.at(name).to_owned()),
+        ("changed", .Bool((!json.same(base_.at(name), candidate.at(name))))),
+    ])
+}
+
+priv fn compare_differs(old_specs: [json.Json], new_specs: [json.Json], id: str) -> bool {
+    match (by_id(old_specs, id), by_id(new_specs, id)) {
+        (.Some(a), .Some(b)) => !json.same(a, b)
+        _ => true
+    }
+}
+
+priv fn unavailable(reference: str) -> versioning.Error {
+    history_error(
+        if reference == "accepted" { "accepted_change_unavailable" } else { "working_change_unavailable" },
+        "No retained ${reference} revision is available. Older accepted numbered versions may have no retained change ID; use an explicit retained ID or diff saved CAD files.",
+    )
+}
+
+/// The selection generation of a saved attempt.
+priv fn ChangeHistory.generation(change_history: ChangeHistory, name: str) -> i64 needs { std.sys.Fs } fails { versioning.Error } {
+    let request = change_history.store.attempt(name)?.read("request.json", "attempt_request")?
+    listed_generation(name, request)?
+}

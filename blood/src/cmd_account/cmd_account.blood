@@ -1,0 +1,57 @@
+// `account connect`, `account status` and `account disconnect` (commands/account.py).
+namespace cmd_account
+
+priv fn suggestion(reason: str) -> str {
+    match reason {
+        "not_connected" => "Run agentcad account disconnect --forget, then agentcad account connect."
+        "invalid_state" => "Preserve the state file for recovery or choose a new AGENTCAD_ACCOUNT_STATE path."
+        _ => "Retry the same command when the service is available; keep the saved account state."
+    }
+}
+
+priv fn payload(error: cloud.account.Error) -> json.Json {
+    json.obj([
+        ("command", .Str("account")),
+        ("status", .Str("error")),
+        ("reason", .Str(error.reason.clone())),
+        ("message", .Str(error.message.clone())),
+        ("suggestion", .Str(suggestion(error.reason))),
+        ("more_at", .Str("agentcad docs account")),
+    ])
+}
+
+priv fn finish(move result: Result<json.Json, cloud.account.Error>) needs { std.sys.Stdio } fails { project.Stop } {
+    let shown = match move result { .Ok(r) => r, .Err(e) => payload(e) }
+    // These responses carry no project fields, and Python leaves no line in the session log for them.
+    project.say(shown.dumps())
+    if text.is(shown.str_at("status"), "error") { fail .Exit(1) }
+}
+
+pub fn connect(mut _ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } { finish(try connected(args))? }
+
+priv fn connected(args: cmdline.Args) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { cloud.account.Error } {
+    let client = cloud.account.Client.open()?
+    defer cloud.account.Client.close(move client)
+    let value = client.connect(args.str("name"))?
+    if value.str_at("approval_url").cloned() is .Some(link) {
+        let opened = !args.flag("no_browser") && browser.open(link)
+        value.set("browser_opened", .Bool(opened))
+    }
+    value
+}
+
+pub fn status(mut _ctx: project.Ctx, _args: cmdline.Args) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { finish(try found_status())? }
+
+priv fn found_status() -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { cloud.account.Error } {
+    let client = cloud.account.Client.open()?
+    defer cloud.account.Client.close(move client)
+    client.status()?
+}
+
+pub fn disconnect(mut _ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } { finish(try disconnected(args.flag("forget")))? }
+
+priv fn disconnected(forget: bool) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs } fails { cloud.account.Error } {
+    let client = cloud.account.Client.open()?
+    defer cloud.account.Client.close(move client)
+    client.disconnect(forget)?
+}

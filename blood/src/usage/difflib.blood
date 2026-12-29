@@ -1,0 +1,72 @@
+// `difflib.get_close_matches` with its defaults: at most 3 words with a ratio of 0.6 or more.
+namespace usage.difflib
+
+priv fn longest(a: [u32], b: [u32], popular: [u32], alo: u64, ahi: u64, blo: u64, bhi: u64) -> (u64, u64, u64) {
+    let (besti, bestj, size): (u64, u64, u64) = (alo, blo, 0)
+    let previous = Vec.filled(b.len() + 1, 0u64)
+    let i = alo
+    while i < ahi {
+        let row = Vec.filled(b.len() + 1, 0u64)
+        let j = blo
+        while j < bhi {
+            if b[j] == a[i] && !seq.contains(popular, b[j]) {
+                let k = previous[j] + 1
+                row[j + 1] = k
+                if k > size {
+                    besti = i + 1 - k
+                    bestj = j + 1 - k
+                    size = k
+                }
+            }
+            j += 1
+        }
+        previous = row
+        i += 1
+    }
+    while besti > alo && bestj > blo && a[besti - 1] == b[bestj - 1] {
+        besti -= 1
+        bestj -= 1
+        size += 1
+    }
+    while besti + size < ahi && bestj + size < bhi && a[besti + size] == b[bestj + size] { size += 1 }
+    (besti, bestj, size)
+}
+
+priv fn matched(a: [u32], b: [u32], popular: [u32]) -> u64 {
+    let total: u64 = 0
+    let queue: Vec<(u64, u64, u64, u64)> = [(0, a.len(), 0, b.len())]
+    while queue.try_pop() is .Some((alo, ahi, blo, bhi)) {
+        let (i, j, k) = longest(a, b, popular, alo, ahi, blo, bhi)
+        if k == 0 { continue }
+        total += k
+        if alo < i && blo < j { queue.push((alo, i, blo, j)) }
+        if i + k < ahi && j + k < bhi { queue.push((i + k, ahi, j + k, bhi)) }
+    }
+    total
+}
+
+pub fn close_matches(word: str, possibilities: [str]) -> Vec<str> {
+    let b = text.scalars(word)
+    // SequenceMatcher's "popular" characters, for words of 200 or more.
+    let popular: Vec<u32> = []
+    if b.len() >= 200 {
+        for c in b {
+            if (!seq.contains(popular, c) && {
+                let count: u64 = 0
+                for x in b { if x == c { count += 1 } }
+                count
+            } > b.len() / 100 + 1) { popular.push(c) }
+        }
+    }
+    let scored: Vec<(f64, str)> = []
+    for x in possibilities {
+        let a = text.scalars(x)
+        let length = a.len() + b.len()
+        // A word this long can't reach the cutoff; this also bounds the work.
+        if length > 0 && (2.0 * std.num.min(a.len(), b.len()).to_f64() / length.to_f64()) < 0.6 { continue }
+        let ratio = if length == 0 { 1.0 } else { 2.0 * matched(a, b, popular).to_f64() / length.to_f64() }
+        if ratio >= 0.6 { scored.push((ratio, x.clone())) }
+    }
+    scored.sort_by { l, r => seq.order(r.0, l.0).then_with { => text.bytes(r.1).cmp(text.bytes(l.1)) } }
+    [pair.1.clone() for pair in seq.first_n(scored, 3)]
+}

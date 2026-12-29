@@ -1,0 +1,55 @@
+// The counts are compared with the plain definition of each, on drawn grids.
+namespace voxels.tests
+
+const REGIONS: [voxels.Region; 6] = [.Reference, .Candidate, .Shared, .ReferenceOnly, .CandidateOnly, .Union]
+
+/// Whether the cell at a place belongs to a region. Places outside the grid belong to none.
+fn inside(cells: [u8], size: [i64; 3], part: voxels.Region, x: i64, y: i64, z: i64) -> bool {
+    if x < 0 || y < 0 || z < 0 || x >= size[0] || y >= size[1] || z >= size[2] { return false }
+    let cell = cells[(x + size[0] * (y + size[1] * z)).to_u64()]
+    let (reference, candidate) = (cell == 1 || cell == 3, cell == 2 || cell == 3)
+    match part {
+        .Reference => reference
+        .Candidate => candidate
+        .Shared => reference && candidate
+        .ReferenceOnly => reference && !candidate
+        .CandidateOnly => candidate && !reference
+        .Union => reference || candidate
+    }
+}
+
+test "counts and surfaces" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let size = [t.int_span(1, 6), t.int_span(1, 6), t.int_span(1, 6)]
+        // Mostly full grids have enclosed cells.
+        let full = t.bool()
+        let cells: Vec<u8> = []
+        for _ in 0..(size[0] * size[1] * size[2]) { cells.push(if full && t.pick(10) > 0 { 3 } else { t.pick(4).to_u8() }) }
+        let .Some(grid) = voxels.Grid.new(cells.clone(), size[0].to_u64(), size[1].to_u64(), size[2].to_u64()) else { assert false }
+        for part in REGIONS {
+            let (count, surface): (u64, u64) = (0, 0)
+            for z in 0..size[2] {
+                for y in 0..size[1] {
+                    for x in 0..size[0] {
+                        if !inside(cells, size, part, x, y, z) { continue }
+                        count += 1
+                        let enclosed = inside(cells, size, part, x - 1, y, z) && inside(cells, size, part, x + 1, y, z)
+                            && inside(cells, size, part, x, y - 1, z) && inside(cells, size, part, x, y + 1, z)
+                            && inside(cells, size, part, x, y, z - 1) && inside(cells, size, part, x, y, z + 1)
+                        if !enclosed { surface += 1 }
+                    }
+                }
+            }
+            assert grid.count(part) == count
+            assert grid.surface(part) == surface
+        }
+    }
+}
+
+test "a grid needs as many cells as its size says" {
+    assert voxels.Grid.new([1, 2, 3, 0], 2, 2, 1).is_some()
+    assert voxels.Grid.new([], 0, 0, 0).is_none()
+    assert voxels.Grid.new([1, 2, 3], 2, 2, 1).is_none()
+    assert voxels.Grid.new([1, 2, 3, 0], 4, 0, 1).is_none()
+    assert voxels.Grid.new([1, 2, 3, 0], 4294967296, 4294967296, 1).is_none()
+}

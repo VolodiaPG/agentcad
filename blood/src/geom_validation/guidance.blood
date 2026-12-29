@@ -1,0 +1,369 @@
+// validation_guidance.py: structure expectations, guidance, repairs, part connections and highlight markers.
+namespace geom_validation.guidance
+
+priv fn layer(report: json.Json, name: str) -> Option<view json.Json> {
+    if report.get("layers") is .Some(l) { l.get(name) } else { .None }
+}
+
+/// `structure_options`: the author's `expect_solids`, `expect_shells` and `floating`, checked.
+pub fn structure_options(options: json.Json) -> Result<json.Json, str> {
+    let result = json.obj([])
+    for key in ["expect_solids", "expect_shells"] {
+        if options.get(key) is .Some(value) {
+            match value.int() {
+                .Some(v) if v >= 0 => result.set(key, .Int(v))
+                _ => return .Err("${key} must be a non-negative integer")
+            }
+        }
+    }
+    if options.get("floating") is .Some(value) {
+        match value.bool() {
+            .Some(b) => result.set("floating", .Bool(b))
+            .None => return .Err("floating must be a boolean")
+        }
+    }
+    .Ok(result)
+}
+
+/// `structure_checks`.
+pub fn structure_checks(entry: json.Json, expectations: json.Json, part_id: Option<view json.Json>) -> Vec<json.Json> {
+    let checks: Vec<json.Json> = []
+    for (key, field) in [("expect_solids", "solid_count"), ("expect_shells", "shell_count")] {
+        let .Some(expected) = expectations.get(key) else { continue }
+        let actual = entry.at(field).to_owned()
+        let passed = if actual.is_null() { json.Json.Null } else { json.Json.Bool((actual.num() == expected.num())) }
+        let check = json.obj([("expectation", .Str(key.clone())), ("expected", expected.to_owned()), ("actual", actual), ("passed", passed)])
+        if part_id is .Some(id) { check.set("part_id", id.to_owned()) }
+        checks.push(check)
+    }
+    checks
+}
+
+/// `with_structure_checks`: the report with the author's expectations gating it.
+pub fn with_structure_checks(report: json.Json, checks: [json.Json]) -> json.Json {
+    if checks.is_empty() { return report.clone() }
+    let layers = report.get("layers").cloned() ?? json.obj([])
+    let failed = seq.any(checks, { c => seq.is(c.bool_at("passed"), false) })
+    let unknown = seq.any(checks, { c => (if c.get("passed") is .Some(p) { p.is_null() } else { true }) })
+    layers.edit_at("structure") { mut entry =>
+        entry.set("expectations", .Arr(checks.to_vec()))
+        entry.set("gates", .Bool(true))
+        entry.set("status", .Str(if failed { "fail" } else if unknown { "error" } else { "pass" }))
+    }
+    let first: Option<str> = if report.str_at("first_failure").cloned() is .Some(first) { .Some(first) } else { if failed { .Some("structure") } else { .None } }
+    let undetermined: Option<str> = if report.str_at("undetermined_layer").cloned() is .Some(first) { .Some(first) } else { if unknown { .Some("structure") } else { .None } }
+    geom_validation.assemble(
+        report.str_at("profile") ?? "deliverable",
+        layers,
+        seq.as_view(first),
+        seq.as_view(undetermined),
+    )
+}
+
+/// `diagnostic_guidance`: what was observed, apart from causes that need a look.
+pub fn diagnostic_guidance(report: json.Json) -> Option<json.Json> {
+    let first = report.str_at("first_failure")?
+    let unknown: view str = ""
+    let checks: Vec<str> = []
+    match first {
+        "shell_closure" => {
+            unknown = "We have not determined whether intended faces are missing, existing faces are disconnected, or loose faces are unwanted. Closure alone does not establish which repair applies."
+            checks = [
+                "Inspect the listed free edges and loose faces with inspect FILE --ids or view FILE --validation; compare them with the intended surfaces in the source model.",
+                "Check whether each intended face exists. If faces exist on both sides of a gap, check that their boundaries coincide before considering sewing. Sewing cannot replace a missing face.",
+            ]
+        }
+        "mesh_manifold" => {
+            let kind: Option<view str> = if layer(report, first) is .Some(e) && e.get("defect") is .Some(d) { d.str_at("kind") } else { .None }
+            if text.is(kind, "triangle_ceiling") {
+                unknown = "The triangle budget was exceeded; this does not establish defective faces."
+                checks = [
+                    "Inspect model complexity and tiny features against the reported triangle budget before deciding whether simplification is acceptable.",
+                ]
+            } else if text.is(kind, "non_manifold_edge") || text.is(kind, "pinch_vertex") {
+                unknown = "The local surface connection failed, but we have not determined whether the design calls for separate bodies, a joined body, or a different profile."
+                checks = [
+                    "Inspect the reported edge or vertex and adjacent faces with inspect FILE --ids or view FILE --validation; trace them to the source operation.",
+                    "Confirm whether these regions should be separate closed bodies or one connected body, and check for self-crossing profiles before choosing a repair.",
+                ]
+            } else {
+                unknown = "The mesh check failed; the underlying modeling or tessellation cause is unverified."
+                checks = [
+                    "Inspect the reported mesh defect and any listed faces in the source model. Check shared boundaries, face orientation, and tessellation settings before changing geometry.",
+                ]
+            }
+        }
+        "structure" => {
+            unknown = "Counts alone do not tell us which bodies are unwanted or should be joined."
+            checks = [
+                "Compare the expected and actual counts, per-solid volumes and bounds, and any part IDs with the intended assembly. Confirm which bodies should exist before fusing, deleting, or changing an expectation.",
+            ]
+        }
+        "brep_check" => {
+            unknown = "The kernel identified inconsistent entities, but the source operation responsible is unverified."
+            checks = [
+                "Inspect the reported error classes and entity IDs. Trace those entities to the source operations and validate intermediate results to locate the first failing operation.",
+            ]
+        }
+        _ => return .None
+    }
+    .Some(json.obj([
+        ("finding", report.at("message").to_owned()),
+        ("unknown", .Str(unknown.to_owned())),
+        ("next_checks", json.arr(checks)),
+    ]))
+}
+
+/// `repair_guidance`: possible repairs, not diagnoses.
+pub fn repair_guidance(report: json.Json) -> json.Json {
+    let .Some(first) = report.str_at("first_failure") else { return .Arr([]) }
+    let empty = json.obj([])
+    let entry: view json.Json = layer(report, first) ?? empty
+    let repairs: Vec<json.Json> = []
+    if first == "shell_closure" {
+        repair_guidance_add(mut repairs, first, report, "rebuild_closed_profile", true, "A missing intended face or incomplete profile is one possible cause of an open boundary.", "Close the intended profile before extruding, or construct the missing face with Face(closed_wire) and rebuild the shell. Validate the exported STEP again.", "Inspection confirms an intended face is missing or its source profile is incomplete.")
+        repair_guidance_add(mut repairs, first, report, "sew_coincident_faces", false, "Coincident face boundaries may have separate topology.", "Use Shell(existing_faces) to sew existing faces, then Solid(shell) only if closed. Revalidate; do not increase tolerance or move faces to force closure.", "Only when all intended faces already exist and their boundaries coincide; sewing must not add a face or change the occupied geometry.")
+        if (if entry.get("loose_face_count") is .Some(v) { v.truthy() } else { false }) {
+            repair_guidance_add(mut repairs, first, report, "remove_loose_faces", true, "Faces outside any shell may be unwanted export leftovers.", "Keep only intended bodies in the exported Compound; revalidate the exported STEP.", "The listed loose faces are confirmed unwanted, not intended surfaces that need rebuilding.")
+        }
+    } else if first == "mesh_manifold" {
+        let kind: Option<view str> = if entry.get("defect") is .Some(d) { d.str_at("kind") } else { .None }
+        if text.is(kind, "non_manifold_edge") || text.is(kind, "pinch_vertex") {
+            repair_guidance_add(mut repairs, first, report, "separate_body_topology", false, "Independent bodies may share an edge or point in one non-manifold shell.", "Rebuild the original closed bodies separately and use show_assembly([a, b]). Check the exported STEP's verdict.", "The intended result is separate closed bodies with unchanged occupied geometry; this does not repair a self-crossing profile or satisfy expect_solids: 1.")
+            repair_guidance_add(mut repairs, first, report, "overlap_and_fuse", true, "A single body needs a connection with positive volume.", "Extend the intended connection to overlap the other body, then fuse using a.fuse(b). Recheck dimensions and expect_solids; do not choose an overlap blindly.", "The design requires a single connected body, and the connection dimensions permit adding material. The reported defect is at that intended connection.")
+        } else if !text.is(kind, "triangle_ceiling") {
+            repair_guidance_add(mut repairs, first, report, "rebuild_failed_faces", true, "The exported surface has a ${if kind is .Some(k) && !k.is_empty() { k.to_owned() } else { "mesh" }} defect.", "Rebuild the listed faces from the intended closed profiles. Re-export and validate the STEP before exporting a mesh.", "Inspection identifies a defective source face or profile responsible for the mesh failure.")
+        }
+    } else if first == "structure" {
+        repair_guidance_add(mut repairs, first, report, "restore_expected_structure", true, "The declared body or shell count does not match the output.", "Inspect the per-solid volumes and bounds. Fuse intended overlapping bodies with a.fuse(b), or remove unintended bodies. Change the expectation only if the design intentionally requires a different count.", "The intended body arrangement and the specific source of the count mismatch are confirmed.")
+    } else if first == "brep_check" {
+        repair_guidance_add(mut repairs, first, report, "rebuild_invalid_geometry", true, "The kernel reports inconsistent geometry.", "Rebuild the failing operation from a closed, non-self-crossing profile; validate after each Boolean or fillet.", "Intermediate validation identifies the source operation responsible for the reported entities.")
+    }
+    .Arr(repairs)
+}
+
+priv fn repair_guidance_add(mut repairs: Vec<json.Json>, first: str, report: json.Json, kind: str, changes_intent: bool, why: str, how: str, precondition: str) {
+    repairs.push(json.obj([
+        ("kind", .Str(text.copy(kind))),
+        ("changes_intent", .Bool(changes_intent)),
+        ("why", .Str(text.copy(why))),
+        ("how", .Str(text.copy(how))),
+        ("precondition", .Str(text.copy(precondition))),
+        ("applicability", .Str("unverified")),
+        ("evidence", json.obj([("layer", .Str(text.copy(first))), ("message", report.at("message").to_owned())])),
+    ]))
+}
+
+/// One part for `part_connections`.
+pub struct Part {
+    shape: geom_base.Shape,
+    name: Option<str>,
+    explicit_id: bool,
+    floating: bool,
+}
+
+/// `part_connections`: sets `connection` on each public part and returns the warnings.
+pub fn part_connections(raw: [Part], mut public: [json.Json], tolerance_mm: f64, overlaps: ([geom_base.Shape], [(u64, u64)]) -> Vec<json.Json>) -> Result<Vec<str>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shapes: Vec<geom_base.Shape> = [p.shape for p in raw]
+    let ids: Vec<json.Json> = [json.Json.Int(s.at0) for s in shapes]
+    let gaps = kernel.call("geom_box_gaps", json.obj([("shapes", .Arr(ids))]))?
+    let gaps: Vec<Vec<f64>> = [[v.num() ?? 0.0 for v in row.items()] for row in geom_base.list(gaps, "gaps")]
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..raw.len() {
+        for j in i + 1..raw.len() {
+            if (part_connections_diagnosed(raw, i) || part_connections_diagnosed(raw, j)) && gaps[i][j] == 0.0 { pairs.push((i, j)) }
+        }
+    }
+    let found_overlaps = overlaps(shapes, pairs)
+    let public_id: Vec<json.Json> = [p.at("id").to_owned() for p in public]
+    let distances: Map<(u64, u64), Option<f64>> = Map.new()
+    let warnings: Vec<str> = []
+    for i in 0..raw.len() {
+        if !part_connections_diagnosed(raw, i) { continue }
+        let floating = raw[i].floating
+        let nearest: Option<(f64, u64)> = .None
+        let unavailable = false
+        let candidates: Vec<(f64, u64)> = [(gaps[i][j], j) for j in (0..raw.len()) if j != i]
+        candidates.sort_by { a, b => seq.order(a.0, b.0).then(a.1.cmp(b.1)) }
+        for (bound, j) in candidates {
+            if nearest is .Some((d, n)) { if bound > d || (bound == d && j >= n) { break } }
+            let key = if i < j { (i, j) } else { (j, i) }
+            if !distances.contains(key) {
+                let answer = kernel.call("geom_distance", json.obj([("a", .Int(raw[key.0].shape.at0)), ("b", .Int(raw[key.1].shape.at0))]))
+                distances.insert(key, if answer.ok() is .Some(a) { a.num_at("distance") } else { .None })
+            }
+            match seq.flat(distances.get_cloned(key)) {
+                .None => { unavailable = true }
+                .Some(d) => if (if nearest is .Some((best, n)) { d < best || (d == best && j < n) } else { true }) { nearest = .Some((d, j)) }
+            }
+        }
+        let disconnected = false
+        let distance = 0.0
+        let neighbor = json.Json.Null
+        let connection = match nearest {
+            .Some((d, j)) if !unavailable => {
+                distance = d
+                neighbor = public_id[j].clone()
+                disconnected = d > tolerance_mm
+                json.obj([
+                    (
+                        "status",
+                        .Str(if floating { "floating" } else if disconnected { "disconnected" } else { "touching" }),
+                    ),
+                    ("floating", .Bool(floating)),
+                    ("nearest_part_id", neighbor.clone()),
+                    ("distance_mm", .Float(pyfmt.round(d, 9))),
+                    ("tolerance_mm", .Float(tolerance_mm)),
+                ])
+            }
+            _ => json.obj([
+                ("status", .Str(if unavailable { "unavailable" } else { "not_applicable" })),
+                ("floating", .Bool(floating)),
+                ("tolerance_mm", .Float(tolerance_mm)),
+            ])
+        }
+        let relevant = {
+            let out: Vec<(u64, view json.Json)> = []
+            for at in 0..pairs.len() {
+                if pairs[at].0 == i || pairs[at].1 == i {
+                    out.push((if pairs[at].0 == i { pairs[at].1 } else { pairs[at].0 }, seq.lent(found_overlaps[at])))
+                }
+            }
+            out
+        }
+        let complete = seq.all(relevant, { pair => part_connections_complete_row(pair.1) })
+        let found = {
+            let out: Vec<json.Json> = []
+            for pair in relevant {
+                if part_connections_complete_row(pair.1)
+                    && geom_base.num(pair.1, "volume_mm3") > geom_base.num(pair.1, "volume_tolerance_mm3") {
+                    out.push(json.obj([
+                        ("part_id", public_id[pair.0].clone()),
+                        ("volume_mm3", .Float(pyfmt.round(geom_base.num(pair.1, "volume_mm3"), 9))),
+                        ("volume_tolerance_mm3", pair.1.at("volume_tolerance_mm3").to_owned()),
+                    ]))
+                }
+            }
+            out
+        }
+        let checked: u64 = {
+            let count: u64 = 0
+            for pair in relevant { if part_connections_complete_row(pair.1) { count += 1 } }
+            count
+        }
+        let failed = {
+            let out: Vec<json.Json> = []
+            let count: u64 = 0
+            for pair in relevant {
+                if !part_connections_complete_row(pair.1) {
+                    if count == 10 { break }
+                    count += 1
+                    out.push(json.obj([("part_id", public_id[pair.0].clone()), ("reason", pair.1.get("reason").cloned() ?? .Str("unavailable"))]))
+                }
+            }
+            out
+        }
+        connection.set("overlap_check", json.obj([
+            (
+                "status",
+                .Str(if complete { "complete" } else if checked > 0 { "partial" } else { "unavailable" }),
+            ),
+            ("candidate_pairs", .Int(relevant.len().to_i64())),
+            ("checked_pairs", .Int(checked.to_i64())),
+            ("overlaps", .Arr(found.clone())),
+            ("unavailable", .Arr(failed)),
+            ("unavailable_pairs", .Int((relevant.len() - checked).to_i64())),
+        ]))
+        let me = geom_base.py_repr(public_id[i])
+        if !found.is_empty() {
+            connection.set("status", .Str("overlapping"))
+            let others: Vec<str> = [geom_base.py_repr(r.at("part_id")) for r in found]
+            warnings.push("Part ${me} overlaps material in ${text.join(others, ", ")}. Review whether this interference is intended; contact distance alone cannot certify assembly fit.")
+        } else if !complete { connection.set("status", .Str("unavailable")) } else if nearest.is_some() && !unavailable && !disconnected && !floating && distance > 1.0e-7 { connection.set("status", .Str("near")) }
+        if !complete {
+            warnings.push("Part ${me} has incomplete overlap checks; do not infer an interference-free assembly.")
+        }
+        if disconnected && !floating && found.is_empty() && complete {
+            warnings.push("Part ${me} touches no other part: nearest part ${geom_base.py_repr(neighbor)} is ${pyfmt.general_digits(distance, 4)} mm away. If intentional, set options={'floating': True} on its show_object call.")
+        }
+        public[i].set("connection", connection)
+    }
+    .Ok(warnings)
+}
+
+priv fn part_connections_diagnosed(raw: [Part], i: u64) -> bool { (if raw[i].name is .Some(n) { !n.is_empty() } else { false }) || raw[i].explicit_id }
+
+priv fn part_connections_complete_row(r: json.Json) -> bool { text.is(r.str_at("status"), "complete") }
+
+/// `validation_markers`: polylines and points in CAD coordinates for the views.
+pub fn validation_markers(shape: geom_base.Shape, report: json.Json) -> Result<Vec<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let empty = json.obj([])
+    let closure: view json.Json = layer(report, "shell_closure") ?? empty
+    let mesh: view json.Json = layer(report, "mesh_manifold") ?? empty
+    let defects: Vec<json.Json> = if mesh.get("defects") is .Some(d) { d.items().to_vec() } else if mesh.at("defect").truthy() { [mesh.at("defect").to_owned()] } else { [] }
+    let edge_ids = validation_markers_ints(closure, "free_edge_ids")
+    let face_ids = validation_markers_ints(closure, "loose_face_ids")
+    let vertex_ids: Vec<i64> = []
+    for entity in geom_base.list(layer(report, "brep_check") ?? empty, "entities") {
+        let id = (entity.int_at("id") ?? 0)
+        match entity.str_at("kind") {
+            .Some("face") => face_ids.push(id)
+            .Some("edge") => edge_ids.push(id)
+            .Some("vertex") => vertex_ids.push(id)
+            _ => {}
+        }
+    }
+    let markers: Vec<json.Json> = []
+    if !vertex_ids.is_empty() {
+        for vertex in move geom_topo.vertex_entries(shape, .None)? {
+            let id = (vertex.int_at("id") ?? 0)
+            if seq.contains(vertex_ids, id) {
+                markers.push(json.obj([
+                    ("kind", .Str("point")),
+                    ("points", json.arr([vertex.at("location").to_owned()])),
+                    ("vertex_ids", json.arr([id])),
+                ]))
+            }
+        }
+    }
+    for defect in defects {
+        for item in validation_markers_ints(defect, "edge_ids") { edge_ids.push(item) }
+        if (!(if defect.get("location") is .Some(v) { v.truthy() } else { false })
+            && !(if defect.get("endpoints") is .Some(v) { v.truthy() } else { false })) { for item in validation_markers_ints(defect, "face_ids") { face_ids.push(item) } }
+    }
+    face_ids.sort()
+    face_ids.dedup()
+    for face in face_ids {
+        geom_topo.check_face_id(shape, face)?
+        for item in validation_markers_ints(geom_base.ask("geom_face_edges", shape, [("face", .Int(face))])?, "edges") { edge_ids.push(item) }
+    }
+    edge_ids.sort()
+    edge_ids.dedup()
+    for edge in edge_ids {
+        geom_topo.check_edge_id(shape, edge)?
+        let answer = geom_base.ask("geom_edge_points", shape, [("edge", .Int(edge)), ("segments", .Int(64))])?
+        let points: Vec<json.Json> = [geom_base.xyz4(geom_base.point(.Some(p))) for p in geom_base.list(answer, "points")]
+        markers.push(json.obj([("kind", .Str("edge")), ("edge_id", .Int(edge)), ("points", .Arr(points))]))
+    }
+    for defect in defects {
+        if (if defect.get("endpoints") is .Some(v) { v.truthy() } else { false }) {
+            markers.push(json.obj([
+                ("kind", .Str("mesh_edge")),
+                ("points", validation_markers_field(defect, "endpoints")),
+                ("face_ids", validation_markers_field(defect, "face_ids")),
+            ]))
+        } else if (if defect.get("location") is .Some(v) { v.truthy() } else { false }) {
+            markers.push(json.obj([
+                ("kind", .Str("point")),
+                ("points", json.arr([validation_markers_field(defect, "location")])),
+                ("vertex_ids", validation_markers_field(defect, "vertex_ids")),
+                ("face_ids", validation_markers_field(defect, "face_ids")),
+            ]))
+        }
+    }
+    .Ok(markers)
+}
+
+priv fn validation_markers_ints(row: json.Json, key: str) -> Vec<i64> { [found for v in geom_base.list(row, key) if v.int() is .Some(found)] }
+
+priv fn validation_markers_field(defect: json.Json, key: str) -> json.Json { defect.get(key).cloned() ?? .Arr([]) }

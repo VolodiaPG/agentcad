@@ -1,0 +1,280 @@
+// region_inventory.py: saved sketch-region maps.
+namespace geom_manifest.regions
+
+pub const KIND: str = "agentcad.region_map"
+
+pub const SCHEMA_VERSION: i64 = 1
+
+pub const DEFAULT_LIMIT: i64 = 20
+
+/// `RegionMapError`.
+pub struct Fault {
+    reason: str,
+    message: str,
+    suggestion: str,
+}
+
+priv fn fault(reason: str, move message: str, suggestion: str) -> Fault { Fault { reason: text.copy(reason), message, suggestion: text.copy(suggestion) } }
+
+/// `looks_like_region_map`: a `.json` file under a `regions/` folder.
+pub fn looks_like_region_map(path: str) -> bool {
+    let shown = geom_step.posix(path)
+    let parts = std.text.split_views(shown, "/")
+    let folder: view str = if parts.len() < 2 { "" } else { parts[parts.len() - 2] }
+    geom_step.suffix(shown).lower() == ".json" && folder == "regions"
+}
+
+priv fn read_map(path: str) -> json.Json needs { std.sys.Fs } fails { Fault } {
+    let shown = geom_base.py_repr(.Str(text.copy(path)))
+    let raw = match (try files.read(path)) {
+        .Ok(raw) => raw
+        .Err(e) => if e.kind == std.sys.IoKind.NotFound {
+            fail fault(
+                "region_map_missing",
+                "Region map ${shown} does not exist.",
+                "Use the regions.<name>.json path from the run response.",
+            )
+        } else { fail read_map_unreadable(shown, geom_manifest.os_text(e, path)) }
+    }
+    let content = match move usage.py.utf8(raw) { .Ok(v) => v, .Err(e) => fail read_map_unreadable(shown, e) }
+    let data = match json.parse(content) { .Ok(v) => v, .Err(e) => fail read_map_unreadable(shown, e) }
+    if !data.is_obj() || data.text("kind") != KIND {
+        fail fault(
+            "not_a_region_map",
+            "${shown} is not a saved region map (kind '${KIND}').",
+            "Pass the regions.<name>.json path from a run that called show_regions().",
+        )
+    }
+    let version = data.at("schema_version").to_owned()
+    if !seq.is(version.num(), SCHEMA_VERSION.to_f64()) {
+        fail fault(
+            "region_map_schema",
+            "Region map schema_version ${geom_base.py_repr(version)} is not supported (expected ${SCHEMA_VERSION}).",
+            "Rerun the sketch script with this agentcad to write a current map.",
+        )
+    }
+    data
+}
+
+priv fn read_map_unreadable(shown: str, move why: str) -> Fault {
+    fault(
+        "region_map_unreadable",
+        "Cannot read region map ${shown}: ${why}",
+        "Rerun the sketch script to write a fresh map.",
+    )
+}
+
+/// `_ID`: `^region_v(\d+)_(.+)_(\d+)$`.
+priv fn split_id(id: str) -> Option<(str, str, str)> {
+    let rest = text.strip_prefix(id, "region_v")?
+    let (version, rest) = text.split_once(rest, "_")?
+    // `$` also matches before a final newline.
+    let (name, index) = text.rsplit_once(text.strip_suffix(rest, "\n") ?? rest, "_")?
+    if !split_id_digits(version) || !split_id_digits(index) || name.is_empty() || name.contains("\n") { return .None }
+    .Some((version.clone(), name.clone(), index.clone()))
+}
+
+priv fn split_id_digits(s: str) -> bool { !s.is_empty() && seq.all(text.bytes(s), { b => std.text.is_ascii_digit(b) }) }
+
+priv fn number(digits: str) -> str {
+    let cut = text.trim_start_matches(digits, "0")
+    if cut.is_empty() { "0" } else { cut.to_owned() }
+}
+
+priv fn resolve(listing: json.Json, entity_id: str) -> json.Json fails { Fault } {
+    let version = geom_base.py_str(listing.at("version").to_owned())
+    let name = geom_base.py_str(listing.at("map").to_owned())
+    let prefix = "region_v${version}_${name}_"
+    let count = (listing.int_at("count") ?? 0)
+    let span = if count != 0 { "${prefix}0 .. ${prefix}${count - 1}" } else { "none" }
+    let (other_version, other_name, index): (str, str, str) = match split_id(entity_id) {
+        .Some(found) => found
+        .None => fail fault(
+            "invalid_region_id",
+            "${geom_base.py_repr(.Str(text.copy(entity_id)))} is not a region ID. IDs look like ${prefix}0; this map has ${span}.",
+            "Copy an id from this map's regions list.",
+        )
+    }
+    let other_version = number(other_version)
+    if other_version != version || other_name != name {
+        let places: Vec<str> = []
+        if other_version != version { places.push("version ${other_version}, not ${version}") }
+        if other_name != name {
+            places.push("map ${geom_base.py_repr(.Str(other_name.clone()))}, not ${geom_base.py_repr(.Str(name.clone()))}")
+        }
+        fail fault(
+            "region_id_wrong_map",
+            "${entity_id} belongs to ${text.join(places, " and ")}. This file is map ${geom_base.py_repr(.Str(name.clone()))} of version ${version}; its IDs are ${span}.",
+            "Inspect the region map JSON that the ID came from, or copy an id from this map. IDs are map-local, not stable across runs.",
+        )
+    }
+    let index = number(index)
+    match (if text.int(index) is .Some(i) && i < count && listing.get("regions") is .Some(r) { seq.get(r.items(), i.to_u64()) } else { Option<view json.Json>.None }) {
+        .Some(record) => record.to_owned()
+        .None => fail fault(
+            "region_id_out_of_range",
+            "${entity_id} is not on this map: it has ${count} regions (${span}).",
+            "Copy an id from this map's regions list.",
+        )
+    }
+}
+
+priv fn check_image(listing: json.Json, map_path: str) -> (str, str) needs { std.sys.Fs } fails { Fault } {
+    let rerun = "Rerun the sketch script to render the map again."
+    if (!(if listing.get("png") is .Some(p) { p.truthy() } else { false })) {
+        fail fault(
+            "region_image_unavailable",
+            "This map's PNG was not written when the run rendered it; the region records are complete.",
+            rerun,
+        )
+    }
+    let shown = geom_step.posix(map_path)
+    let suffix = geom_step.suffix(shown)
+    let path = "${shown[..shown.len() - suffix.len()]}.png"
+    let quoted = geom_base.py_repr(.Str(path.clone()))
+    let data = files.read(path) catch { e => fail fault("region_image_unavailable", "Cannot read the map PNG ${quoted}: ${geom_manifest.os_text(e, path)}", rerun) }
+    if !seq.starts_with(data, inspection.png.PNG_START) { fail fault("region_image_unavailable", "${quoted} is not a PNG.", rerun) }
+    let digest = geom_base.sha256(data)
+    if listing.get("png_sha256") is .Some(expected) && expected.truthy() {
+        if !text.is(expected.str(), digest) {
+            fail fault("region_image_changed", "${quoted} no longer matches the PNG saved with this map.", rerun)
+        }
+    }
+    (path, digest)
+}
+
+/// `build_listing`: the saved inventory of one map. `items` gain their `id` here; `window` and `hint` are left out
+/// when None, and `naming` None means points.
+pub fn build_listing(version: i64, label: json.Json, name: str, script: json.Json, plane: json.Json, dimensions: json.Json, items: [json.Json], png: json.Json, png_sha256: json.Json, window: Option<view json.Json>, hint: Option<view str>, naming: Option<view json.Json>) -> json.Json {
+    let regions = {
+        let out: Vec<json.Json> = []
+        for item in items {
+            let id = "region_v${version}_${name}_${geom_base.py_str(item.at("index").to_owned())}"
+            let row = json.obj([("id", .Str(id))])
+            row.update(item.clone())
+            out.push(row)
+        }
+        out
+    }
+    let listing = json.obj([
+        ("kind", .Str(KIND.clone())),
+        ("schema_version", .Int(SCHEMA_VERSION)),
+        ("version", .Int(version)),
+        ("label", label.clone()),
+        ("map", .Str(text.copy(name))),
+        ("script", script.clone()),
+        ("units", .Str("mm")),
+        ("plane", plane.clone()),
+        ("dimensions", dimensions.clone()),
+        (
+            "naming",
+            (if naming is .Some(n) && n.truthy() { Option<view json.Json>.Some(n) } else { Option<view json.Json>.None }).cloned() ?? json.obj([("strategy", .Str("points"))]),
+        ),
+        ("count", .Int(regions.len().to_i64())),
+        ("png", png.clone()),
+        ("png_sha256", png_sha256.clone()),
+        ("regions", .Arr(regions)),
+    ])
+    if ((if window is .Some(w) && !w.is_null() { Option<view json.Json>.Some(w) } else { Option<view json.Json>.None }) is .Some(window)) { listing.set("window", window.to_owned()) }
+    if ((if hint is .Some(h) && !h.is_empty() { Option<view str>.Some(h) } else { Option<view str>.None }) is .Some(hint)) { listing.set("hint", .Str(hint.to_owned())) }
+    listing
+}
+
+/// `inspect_payload`: (payload, exit status). `response_path` shows a path to the caller.
+pub fn inspect_payload(map_path: str, entity_id: Option<view str>, image: bool, limit: i64, no_limit: bool, response_path: (str) -> str, build_dir: Option<view str>) -> (json.Json, i32) needs { std.sys.Fs } fails { Fault } {
+    let listing = read_map(map_path)?
+    let map_arg = response_path(paths.resolve(map_path).clone())
+    let regions = if listing.get("regions") is .Some(r) { r.items().to_vec() } else { [] }
+    let info = json.obj([])
+    for key in [
+        "kind",
+        "version",
+        "label",
+        "map",
+        "script",
+        "units",
+        "plane",
+        "dimensions",
+        "naming",
+        "count",
+        "window",
+    ] { if listing.some(key) is .Some(value) { info.set(key, value.to_owned()) } }
+    info.set("json", .Str(map_arg.clone()))
+    info.set("id_prefix", .Str("region_v${geom_base.py_str(listing.at("version").to_owned())}_${geom_base.py_str(listing.at("map").to_owned())}_"))
+    let payload = json.obj([("command", .Str("inspect")), ("status", .Str("success")), ("region_map", info)])
+    let source = if listing.get("script") is .Some(value) && value.truthy() { geom_base.py_str(value) } else { "the source" }
+    let named_curves = if listing.at("naming").get("curves") is .Some(c) { c.truthy() } else { false }
+    let note = if named_curves {
+        "Paste into the script (regions = the sketch_regions(...) list from ${source}). regions.where(...) describes the region by the named curves, so it keeps picking it after edits that keep the same curves crossing, and raises when the description stops matching exactly one region. IDs and indexes are local to this saved map."
+    } else {
+        "Paste into the same script (regions = the sketch_regions(...) list from ${source}) with the same sketch and parameters. IDs and indexes are local to this saved map; after changing the sketch, rerun and inspect the new map."
+    }
+    let selected_index = json.Json.Null
+    if entity_id is .Some(entity_id) {
+        let record = resolve(listing, entity_id)?
+        payload.set("region", record.clone())
+        selected_index = record.at("index").to_owned()
+        let selector = json.obj([("backend", .Str("build123d")), ("call", record.at("selector").to_owned())])
+        if record.get("point_selector") is .Some(point) && point.truthy() { selector.set("point_call", point.to_owned()) }
+        selector.set("index_call", .Str("regions[${geom_base.py_str(selected_index)}]"))
+        selector.set("note", .Str(note.clone()))
+        payload.set("selector", selector)
+        let actions: Vec<str> = if image { [] } else { [inspect_payload_action(map_arg, build_dir, ["--id", entity_id.to_owned(), "--image"])] }
+        payload.set("next_actions", json.arr(actions))
+    } else {
+        let shown = if no_limit { regions.len() } else { std.num.min(regions.len(), std.num.max(limit, 0).to_u64()) }
+        let keys: [str; 9] = ["id", "index", "area", "perimeter", "bounds", "interior", "holes", "signature", "selector"]
+        payload.set("regions", .Arr(
+            [json.Json.Obj([(k.clone(), v.to_owned()) for k in keys if r.get(k) is .Some(v)]) for r in regions[..shown]],
+        ))
+        if shown < regions.len() {
+            payload.set("truncation", json.obj([
+                ("returned", .Int(shown.to_i64())),
+                ("total", .Int(regions.len().to_i64())),
+                ("next_action", .Str(inspect_payload_action(map_arg, build_dir, ["--no-limit"]))),
+            ]))
+        }
+        payload.set("selector_note", .Str(note.clone()))
+        let first: Option<str> = if seq.first(regions) is .Some(r) { .Some(geom_base.py_str(r.at("id").to_owned())) } else { .None }
+        let actions: Vec<str> = match first {
+            .Some(id) => [inspect_payload_action(map_arg, build_dir, ["--id", id.clone(), "--image"])]
+            .None => []
+        }
+        payload.set("next_actions", json.arr(actions))
+    }
+    if image {
+        let (png, digest): (str, str) = match (try check_image(listing, map_path)) {
+            .Ok(found) => found
+            .Err(e) => {
+                payload.set("status", .Str("error"))
+                payload.set("error_kind", .Str("image_unavailable"))
+                payload.set("reason", .Str(e.reason.clone()))
+                payload.set("image", json.obj([("status", .Str("failed")), ("message", .Str(e.message))]))
+                payload.set("suggestion", .Str("${e.suggestion} The region records and selectors above are still usable."))
+                return (payload, 1)
+            }
+        }
+        let tail = if entity_id.is_some() { "; the selected region is labeled ${geom_base.py_str(selected_index)}." } else { "." }
+        payload.set("image", json.obj([
+            ("status", .Str("success")),
+            ("png", .Str(response_path(png.clone()))),
+            ("png_sha256", .Str(digest)),
+            ("scope", .Str("full_map")),
+            (
+                "note",
+                .Str("The image is the whole saved map ${geom_base.py_repr(listing.at("map").to_owned())} with every region numbered by its index${tail}"),
+            ),
+        ]))
+    }
+    (payload, 0)
+}
+
+priv fn inspect_payload_action(map_arg: str, build_dir: Option<view str>, extra: [str]) -> str {
+    let words: Vec<str> = ["agentcad", "inspect", text.copy(map_arg)]
+    for s in extra { words.push(s.clone()) }
+    if build_dir is .Some(dir) {
+        words.push("--build-dir")
+        words.push(dir.to_owned())
+    }
+    shlex.join(words)
+}

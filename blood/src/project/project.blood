@@ -1,0 +1,95 @@
+// Project discovery, the response pipeline and the session log (project.py, manifest.py, session_log.py, cli.py).
+namespace project
+
+/// Why a command stopped.
+pub enum Stop {
+    /// The response is already out. Exit with this status.
+    Exit(i32),
+    /// An actionable project error, printed as the command's response.
+    Fault(project.layout.Fault),
+    /// Nothing was printed or changed: run the Python command instead. Only return this before the first side effect.
+    Defer,
+}
+
+pub fn Stop.from_fault(move f: project.layout.Fault) -> Stop { .Fault(f) }
+
+/// One invocation of one command.
+pub struct Ctx {
+    command: str,
+    /// The command line after the program's name.
+    argv: Vec<str>,
+    layout: project.layout.Layout,
+    /// Set by commands whose Python version leaves no line in the session log.
+    quiet: bool,
+    last: Option<json.Json>,
+}
+
+pub fn Ctx.new(command: str, argv: [str], build_dir: Option<view str>) -> Ctx needs { std.sys.Fs } fails { project.layout.Fault } {
+    Ctx {
+        command: text.copy(command),
+        argv: argv.to_vec(),
+        layout: project.layout.resolve(build_dir, .None)?,
+        quiet: false,
+        last: .None,
+    }
+}
+
+/// For commands that belong to no project: they work wherever they are started, also beside a broken agentcad.toml.
+pub fn Ctx.detached(command: str, argv: [str]) -> Ctx needs { std.sys.Fs } {
+    let here = paths.resolve(paths.cwd())
+    let layout = project.layout.Layout { project_root: here.clone(), build_root: here, source: "default" }
+    Ctx { command: text.copy(command), argv: argv.to_vec(), layout, quiet: true, last: .None }
+}
+
+/// Prints a response, with the paths and project fields that every command's response has.
+pub fn Ctx.emit(mut ctx: Ctx, move payload: json.Json) needs { std.sys.Fs, std.sys.Stdio } {
+    let shown = if payload.has("command") { project.respond.format(payload, ctx.layout) } else { payload }
+    say(shown.dumps())
+    ctx.last = .Some(shown)
+}
+
+/// Prints a response and stops with status 1.
+pub fn Ctx.fail_(mut ctx: Ctx, move payload: json.Json) -> Stop needs { std.sys.Fs, std.sys.Stdio } {
+    ctx.emit(payload)
+    .Exit(1)
+}
+
+/// The manifest, or the error response for a project that isn't initialized.
+pub fn Ctx.manifest(mut ctx: Ctx) -> json.Json needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if !files.exists(ctx.layout.manifest_path()) {
+        if ctx.layout.configured() { fail Stop.from_fault(ctx.layout.missing_manifest()) }
+        if ctx.command == "run" { fail Stop.Defer }
+        let command = ctx.command.clone()
+        fail ctx.fail_(json.obj([
+            ("command", .Str(command)),
+            ("status", .Str("error")),
+            ("message", .Str("agentcad.json not found. Run 'agentcad init' first.")),
+            ("next_actions", json.arr(["agentcad init"])),
+        ]))
+    }
+    ctx.layout.read_manifest(ctx.command == "context") catch { e => fail Stop.from_fault(e) }
+}
+
+/// Appends the invocation to `.agentcad/session.jsonl`. A failure to log never fails the command.
+pub fn Ctx.log(ctx: Ctx) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let result: view json.Json = match ctx.last { .Some(r) if r.truthy() => r, _ => return }
+    if (ctx.quiet || (if std.sys.Env.var("AGENTCAD_NO_LOG") is .Some(v) { !v.is_empty() } else { false })) { return }
+    let args = if seq.tail(ctx.argv, 1) is .Some(a) { a.to_vec() } else { [] }
+    let line = json.obj([
+        ("timestamp", .Str(clock.utc_iso())),
+        ("command", .Str(ctx.command.clone())),
+        ("args", json.obj([("argv", json.arr(args))])),
+        ("result", result.to_owned()),
+    ])
+    let folder = paths.join(ctx.layout.build_root, ".agentcad")
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return }
+    let _ = try files.append(paths.join(folder, "session.jsonl"), "${line.dumps()}\n")
+}
+
+/// One line on standard output. A reader that has gone away is not an error.
+pub fn say(line: str) needs { std.sys.Stdio } { host.println(line) }
+
+pub fn read_json(path: str) -> Result<json.Json, str> needs { std.sys.Fs } {
+    let text_ = match (try files.read_text(path)) { .Ok(v) => v, .Err(e) => return .Err("${text.copy(path)}: ${files.reason(e)}") }
+    json.parse(text_)
+}

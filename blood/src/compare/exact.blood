@@ -1,0 +1,327 @@
+// `compare_solid_volumes`: the exact occupied volumes of two shapes at their stored positions.
+namespace compare.exact
+
+priv const TOLERANCE: f64 = 1.0e-7
+
+pub fn round4(v: f64) -> f64 {
+    let r = pyfmt.round(v, 4)
+    if r == 0.0 { 0.0 } else { r }
+}
+
+priv fn base_response() -> json.Json {
+    json.obj([
+        ("method", .Str("source_frame_boolean_volume")),
+        ("alignment", json.obj([("mode", .Str("source_frame")), ("transform_applied", .Bool(false))])),
+        ("units", json.obj([("length", .Str("mm")), ("volume", .Str("mm^3"))])),
+        ("tolerance", json.obj([("linear", .Float(TOLERANCE)), ("unit", .Str("mm"))])),
+    ])
+}
+
+priv fn suggestion(code: str) -> str {
+    if code == "exact_comparison_timeout" {
+        return "Retry the same saved-model `agentcad diff` with a larger AGENTCAD_DIFF_TIMEOUT_S; do not rerun the CAD build or import."
+    }
+    if code.ends_with("_has_no_closed_solid") || code.ends_with("_is_invalid") {
+        return "Repair or re-export the named input as valid closed solid geometry, then retry `agentcad diff`."
+    }
+    if code.ends_with("_has_no_positive_volume") {
+        return "Inspect the named input and re-export it as a positive-volume closed solid before retrying `agentcad diff`."
+    }
+    "Review the exact failure reason and comparison_3d.kernel when present. Run an explicit `agentcad diff --visual` for the same saved models to retain the independent projection comparison; an unavailable exact result does not mean the CAD build failed."
+}
+
+priv fn kernel_summary(move operations: Vec<json.Json>, partitions: i64) -> json.Json {
+    json.obj([
+        ("engine", .Str("OpenCascade")),
+        ("non_destructive", .Bool(true)),
+        ("exact_partition_runs", .Int(partitions)),
+        ("operations", .Arr(operations)),
+    ])
+}
+
+/// `_unavailable`
+pub fn unavailable(code: str, message: str, move kernel_: Option<json.Json>, partitions: Option<i64>) -> compare.Comparison {
+    let data = base_response()
+    data.set("status", .Str("unavailable"))
+    data.set("reason", json.obj([("code", .Str(text.copy(code))), ("message", .Str(text.copy(message)))]))
+    data.set("suggestion", .Str(suggestion(code)))
+    if kernel_.is_some() || partitions.is_some() { data.set("kernel", kernel_summary(seq.of(kernel_), partitions ?? 0)) }
+    compare.Comparison {
+        data,
+        shared: .None,
+        reference_only: .None,
+        candidate_only: .None,
+    }
+}
+
+priv struct Failure {
+    code: str,
+    message: str,
+    kernel: Option<json.Json>,
+}
+
+priv fn Failure.plain(code: str, move message: str) -> Failure { Failure { code: text.copy(code), message, kernel: .None } }
+
+priv fn text(answer: json.Json, key: str) -> Option<str> { answer.str_at(key).cloned() }
+
+priv fn failed(answer: json.Json) -> bool { seq.is(answer.bool_at("failed"), true) }
+
+/// `_kernel_message_text`
+priv fn messages(answer: json.Json) -> str {
+    let report = answer.at("report").to_owned()
+    let lines: Vec<str> = ["${text(m, "message") ?? ""} (x${(m.int_at("count") ?? 0)})" for m in geom_base.list(report, "errors")]
+    if lines.is_empty() { "unknown kernel error" } else { text.join(lines, "; ") }
+}
+
+priv fn solids(shape: geom_base.Shape) -> Result<Vec<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok(geom_base.list(geom_base.ask("compare_solids", shape, [])?, "solids").to_vec()) }
+
+priv fn valid(shape: geom_base.Shape) -> Result<bool, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok(seq.is(geom_base.ask("compare_valid", shape, [])?.bool_at("valid"), true)) }
+
+priv fn volume(shape: geom_base.Shape) -> Result<f64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok(geom_base.num(geom_base.ask("compare_volume", shape, [])?, "volume")) }
+
+/// `_perform_cells_partition`
+priv fn partition(move arguments: Vec<json.Json>, label: str, code: str) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let request = json.obj([("arguments", .Arr(arguments)), ("tolerance", .Float(TOLERANCE)), ("label", .Str(text.copy(label)))])
+    let answer = match kernel.call("compare_partition", request) { .Ok(v) => v, .Err(e) => fail Failure.plain(code, "OpenCascade could not complete ${label}: ${e}") }
+    let why: Option<str> = match text(answer, "exception") {
+        .Some(exception) => .Some(exception)
+        .None if failed(answer) => .Some(messages(answer))
+        .None => .None
+    }
+    match move why {
+        .Some(why) => fail Failure {
+            code: text.copy(code),
+            message: "OpenCascade could not complete ${label}: ${why}",
+            kernel: answer.get("report").cloned(),
+        }
+        .None => answer.at("operation").to_owned()
+    }
+}
+
+/// Takes the cells of `take` that aren't in `avoid`, or all of them: the new shape, or why not and the report.
+priv fn region_(operation: json.Json, label: str, sides: Option<(geom_base.Shape, geom_base.Shape)>, both: bool) -> Result<geom_base.Shape, (str, Option<json.Json>)> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let request = json.obj([("operation", operation.clone()), ("label", .Str(text.copy(label)))])
+    if sides is .Some((a, b)) {
+        let (take, avoid): (Vec<i64>, Vec<i64>) = if both { ([a.at0, b.at0], []) } else { ([a.at0], [b.at0]) }
+        request.set("take", json.arr(take))
+        request.set("avoid", json.arr(avoid))
+    }
+    let answer = match kernel.call("compare_region", request) { .Ok(v) => v, .Err(e) => return .Err((e, .None)) }
+    let report = answer.get("report").cloned()
+    if text(answer, "exception") is .Some(exception) { return .Err((exception, report)) }
+    if failed(answer) { return .Err((messages(answer), report)) }
+    .Ok(geom_base.Shape { at0: (answer.int_at("shape") ?? 0) })
+}
+
+priv fn report(operation: json.Json, label: str) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    kernel.call("compare_report", json.obj([("operation", operation.clone()), ("label", .Str(text.copy(label)))]))
+}
+
+/// `_canonicalize_occupied_volume`: overlapping members of a multi-solid input become cells that don't overlap.
+priv fn canonical(shape: geom_base.Shape, role: str) -> (geom_base.Shape, Option<json.Json>) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let members = match solids(shape) { .Ok(v) => v, .Err(e) => fail Failure.plain("boolean_operation_failed", e) }
+    if members.len() <= 1 { return (shape, .None) }
+    let label = "${role} occupied-volume canonicalization"
+    let code = "${role}_canonicalization_failed"
+    let operation = partition(members, label, code)?
+    let result = match region_(operation, label, .None, false) { .Ok(v) => v, .Err((why, kernel_)) => fail Failure { code: code.clone(), message: "OpenCascade could not extract ${label}: ${why}", kernel: kernel_ } }
+    let diagnostics = match report(operation, label) { .Ok(v) => v, .Err(e) => fail Failure.plain(code, e) }
+    if (!(match valid(result) { .Ok(v) => v, .Err(e) => fail Failure.plain(code, e) })) {
+        fail Failure {
+            code: "${role}_canonicalization_invalid",
+            message: "The ${role} occupied-volume partition is not a valid B-rep.",
+            kernel: .Some(diagnostics),
+        }
+    }
+    (result, .Some(diagnostics))
+}
+
+/// `_validated_region_volumes`
+priv fn region_volumes(reference: f64, candidate: f64, raw: [f64; 3]) -> [f64; 3] fails { Failure } {
+    if (!seq.all([reference, candidate, raw[0], raw[1], raw[2]], { v => v.is_finite() })) {
+        fail Failure.plain("non_finite_boolean_volume", "OpenCascade returned a non-finite exact comparison volume.")
+    }
+    let tolerance = (reference.max(candidate) * 1.0e-6).max(1.0e-4)
+    if (seq.any(raw, { v => v < -tolerance })) {
+        return region_volumes_fail("negative_boolean_volume", "OpenCascade returned a negative exact comparison region volume.")?
+    }
+    if raw[0] > reference.min(candidate) + tolerance {
+        return region_volumes_fail("shared_volume_exceeds_input", "The shared region exceeds one of the input solid volumes.")?
+    }
+    if raw[1] > reference + tolerance {
+        return region_volumes_fail("subtraction_increased_volume", "The reference-only subtraction is larger than the reference input.")?
+    }
+    if raw[2] > candidate + tolerance {
+        return region_volumes_fail("subtraction_increased_volume", "The candidate-only subtraction is larger than the candidate input.")?
+    }
+    let errors = (reference - (raw[0] + raw[1])).abs().max((candidate - (raw[0] + raw[2])).abs())
+    if errors > tolerance {
+        return region_volumes_fail("volume_conservation_failed", "Boolean results did not conserve the input solid volumes.")?
+    }
+    [
+        region_volumes_positive(raw[0]).min(reference).min(candidate),
+        region_volumes_positive(raw[1]),
+        region_volumes_positive(raw[2]),
+    ]
+}
+
+priv fn region_volumes_fail(code: str, message: str) -> [f64; 3] fails { Failure } { fail Failure.plain(code, text.copy(message)) }
+
+priv fn region_volumes_positive(v: f64) -> f64 { if v > 0.0 { v } else { 0.0 } }
+
+/// What the worker does. It runs in a process of its own, so nothing here needs releasing.
+pub fn compare(reference: geom_base.Shape, candidate: geom_base.Shape) -> compare.Comparison needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match attempt(reference, candidate) {
+        .Ok(found) => found
+        .Err(why) => unavailable(
+            "boolean_operation_failed",
+            "OpenCascade could not complete the solid comparison: ${why}",
+            .None,
+            .Some(1),
+        )
+    }
+}
+
+priv fn attempt(reference: geom_base.Shape, candidate: geom_base.Shape) -> Result<compare.Comparison, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let reference = reference
+    let candidate = candidate
+    for (role, shape) in [("reference", reference), ("candidate", candidate)] {
+        if solids(shape)?.is_empty() {
+            return .Ok(unavailable(
+                "${role}_has_no_closed_solid",
+                "The ${role} contains no closed solid volume.",
+                .None,
+                .None,
+            ))
+        }
+        if !valid(shape)? {
+            return .Ok(unavailable(
+                "${role}_is_invalid",
+                "The ${role} is not a valid B-rep solid.",
+                .None,
+                .None,
+            ))
+        }
+    }
+    match (match attempt_copy(reference) { .Ok(value) => with_candidate_copy(candidate, value), .Err(e) => Result<(geom_base.Shape, geom_base.Shape), str>.Err(e) }) {
+        .Ok((r, c)) => {
+            reference = r
+            candidate = c
+        }
+        .Err(e) => return .Ok(unavailable(
+            "input_copy_failed",
+            "Could not create independent exact-comparison inputs: ${e}",
+            .None,
+            .None,
+        ))
+    }
+    let operations: Vec<json.Json> = []
+    let (reference, reference_report, candidate, candidate_report): (geom_base.Shape, Option<json.Json>, geom_base.Shape, Option<json.Json>) = match (match (try canonical(reference, "reference")) { .Ok(value) => (try with_candidate(candidate, value)), .Err(e) => Result<((geom_base.Shape, Option<json.Json>), (geom_base.Shape, Option<json.Json>)), Failure>.Err(e) }) {
+        .Ok(((r, a), (c, b))) => (r, a, c, b)
+        .Err(f) => return .Ok(unavailable(f.code, f.message, f.kernel, .Some(0)))
+    }
+    let merged = reference_report.is_some() || candidate_report.is_some()
+    for item in move seq.of(reference_report) { operations.push(item) }
+    for item in move seq.of(candidate_report) { operations.push(item) }
+    let (reference_volume, candidate_volume) = (volume(reference)?, volume(candidate)?)
+    for (role, v) in [("reference", reference_volume), ("candidate", candidate_volume)] {
+        if !v.is_finite() || v <= 0.0 {
+            return .Ok(unavailable(
+                "${role}_has_no_positive_volume",
+                "The ${role} has no finite positive solid volume.",
+                .None,
+                .None,
+            ))
+        }
+    }
+    let label = "exact 3D partition"
+    let operation = partition([.Int(reference.at0), .Int(candidate.at0)], label, "boolean_operation_failed") catch { f => return .Ok(unavailable(f.code, f.message, f.kernel, .Some(1))) }
+    let regions: Vec<(str, geom_base.Shape)> = []
+    for (name, sides, both) in [
+        ("shared", (reference, candidate), true),
+        ("reference-only", (reference, candidate), false),
+        ("candidate-only", (candidate, reference), false),
+    ] {
+        match region_(operation, label, .Some(sides), both) {
+            .Ok(shape) => regions.push((name.clone(), shape))
+            .Err((why, kernel_)) => return .Ok(unavailable("boolean_operation_failed", "OpenCascade could not extract the ${name} region: ${why}", kernel_, .Some(1)))
+        }
+    }
+    let diagnostics = report(operation, label)?
+    operations.push(diagnostics.clone())
+    for (name, shape) in regions {
+        if !valid(shape)? {
+            return .Ok(unavailable("boolean_result_invalid", "The ${name} Boolean result is not a valid B-rep.", .Some(diagnostics), .Some(1)))
+        }
+    }
+    let raw: [f64; 3] = [volume(regions[0].1)?, volume(regions[1].1)?, volume(regions[2].1)?]
+    let parts = match (try region_volumes(reference_volume, candidate_volume, raw)) {
+        .Ok(v) => v
+        .Err(f) => return .Ok(unavailable(f.code, f.message, .Some(diagnostics), .Some(1)))
+    }
+    let (shared, reference_only, candidate_only) = (parts[0], parts[1], parts[2])
+    let union = reference_volume + candidate_volume - shared
+    let near = (reference_volume.max(candidate_volume) * 1.0e-12).max(1.0e-6)
+    let classification = if shared <= near { "no_shared_volume" } else if reference_only <= near && candidate_only <= near { "same_occupied_volume" } else { "partial_shared_volume" }
+    let semantics = json.obj([("measurement", .Str("physical_occupied_volume"))])
+    if merged {
+        semantics.set("compound_members", .Str("Overlapping members are counted once here; aggregate model metrics elsewhere may sum members and double-count their overlap."))
+    }
+    let data = base_response()
+    data.update(json.obj([
+        ("status", .Str("success")),
+        ("classification", .Str(classification.clone())),
+        ("kernel", kernel_summary(operations, 1)),
+        ("volume_semantics", semantics),
+        (
+            "volumes",
+            json.obj([
+                ("reference", attempt_number(reference_volume)),
+                ("candidate", attempt_number(candidate_volume)),
+                ("shared", attempt_number(shared)),
+                ("reference_only", attempt_number(reference_only)),
+                ("candidate_only", attempt_number(candidate_only)),
+                ("union", attempt_number(union)),
+            ]),
+        ),
+        (
+            "ratios",
+            json.obj([
+                ("volume_iou", attempt_number(shared / union)),
+                ("reference_coverage", attempt_number(shared / reference_volume)),
+                ("candidate_coverage", attempt_number(shared / candidate_volume)),
+            ]),
+        ),
+        (
+            "meaning",
+            json.obj([
+                ("shared", .Str("Physical volume occupied by both models.")),
+                ("reference_only", .Str("Physical volume occupied only by the reference.")),
+                ("candidate_only", .Str("Physical volume occupied only by the candidate.")),
+            ]),
+        ),
+        (
+            "limitations",
+            json.arr([
+                "Models were compared at the positions stored in their files.",
+                "No translation, rotation, scaling, or automatic matching was applied.",
+            ]),
+        ),
+    ]))
+    .Ok(compare.Comparison {
+        data,
+        shared: .Some(regions[0].1),
+        reference_only: .Some(regions[1].1),
+        candidate_only: .Some(regions[2].1),
+    })
+}
+
+priv fn attempt_copy(shape: geom_base.Shape) -> Result<geom_base.Shape, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    .Ok(geom_base.Shape { at0: (geom_base.ask("compare_copy", shape, [])?.int_at("shape") ?? 0) })
+}
+
+priv fn with_candidate_copy(candidate: geom_base.Shape, r: geom_base.Shape) -> Result<(geom_base.Shape, geom_base.Shape), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok((r, attempt_copy(candidate)?)) }
+
+priv fn with_candidate(candidate: geom_base.Shape, move r: (geom_base.Shape, Option<json.Json>)) -> ((geom_base.Shape, Option<json.Json>), (geom_base.Shape, Option<json.Json>)) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } { (r, canonical(candidate, "candidate")?) }
+
+priv fn attempt_number(v: f64) -> json.Json { .Float(round4(v)) }

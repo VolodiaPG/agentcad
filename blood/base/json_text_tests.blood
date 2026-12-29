@@ -1,0 +1,64 @@
+// Each manifest, record and answer goes through this module, so drawn texts and every character are tested here.
+namespace json_text.tests
+
+fn written(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    json_text.write(s, mut out)
+    text.lossy(out.view_of())
+}
+
+fn reads_as(source: str, wanted: str) -> bool {
+    match (try json_text.read(source, 0)) {
+        .Ok(found) => found.used == source.len() && std.bytes.eq(found.text, wanted)
+        .Err(_) => false
+    }
+}
+
+fn problem(source: str) -> Option<json_text.Bad> { (try json_text.read(source, 0)).err() }
+
+fn is_printable(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) > 126 { return false } }
+    true
+}
+
+test "a written text reads as the same text, and holds only printable ASCII" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let s = t.utf8(60)
+        let quoted = written(s)
+        assert is_printable(quoted)
+        assert reads_as(quoted[1..], s)
+    }
+}
+
+test "every character is written and read back" {
+    let code: u32 = 0
+    while code < 0x110000 {
+        // One text for 256 characters, since a call for each takes long.
+        let all: Vec<u8> = []
+        for i in 0..256 { let _ = all.push_scalar(code + i.to_u32()) }
+        let s = text.lossy(all)
+        let quoted = written(s)
+        assert is_printable(quoted)
+        assert reads_as(quoted[1..], s)
+        code += 256
+    }
+}
+
+test "escapes" {
+    assert reads_as(r#"\"\\\/\b\f\n\r\t""#, "\"\\/\u{8}\u{c}\n\r\t")
+    assert reads_as(r#"\u00e9\uD83D\ude00""#, "é😀")
+    // Half a pair becomes U+FFFD, and what follows it stays.
+    assert reads_as(r#"\ud83d""#, "\u{fffd}")
+    assert reads_as(r#"\ud83dx""#, "\u{fffd}x")
+    assert reads_as(r#"\ud83d\n""#, "\u{fffd}\n")
+    assert reads_as(r#"\ud83d\ud83d\ude00""#, "\u{fffd}😀")
+    assert reads_as(r#"\ude00""#, "\u{fffd}")
+}
+
+test "problems have the place that Python names" {
+    assert problem("abc") == .Some(json_text.Bad { problem: .Unterminated, place: 0 })
+    assert problem("a\nb\"") == .Some(json_text.Bad { problem: .Control, place: 1 })
+    assert problem(r#"a\x""#) == .Some(json_text.Bad { problem: .Escape, place: 2 })
+    assert problem(r#"a\u12g4""#) == .Some(json_text.Bad { problem: .Unicode, place: 2 })
+    assert problem(r#"a\u12"#) == .Some(json_text.Bad { problem: .Unicode, place: 2 })
+}

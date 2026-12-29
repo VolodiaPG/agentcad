@@ -1,0 +1,620 @@
+// The loopback viewer service (viewer_service.py). It shares its state files with the Python one.
+//
+// A trap ends the whole service, so nothing here indexes or slices what a client sent without checking it first.
+namespace viewer_server
+
+/// How many requests are answered at a time.
+priv const WORKERS: u64 = 32
+
+/// A tab that has said nothing for this many seconds is closed.
+priv const TAB_LIFE: f64 = 90.0
+
+priv const JSON: str = "application/json"
+priv const PAGE: str = "text/html; charset=utf-8"
+
+priv struct Service {
+    secret: str,
+    instance: str,
+    port: u16,
+    home: viewer.live.Home,
+}
+
+/// The tabs that follow each project, and when each project was last claimed for a new tab.
+priv struct Tabs {
+    clients: json.Json,
+    claims: Vec<(str, u64)>,
+}
+
+priv struct Answer {
+    status: i64,
+    kind: str,
+    body: Vec<u8>,
+}
+
+/// Why a handler ends early.
+priv enum Stop {
+    /// With this answer.
+    Say(Answer),
+    /// Something that it needs can't be read or written. Each route has its own answer for this.
+    Broken,
+    /// Without an answer.
+    Silent,
+}
+
+priv fn answer(status: i64, body: json.Json) -> Answer { Answer { status, kind: JSON, body: text.to_bytes(body.dumps()) } }
+priv fn page(move data: Vec<u8>) -> Answer { Answer { status: 200, kind: PAGE, body: data } }
+priv fn error(status: i64, message: str) -> Answer { answer(status, json.obj([("error", .Str(text.copy(message)))])) }
+priv fn message(status: i64, message: str) -> Answer { answer(status, json.obj([("message", .Str(text.copy(message)))])) }
+
+/// Runs the service, if this is the command line that asks for it, and gives the exit status.
+pub fn serves(argv: [str]) -> Option<i32> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if argv[0] != viewer.SERVICE_ARG { return .None }
+    match serve() {
+        .Ok(_) => .Some(0)
+        .Err(why) => {
+            std.sys.Stdio.eprintln("agentcad viewer service: $why")
+            .Some(1)
+        }
+    }
+}
+
+priv fn serve() -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let home = viewer.live.Home.ambient()
+    // Held for the life of the process, so that there is one service.
+    let lock = home.locked("service")?
+    defer host.Lock.release(move lock)
+    let settings = viewer.live.configuration(home)?
+    let clients = viewer.util.read_json(home.file("clients.json")?)? ?? json.obj([])
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port_number(settings.port)?), std.sys.ListenOptions {}) catch { e => return .Err(files.reason(e)) }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { e => return .Err(files.reason(e)) }
+    register(home, port, settings.secret)?
+    let service = Service { secret: settings.secret.clone(), instance: viewer.util.random_hex(16), port, home }
+    let tabs = std.sync.Mutex.new(Tabs { clients, claims: [] })
+    defer drop_tabs(move tabs)
+    let queue: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(256)
+    defer std.sync.Channel.close_drain(move queue, { move socket => std.sys.Net.close_quiet(move socket) })
+    // Only `/stop` ends this, with the process.
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..WORKERS { workers.push_linear(fork { work(service, tabs, queue) }) }
+        accept(listener, queue)
+        queue.close()
+        for worker in move workers { std.tasks.Task.join_ok(move worker) }
+    }
+    .Ok(())
+}
+
+priv fn port_number(port: i64) -> Result<u16, str> { text.u16("$port").ok_or("Viewer configuration has no usable port.") }
+
+priv fn drop_tabs(move tabs: std.sync.Mutex<Tabs>) { let _ = std.sync.Mutex.into_inner(move tabs) }
+
+priv fn register(home: viewer.live.Home, port: u16, secret: str) -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let lock = home.locked("registry")?
+    defer host.Lock.release(move lock)
+    let path = home.file("config.json")?
+    let value = viewer.util.read_json(path)? ?? json.obj([])
+    value.set("port", .Int(port.to_i64()))
+    value.set("secret", .Str(text.copy(secret)))
+    viewer.util.write_json(path, value)
+}
+
+priv fn accept(listener: std.os.Fd, queue: std.sync.Channel<std.os.Fd>) needs { std.sys.Clock, std.sys.Net } {
+    loop {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(socket) => match queue.send(move socket) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+                .Err(.Closed { item }) => {
+                    std.sys.Net.close_quiet(move item)
+                    return
+                }
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+}
+
+priv fn work(service: Service, tabs: std.sync.Mutex<Tabs>, queue: std.sync.Channel<std.os.Fd>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    loop {
+        let .Some(socket) = (try queue.recv()).ok() else { return }
+        let connection = viewer_server.http.Connection.new(move socket)
+        let stopping = respond(service, tabs, mut connection)
+        connection.close()
+        // The other requests end with the process, as Python's daemon threads do.
+        if stopping { host.leave<()>(0) }
+    }
+}
+
+/// Answers one request. True if it was the one that stops the service.
+priv fn respond(service: Service, tabs: std.sync.Mutex<Tabs>, mut connection: viewer_server.http.Connection) -> bool needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let request = connection.request() catch { why => {
+        if why is .Refuse(status) { connection.reply(false, status, "text/html;charset=utf-8", []) }
+        return false
+    } }
+    let stopping = false
+    let found = match (try route(service, tabs, mut connection, request, mut stopping)) {
+        .Ok(found) => found
+        .Err(.Say(found)) => found
+        .Err(.Broken) => error(503, "Viewer artifact unavailable; retry after rebuilding")
+        .Err(.Silent) => return stopping
+    }
+    connection.reply(request.bare, found.status, found.kind, found.body)
+    stopping
+}
+
+priv fn route(service: Service, tabs: std.sync.Mutex<Tabs>, mut connection: viewer_server.http.Connection, request: viewer_server.http.Request, mut stopping: bool) -> Answer needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let get = request.method == "GET"
+    if !get && request.method != "POST" { return Answer { status: 501, kind: "text/html;charset=utf-8", body: [] } }
+    // Only this origin may ask, which stops other sites in the user's browser and DNS rebinding.
+    let host_ = "127.0.0.1:${service.port}"
+    let origin = "http://$host_"
+    if !text.is(request.header("Host"), host_) || (request.header("Origin") ?? origin) != origin || text.is(request.header("Sec-Fetch-Site"), "cross-site") {
+        return error(403, "Local same-origin requests only")
+    }
+    if get { answer_get(service, tabs, request)? } else { answer_post(service, tabs, mut connection, request, mut stopping)? }
+}
+
+priv fn admin(service: Service, request: viewer_server.http.Request) fails { Stop } {
+    if request.header("Authorization") is .Some(a) && viewer.util.same_secret(a, "Bearer ${service.secret}") { return }
+    fail Stop.Say(error(403, "Unauthorized"))
+}
+
+/// `[a-f0-9]{64}`
+priv fn is_token(word: str) -> bool { word.len() == 64 && is_lower_hex(word) }
+priv fn is_lower_hex(word: str) -> bool { !text.any_char(word, { c => !(text.is_digit(c) || c >= 'a' && c <= 'f') }) }
+
+/// `/projects/<token>/<route>`
+priv fn project_route(path: str) -> Option<(str, str)> {
+    let (token, rest) = text.split_once(text.strip_prefix(path, "/projects/")?, "/")?
+    if is_token(token) { .Some((token, rest)) } else { .None }
+}
+
+/// The name of a client or a view.
+priv fn is_name(word: str, longest: u64, underscore: bool) -> bool {
+    !word.is_empty() && word.len() <= longest && !text.any_char(word, { c => !(text.is_ascii_alnum(c) || c == '-' || underscore && c == '_') })
+}
+
+priv fn is_revision(word: str) -> bool { if text.strip_prefix(word, "r_") is .Some(rest) { rest.len() == 32 && is_lower_hex(rest) } else { false } }
+
+/// `\d+`
+priv fn is_number(word: str) -> bool { !word.is_empty() && !text.any_char(word, { c => text.is_alpha(c) || !text.is_alnum(c) }) }
+
+/// What `value` holds between a start and an end.
+priv fn between(value: str, start: str, end: str) -> Option<str> { text.strip_suffix(text.strip_prefix(value, start)?, end).cloned() }
+
+priv fn answer_get(service: Service, tabs: std.sync.Mutex<Tabs>, request: viewer_server.http.Request) -> Answer needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let (path, query) = viewer_server.http.split(request.target)
+    if path == "/favicon.svg" || path == "/favicon.ico" { return Answer { status: 200, kind: "image/svg+xml", body: text.to_bytes(viewer.favicon_svg()) } }
+    if path == "/health" {
+        admin(service, request)?
+        return answer(200, json.obj([
+            ("protocol", .Int(viewer.protocol())),
+            ("instance", .Str(service.instance.clone())),
+            ("version", .Str(texts.version())),
+            ("cad_loaded", .Bool(false)),
+            ("feedback_recipient", .Str(viewer.feedback_url())),
+        ]))
+    }
+    let .Some((token, rest)) = project_route(path) else { return error(404, "Unknown project") }
+    let record = read_record(service, token)?.filter({ r => !r.is_null() })
+    if record is .Some(r) && r.truthy() {
+        let root = root_of(r)?
+        if paths.resolve(root) != root || !files.is_dir(root) {
+            forget_project(service, tabs, token)?
+            return error(403, "Project path changed")
+        }
+    }
+    let .Some(record) = record else {
+        forget_project(service, tabs, token)?
+        return error(404, "Unknown project")
+    }
+    project_get(service, tabs, request, token, record, rest, query)?
+}
+
+/// A record's JSON, if there is one.
+priv fn read_record(service: Service, token: str) -> Option<json.Json> needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let path = kept(service.home.record_path(token))?
+    kept(viewer.util.read_json(path))?
+}
+
+/// The value, or `Broken`.
+priv fn kept<T, X>(move result: Result<T, X>) -> T fails { Stop } { match move result { .Ok(v) => v, .Err(_) => fail Stop.Broken } }
+
+priv fn root_of(record: json.Json) -> str fails { Stop } {
+    let .Some(root) = record.str_at("root") else { fail Stop.Broken }
+    viewer.util.pure(root)
+}
+
+priv fn project_get(service: Service, tabs: std.sync.Mutex<Tabs>, request: viewer_server.http.Request, token: str, record: json.Json, rest: str, query: str) -> Answer needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    match rest {
+        "" => return page(text.to_bytes(viewer.page()))
+        "review/comments" => {
+            let root = review_root(request, token, record)?
+            return answer(200, json.obj([("comments", .Arr(kept(try reviews.list_comments(root, .None))?))]))
+        }
+        "feedback/policy" => return answer(200, sharing_policy(feedback_root(request, token, record)?, viewer.feedback_url()))
+        "state" => return state(service, tabs, token, record, query)?
+        _ => {}
+    }
+    if truthy(record, "working_snapshots") && between(rest, "evidence/", ".json") is .Some(revision) && is_revision(revision) {
+        return Answer { status: 200, kind: JSON, body: python(json.obj([("op", .Str("evidence")), ("root", root_value(record)?), ("revision", .Str(revision))]))? }
+    }
+    if record.at("revision_artifacts").get(rest) is .Some(item) {
+        return page(python(json.obj([("op", .Str("artifact")), ("root", root_value(record)?), ("item", item.to_owned())]))?)
+    }
+    if between(rest, "views/", "/viewer.html") is .Some(id) && is_name(id, 80, true) { return saved_view(record, id)? }
+    // Only this exact registered snapshot: never a source, a listing or a redirected link.
+    let number = between(rest, "artifacts/", "/viewer.html") ?? ""
+    let source = if is_number(number) { record.at("versions").str_at(number) } else { Option<view str>.None }
+    let .Some(source) = source else { return error(404, "Unknown viewer") }
+    let file = viewer.util.pure(source)
+    let root = root_of(record)?
+    let folder: view str = paths.parent(file) ?? ""
+    if paths.resolve(file) != file || !text.is(paths.parent(folder), root) || paths.resolve(root) != root { return error(403, "Viewer path changed") }
+    page(kept(try files.read(file))?)
+}
+
+priv fn saved_view(record: json.Json, id: str) -> Answer needs { std.sys.Fs } fails { Stop } {
+    let .Some(item) = record.at("views").get(id) else { return error(404, "Unknown viewer") }
+    let root = root_of(record)?
+    let state_dir = paths.join(root, ".agentcad")
+    let views = paths.join(state_dir, "views")
+    let .Some(html) = item.str_at("html") else { fail Stop.Broken }
+    let file = paths.join(root, viewer.util.pure(html))
+    if paths.resolve(root) != root || paths.resolve(state_dir) != state_dir || paths.resolve(views) != views || paths.resolve(file) != file || !paths.is_relative_to(file, views) {
+        return error(403, "Viewer path changed")
+    }
+    let data = kept(try files.read(file))?
+    if !text.is(item.str_at("sha256"), sha256.hex(data)) { return error(503, "Viewer artifact changed; reopen the view") }
+    page(move data)
+}
+
+priv fn truthy(value: json.Json, key: str) -> bool { value.at(key).truthy() }
+priv fn field(value: json.Json, key: str) -> json.Json { value.at(key).to_owned() }
+
+priv fn root_value(record: json.Json) -> json.Json fails { Stop } { match record.get("root") { .Some(v) => v.to_owned(), .None => fail Stop.Broken } }
+
+priv fn age(seen: json.Json, now: f64) -> f64 { now - (seen.num() ?? 0.0) }
+
+/// Forgets the closed tabs and saves the rest.
+priv fn save_clients(service: Service, mut clients: json.Json) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let now = viewer.util.now()
+    let open: Vec<(str, json.Json)> = []
+    for (token, seen) in clients.entries() {
+        let current: Vec<(str, json.Json)> = [(name.clone(), at.clone()) for (name, at) in seen.entries() if age(at, now) >= 0.0 && age(at, now) < TAB_LIFE]
+        if !current.is_empty() { open.push((token.clone(), .Obj(current))) }
+    }
+    clients = .Obj(open)
+    kept(viewer.util.write_json(kept(service.home.file("clients.json"))?, clients))?
+}
+
+/// Forgets the tabs of a project that is gone, so that they don't count as open.
+priv fn forget_project(service: Service, tabs: std.sync.Mutex<Tabs>, token: str) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let saved = tabs.with({ mut t => {
+        let removed = t.clients.remove(token)
+        t.claims.retain({ claim => claim.0 != token })
+        if removed is .Some(seen) && seen.truthy() { try save_clients(service, mut t.clients) } else { Result<(), Stop>.Ok(()) }
+    } })
+    saved?
+}
+
+priv fn state(service: Service, tabs: std.sync.Mutex<Tabs>, token: str, record: json.Json, query: str) -> Answer needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let client = viewer_server.http.query_value(query, "client") ?? ""
+    let view_id = viewer_server.http.query_value(query, "view")
+    let version = viewer_server.http.query_value(query, "version")
+    let revision = viewer_server.http.query_value(query, "revision")
+    // A pinned tab stays put, so it must not keep a new build from opening a tab that follows.
+    if view_id.is_none() && version.is_none() && revision.is_none() && is_name(client, 64, false) {
+        let saved = tabs.with({ mut t => {
+            let now = viewer.util.now()
+            let seen = if t.clients.get(token) is .Some(found) { found.to_owned() } else { json.obj([]) }
+            seen.set(client, .Float(now))
+            t.clients.set(token, .Obj([(name.clone(), at.clone()) for (name, at) in seen.entries() if age(at, now) < TAB_LIFE]))
+            t.claims.retain({ claim => claim.0 != token })
+            try save_clients(service, mut t.clients)
+        } })
+        saved?
+    }
+    let attempt = field(record, "attempt")
+    let latest_build = field(record, "latest")
+    if view_id is .Some(id) {
+        if !is_name(id, 80, true) { return error(400, "Invalid canonical view id") }
+        let .Some(item) = record.at("views").some(id) else { return error(404, "Unknown viewer") }
+        return answer(200, json.obj([
+            ("latest", item.to_owned()),
+            ("pinned_view", item.to_owned()),
+            ("viewer_config", field(item, "viewer_config")),
+            ("latest_build", latest_build),
+            ("attempt", attempt),
+        ]))
+    }
+    if version is .Some(number) {
+        if !is_number(number) { return error(400, "Invalid version number") }
+        if !record.at("versions").has(number) { return error(404, "Unknown viewer") }
+        let .Some(parsed) = text.int(number) else { fail Stop.Broken }
+        let label = field(record.at("version_labels"), number)
+        if !label.truthy() && seq.is(latest_build.num_at("version"), parsed.to_f64()) { label = field(latest_build, "label") }
+        if !label.truthy() { label = .Str("v$number") }
+        let item = json.obj([("version", .Int(parsed)), ("label", label), ("artifact", .Str("artifacts/$number/viewer.html"))])
+        return answer(200, json.obj([("latest", item.clone()), ("pinned_version", item), ("latest_build", latest_build), ("attempt", attempt)]))
+    }
+    let latest = field(record, "last_view")
+    for key in ["latest", "active"] { if truthy(record, key) { latest = field(record, key) } }
+    let result = json.obj([
+        ("latest", latest),
+        ("viewer_config", field(record, "viewer_config")),
+        ("viewer_config_reset_nonce", field(record, "viewer_config_reset_nonce")),
+        ("latest_build", latest_build),
+        ("attempt", attempt),
+    ])
+    if truthy(record, "experimental_changes") || (revision is .Some(_) && truthy(record, "working_snapshots")) {
+        if revision is .Some(r) && !is_revision(r) { return error(400, "Use an exact retained revision ID for a pin") }
+        // The change workflow is experimental and stays in Python.
+        let found = python(json.obj([("op", .Str("state")), ("root", root_value(record)?), ("record", record.clone()), ("revision", json.of(revision))]))?
+        result.update(kept(json.parse(text.lossy(found)))?)
+        if revision is .Some(r) { result.set("viewer_config", field(record.at("revision_viewer_configs"), r)) }
+    }
+    answer(200, result)
+}
+
+priv const HELPER: str = r"
+import json, sys
+from pathlib import Path
+q = json.load(sys.stdin)
+if q['op'] == 'send':
+    from agentcad.commands.feedback import _send_remote, deliver_payload
+    try:
+        result = deliver_payload(Path(q['root']), q['payload'], _send_remote)
+    except (ValueError, TypeError) as exc:
+        print(exc, end='')
+        sys.exit(4)
+else:
+    from agentcad import working_viewer as w
+    if q['op'] == 'artifact':
+        sys.stdout.buffer.write(w.artifact(q['root'], q['item']))
+        sys.exit(0)
+    result = w.state(q['root'], q['record'], q['revision']) if q['op'] == 'state' else w.evidence(q['root'], q['revision'])
+sys.stdout.write(json.dumps(result))
+"
+
+priv fn run_python(question: json.Json) -> (i32, Vec<u8>) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } { kept(host.capture(viewer.proc.python(HELPER), text.bytes(question.dumps())))? }
+
+priv fn python(question: json.Json) -> Vec<u8> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let (code, out) = run_python(question)?
+    if code != 0 { fail Stop.Broken }
+    out
+}
+
+/// The project's folder, if the request holds the project's own capability and the folder's `parts` are where they were.
+priv fn guarded(request: viewer_server.http.Request, token: str, record: json.Json, header: str, what: str, parts: [str], say: (i64, str) -> Answer) -> str needs { std.sys.Fs } fails { Stop } {
+    // A project's capability grants access to that project alone.
+    if !viewer.util.same_secret(request.header(header) ?? "", token) { fail Stop.Say(say(403, "Invalid ${what.lower()} capability")) }
+    if !record.truthy() { fail Stop.Say(say(404, "Unknown project")) }
+    let root = root_of(record)?
+    if paths.resolve(root) != root || !files.is_dir(root) { fail Stop.Say(say(403, "Project path changed")) }
+    for part in parts {
+        let path = paths.join(root, part)
+        if paths.resolve(path) != path { fail Stop.Say(say(403, "$what path changed")) }
+    }
+    root
+}
+
+priv fn feedback_root(request: viewer_server.http.Request, token: str, record: json.Json) -> str needs { std.sys.Fs } fails { Stop } {
+    guarded(request, token, record, "X-AgentCAD-Feedback-Token", "Feedback", [".agentcad", ".agentcad/feedback-sharing.json", ".agentcad/feedback"], error)?
+}
+
+priv fn review_root(request: viewer_server.http.Request, token: str, record: json.Json) -> str needs { std.sys.Fs } fails { Stop } {
+    let parts = [".agentcad", ".agentcad/reviews", ".agentcad/reviews/comments.json", ".agentcad/reviews/screenshots", ".agentcad/reviews-write.lock"]
+    guarded(request, token, record, "X-AgentCAD-Review-Token", "Review", parts, message)?
+}
+
+/// feedback_policy.py `sharing_policy`
+priv fn sharing_policy(root: str, recipient: str) -> json.Json needs { std.sys.Fs } {
+    let saved = project.read_json(paths.join(root, ".agentcad/feedback-sharing.json")).unwrap_or(json.obj([]))
+    let scope_ = paths.resolve(root)
+    let enabled = seq.is(saved.num_at("policy_version"), 1.0) && seq.is(saved.bool_at("enabled"), true) && text.is(saved.str_at("recipient"), recipient) && text.is(saved.str_at("scope"), scope_)
+    json.obj([
+        ("enabled", .Bool(enabled)),
+        ("policy_version", .Int(1)),
+        ("scope", .Str(scope_)),
+        ("recipient", .Str(text.copy(recipient))),
+        ("fields", json.arr(["summary", "agentcad_version"])),
+        ("brief_limit", .Int(2000)),
+    ])
+}
+
+/// `int(self.headers.get("Content-Length", "0"))`
+priv fn length(request: viewer_server.http.Request) -> Result<i64, str> {
+    let given = request.header("Content-Length").cloned() ?? "0"
+    let clean = pyfmt.strip(given)
+    let unsigned = if clean.starts_with("+") || clean.starts_with("-") { clean[1..].clone() } else { clean.to_owned() }
+    if seq.any(std.text.split(unsigned, "_"), { group => !viewer_server.http.digits(group) }) { return .Err("invalid literal for int() with base 10: ${viewer.util.repr_str(given)}") }
+    let value = text.int(unsigned.replace("_", "")) ?? std.i64.MAX
+    .Ok(if clean.starts_with("-") { -value } else { value })
+}
+
+/// `json.loads(bytes)` for UTF-8 with or without its mark.
+priv fn parse_body(data: [u8]) -> Result<json.Json, str> {
+    let data = if seq.starts_with(data, [0xef, 0xbb, 0xbf]) { data[3..] } else { data }
+    match text.utf8(data) {
+        .Some(found) => json.parse(found)
+        .None => .Err("invalid utf-8 sequence at byte ${text.invalid_at(data) ?? 0}")
+    }
+}
+
+priv fn answer_post(service: Service, tabs: std.sync.Mutex<Tabs>, mut connection: viewer_server.http.Connection, request: viewer_server.http.Request, mut stopping: bool) -> Answer needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let (path, _) = viewer_server.http.split(request.target)
+    let project_ = project_route(path)
+    if project_ is .Some((token, rest)) {
+        if rest == "feedback/policy" || rest == "feedback/diagnostics" { return feedback_post(service, mut connection, request, token, rest)? }
+        if text.strip_prefix(rest, "review/") is .Some(operation) { return review_post(service, mut connection, request, token, operation)? }
+    }
+    let invalid = error(400, "Invalid request")
+    let size = length(request).unwrap_or(-1)
+    if size < 0 || size > 4096 { return invalid }
+    // A client that stops sending gets no answer.
+    let body = connection.body(size.to_u64()) catch { _ => fail Stop.Silent }
+    let .Ok(payload) = parse_body(body) else { return invalid }
+    if project_ is .Some((token, "leave")) {
+        if !payload.is_obj() { return invalid }
+        let client: view str = match payload.get("client") { .None => "", .Some(.Str(s)) => s, .Some(_) => return invalid }
+        let saved = tabs.with({ mut t => {
+            t.clients.edit_at(token) { mut seen => let _ = seen.remove(client) }
+            try save_clients(service, mut t.clients)
+        } })
+        if saved.is_err() { fail Stop.Silent }
+        return answer(200, json.obj([("status", .Str("disconnected"))]))
+    }
+    admin(service, request)?
+    if path == "/stop" {
+        stopping = true
+        return answer(200, json.obj([("status", .Str("stopping"))]))
+    }
+    if !payload.is_obj() { return invalid }
+    let token = payload.str_at("project").cloned() ?? ""
+    if !is_token(token) { return invalid }
+    let .Some(record) = (try read_record(service, token)).ok() else { return invalid }
+    let record = record ?? json.obj([])
+    if !record.is_obj() { return invalid }
+    if !viewer.live.has_viewer(record) { return error(404, "Unknown project") }
+    match path {
+        "/open" => {
+            let reused = tabs.with({ mut t => claim(mut t, token) })
+            answer(200, json.obj([("reused", .Bool(reused)), ("version", field(record.at("latest"), "version"))]))
+        }
+        "/release" => {
+            tabs.with({ mut t => t.claims.retain({ claim => claim.0 != token }) })
+            answer(200, json.obj([("status", .Str("released"))]))
+        }
+        _ => error(404, "Unknown operation")
+    }
+}
+
+/// True if a tab follows the project already, or if one was asked for in the last 5 seconds. Else this caller opens it.
+priv fn claim(mut tabs: Tabs, token: str) -> bool needs { std.sys.Clock } {
+    let now = viewer.util.now()
+    let tick = std.sys.Clock.now()
+    if seq.any(tabs.clients.at(token).entries(), { seen => age(seen.1, now) >= 0.0 && age(seen.1, now) < TAB_LIFE }) { return true }
+    if seq.any(tabs.claims, { claim => claim.0 == token && tick - claim.1 < std.time.seconds(5).ns.to_u64() }) { return true }
+    tabs.claims.retain({ claim => claim.0 != token })
+    tabs.claims.push((text.copy(token), tick))
+    false
+}
+
+/// The JSON of a feedback or review request, which has 1 to 2,000,000 bytes.
+priv fn large_body(mut connection: viewer_server.http.Connection, request: viewer_server.http.Request, too_big: str, say: (i64, str) -> Answer) -> json.Json needs { host.C, std.sys.Net } fails { Stop } {
+    let size = match length(request) { .Ok(n) => n, .Err(why) => fail Stop.Say(say(400, why)) }
+    if size <= 0 || size > 2_000_000 { fail Stop.Say(say(400, too_big)) }
+    let data = connection.body(size.to_u64()) catch { _ => fail Stop.Broken }
+    match parse_body(data) { .Ok(found) => found, .Err(why) => fail Stop.Say(say(400, why)) }
+}
+
+/// What a request needs before its body is read. A record without a folder gets no answer.
+priv fn silent(move root: Result<str, Stop>) -> str fails { Stop } {
+    match move root {
+        .Ok(found) => found
+        .Err(.Say(found)) => fail Stop.Say(found)
+        .Err(_) => fail Stop.Silent
+    }
+}
+
+priv fn feedback_post(service: Service, mut connection: viewer_server.http.Connection, request: viewer_server.http.Request, token: str, rest: str) -> Answer needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    feedback_change(service, mut connection, request, token, rest) catch { why => match move why {
+        .Say(found) => found
+        .Broken => error(503, "Feedback unavailable; retry shortly")
+        .Silent => fail Stop.Silent
+    } }
+}
+
+priv fn feedback_change(service: Service, mut connection: viewer_server.http.Connection, request: viewer_server.http.Request, token: str, rest: str) -> Answer needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let record = read_record(service, token)? ?? json.Json.Null
+    let root = silent(try feedback_root(request, token, record))?
+    let body = large_body(mut connection, request, "Feedback request is too large or empty", error)?
+    if !seq.is(body.bool_at("human_authorized"), true) { return error(400, "Explicit human authorization is required") }
+    let recipient = viewer.feedback_url()
+    // A choice is valid only for the recipient that the human was shown.
+    if !text.is(body.str_at("recipient"), recipient) { return error(400, "Recipient changed; review the sharing panel again") }
+    if rest == "feedback/policy" {
+        let .Some(enabled) = body.bool_at("enabled") else { return error(400, "enabled must be a boolean") }
+        let saved = json.obj([("policy_version", .Int(1)), ("enabled", .Bool(enabled)), ("recipient", .Str(recipient.clone())), ("scope", .Str(paths.resolve(root)))])
+        kept(viewer.util.write_json(paths.join(root, ".agentcad/feedback-sharing.json"), saved))?
+        return answer(200, sharing_policy(root, recipient))
+    }
+    let payload = body.at("payload")
+    if !payload.is_obj() || !payload.truthy() { return error(400, "Reviewed diagnostic payload must be a nonempty JSON object") }
+    let (code, out) = run_python(json.obj([("op", .Str("send")), ("root", .Str(root)), ("payload", payload.to_owned())]))?
+    match code {
+        0 => Answer { status: 200, kind: JSON, body: out }
+        4 => error(400, text.lossy(out))
+        _ => fail Stop.Broken
+    }
+}
+
+priv fn review_post(service: Service, mut connection: viewer_server.http.Connection, request: viewer_server.http.Request, token: str, operation: str) -> Answer needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net } fails { Stop } {
+    review_change(service, mut connection, request, token, operation) catch { why => match move why {
+        .Say(found) => found
+        .Broken => message(503, "Review unavailable; retry shortly")
+        .Silent => fail Stop.Silent
+    } }
+}
+
+priv fn review_change(service: Service, mut connection: viewer_server.http.Connection, request: viewer_server.http.Request, token: str, operation: str) -> Answer needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net } fails { Stop } {
+    let record = read_record(service, token)? ?? json.Json.Null
+    let root = silent(try review_root(request, token, record))?
+    let payload = large_body(mut connection, request, "Review request is too large or empty", message)?
+    if !payload.is_obj() { return message(400, "Review request must be an object") }
+    match (try reviewed(root, operation, payload)) {
+        .Ok(.Some((status, body))) => answer(status, body)
+        .Ok(.None) => message(404, "Unknown review operation")
+        .Err(e) => match e.kind {
+            .Key => message(404, "Comment not found")
+            .Value => message(400, e.message)
+            .Type => message(400, "Invalid comment request")
+            _ => fail Stop.Broken
+        }
+    }
+}
+
+/// Does one review operation. None if there is no such operation.
+priv fn reviewed(root: str, operation: str, payload: json.Json) -> Option<(i64, json.Json)> needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    if operation == "comments" {
+        let status = if seq.is(payload.bool_at("send"), true) { "open" } else { "draft" }
+        return .Some((201, json.obj([("comment", reviews.create_comment(root, payload, "human", .Some(status))?)])))
+    }
+    if operation == "submit" { return .Some((200, reviews.submit_drafts(root, comment_ids(payload)?)?)) }
+    // comments/C<digits>/<action>
+    let .Some((id, action)) = text.split_once(text.strip_prefix(operation, "comments/") ?? "", "/") else { return .None }
+    if !is_number(text.strip_prefix(id, "C") ?? "") { return .None }
+    let comment = match action {
+        "update" => reviews.update_draft_comment(root, id, payload)?
+        "delete" => reviews.delete_draft_comment(root, id)?
+        "reply" => reviews.reply_to_comment(root, id, message_text(payload, "Reply")?, "human", .Null)?
+        "resolve" | "reopen" => reviews.transition_comment(root, id, action, .Null, .Some("human"), message_text(payload, "Message")?)?
+        _ => return .None
+    }
+    .Some((200, json.obj([("comment", comment)])))
+}
+
+priv fn comment_ids(payload: json.Json) -> Vec<str> fails { versioning.Error } {
+    let out: Vec<str> = []
+    match payload.get("comment_ids") {
+        .None | .Some(.Null) => return []
+        .Some(.Arr(items)) => for item in items {
+            let .Some(id) = item.str() else { fail versioning.Error.value("comment_ids must be a list of comment ids") }
+            out.push(id.to_owned())
+        }
+        .Some(_) => fail versioning.Error.value("comment_ids must be a list of comment ids")
+    }
+    out
+}
+
+/// The page sends any JSON value, and this takes text.
+priv fn message_text(payload: json.Json, what: str) -> str fails { versioning.Error } {
+    match payload.get("message") {
+        .None => ""
+        .Some(.Str(found)) => found.clone()
+        .Some(.Null) if what == "Message" => ""
+        .Some(_) => fail versioning.Error.value("$what must be text (maximum 20000 characters)")
+    }
+}

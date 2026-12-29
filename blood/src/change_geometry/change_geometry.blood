@@ -1,0 +1,227 @@
+// What retained changes need from the geometry kernel: the measurement of declared checks
+// (change_checks.py `measure_geometry`), the validation of `recover`, and the viewer page of a
+// candidate revision (working_viewer.py).
+namespace change_geometry
+
+/// `validated_metrics(load_cad_shape(path))`. The error text is that of the load.
+pub fn validate(path: str) -> Result<(json.Json, json.Json), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shape = geom_step.load(text.copy(path), .None)?
+    geom_build.validated_metrics(shape, "deliverable", .None)
+}
+
+/// `validated_metrics(load_cad_shape(path), profile, source_path=path)`.
+pub fn validate_file(path: str, profile: str) -> Result<(json.Json, json.Json), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let text_ = text.copy(path)
+    let shape = geom_step.load(text_, .None)?
+    geom_build.validated_metrics(shape, profile, .Some(text_))
+}
+
+/// `measure_geometry`.
+pub fn measure(path: str, probe_boxes: [json.Json]) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shape = geom_step.load(text.copy(path), .None)?
+    let answer = geom_base.ask("bounds", shape, [("optimal", .Bool(true))])?
+    if !answer.has("low") { return .Err("Bnd_Box is void") }
+    let (low, high) = (geom_base.point(answer.get("low")), geom_base.point(answer.get("high")))
+    let dimensions = json.obj([("x", .Float((high[0] - low[0]))), ("y", .Float((high[1] - low[1]))), ("z", .Float((high[2] - low[2])))])
+    .Ok(json.obj([
+        ("dimensions", dimensions),
+        ("cylinders", .Arr(geom_features.extract_cylinders(shape)?)),
+        ("material_volumes", .Arr(geom_features.material_volumes(shape, probe_boxes)?)),
+    ]))
+}
+
+/// `enable`: the project record follows the working selection.
+pub fn enable(home: viewer.live.Home, root: str) -> Result<str, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let root = paths.resolve(root)
+    let token = viewer.live.project_token(home, root)?
+    let _lock = home.locked("registry")?
+    defer host.Lock.release(move _lock)
+    let record = viewer.live.record(home, token)?
+    if !record.truthy() { record = json.obj([("root", .Str(text.copy(root))), ("versions", json.obj([]))]) }
+    record.set("experimental_changes", .Bool(true))
+    save(home, token, record)?
+    .Ok(token)
+}
+
+priv fn save(home: viewer.live.Home, token: str, record: json.Json) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs } {
+    (try versioning.atomic_write_json(home.record_path(token)?, record)).map_err { move e => e.message }
+}
+
+priv fn file_hash(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    (try versioning.read_bytes(path)).map { move d => versioning.sha256_hex(d) }.map_err { move e => e.message }
+}
+
+/// `prepare`: publishes one complete HTML and GLB pair of a revision, never a partial render.
+pub fn prepare(home: viewer.live.Home, root: str, revision: str, ensure_live_url: bool) -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let store = changes_core.store.ChangeStore.new(root)
+    let saved = match (try store.read(revision)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    let checked = match (try store.read_checks(revision)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    let geometry = seq.first(saved.at("candidate").at("deliverables").at("cad").items()).cloned()
+    let token = enable(home, root)?
+    if ensure_live_url { let _ = viewer.live.ensure_service(home) }
+    let receipt = checked.at("receipt").to_owned()
+    let geometry = match move geometry { .Some(g) if receipt.truthy() => g, _ => return .Ok(()) }
+    let key = (receipt.at("content_sha256").str() ?? "").to_owned()
+    let parent = match (try store.path(".agentcad/working_viewer/${revision}")) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    match (try std.sys.Fs.make_dir_all(parent)) { .Ok(v) => v, .Err(e) => return .Err(files.reason(e)) }
+    let target = match (try store.path(".agentcad/working_viewer/${revision}/${key}")) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    let lock: Option<host.Lock> = match (try versioning.file_lock(paths.join(parent, "prepare.lock"), changes_core.requests.WAIT_MS, 50)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    let free = lock.is_some()
+    defer host.Lock.release_some(move lock)
+    if !free { return .Err("Candidate view is being prepared; retry view REVISION.") }
+    let label = saved.at("request").at("label").to_owned()
+    if !files.exists(target) {
+        let directory = paths.join(parent, "prepare-${match (try versioning.token_hex(4)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }}")
+        match (try files.make_dir(directory)) { .Ok(v) => v, .Err(e) => return .Err(files.reason(e)) }
+        let rendered: Result<(), str> = match render_pair(home, store, saved, receipt, geometry, revision, directory, ensure_live_url) { .Ok(_) => (try store.read(revision)).map { move _ => () }.map_err { move e => e.message }, .Err(e) => .Err(e) }
+        let made: Result<(), str> = match move rendered { .Ok(_) => (try std.sys.Fs.rename(directory, target)).map_err { move e => files.reason(e) }, .Err(e) => .Err(e) }
+        if made.is_err() { let _ = try files.remove_all(directory) }
+        made?
+    }
+    let (html, glb) = (
+        prepare_inside(store, revision, key, "viewer.html")?,
+        prepare_inside(store, revision, key, "output.glb")?,
+    )
+    let artifact = "revisions/${revision}/${key}/viewer.html"
+    let record = viewer.live.record(home, token)?
+    let previous = record.at("revision_artifacts").get(artifact).cloned()
+    if previous is .Some(previous) && previous.truthy() {
+        if !text.is(previous.at("sha256").str(), file_hash(html)?)
+            || !text.is(previous.at("glb_sha256").str(), file_hash(glb)?) { return .Err("Published candidate media changed; retained source is unchanged.") }
+    }
+    let item = json.obj([
+        ("revision_id", .Str(text.copy(revision))),
+        ("version", .Str(text.copy(revision))),
+        ("label", label),
+        ("receipt_sha256", .Str(key.clone())),
+        ("generation", saved.at("request").at("selection_generation").to_owned()),
+        ("artifact", .Str(artifact.clone())),
+        ("html", .Str(prepare_relative(store, html))),
+        ("sha256", .Str(file_hash(html)?)),
+        ("glb_sha256", .Str(file_hash(glb)?)),
+    ])
+    let _registry = home.locked("registry")?
+    defer host.Lock.release(move _registry)
+    let record = viewer.live.record(home, token)?
+    change_child(mut record, "view_failures") { mut failures =>
+        let _ = failures.remove(revision)
+    }?
+    change_child(mut record, "revision_artifacts") { mut found => found.set(artifact, item.clone()) }?
+    // A late rendering of an old receipt can't overwrite the newest one of this revision.
+    let newest = match (try store.read_checks(revision)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    if text.is(newest.at("receipt").at("content_sha256").str(), key) { change_child(mut record, "working_snapshots") { mut found => found.set(revision, item.clone()) }? }
+    if (text.is((match (try store.working_revision_id()) { .Ok(v) => v, .Err(e) => return .Err(e.message) }).str(), revision)) { record.set("last_working_visual", item) }
+    save(home, token, record)
+}
+
+priv fn prepare_inside(store: changes_core.store.ChangeStore, revision: str, key: str, name: str) -> Result<str, str> needs { std.sys.Fs } {
+    (try store.path(".agentcad/working_viewer/${revision}/${key}/${name}")).map_err { move e => e.message }
+}
+
+priv fn prepare_relative(store: changes_core.store.ChangeStore, path: str) -> str { (paths.below(path, store.root) ?? path).to_owned() }
+
+priv fn render_pair(home: viewer.live.Home, store: changes_core.store.ChangeStore, saved: json.Json, receipt: json.Json, geometry: json.Json, revision: str, directory: str, ensure_live_url: bool) -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let source = match (try (match (try store.attempt(revision)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }).verify(geometry)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    let glb = paths.join(directory, "output.glb")
+    let shape = geom_step.load(source.clone(), .None)?
+    geom_export.glb(shape, glb.clone(), geom_export.LINEAR_DEFLECTION, [])?
+    let label = saved.at("request").at("label").to_owned()
+    let key = receipt.at("content_sha256").str().cloned()
+    let context = viewer.canonical.build_viewer_context(home, viewer.canonical.Context {
+        root: .Some(store.root.clone()),
+        label: .Some(label.clone()),
+        kind: "revision",
+        version: .None,
+        revision_id: .Some(text.copy(revision)),
+        receipt_sha256: key,
+        view_id: .None,
+        source: .None,
+        models: .Some(json.obj([
+            (
+                "a",
+                json.obj([
+                    ("version", json.Json.Null),
+                    ("revision_id", .Str(text.copy(revision))),
+                    ("receipt_sha256", receipt.at("content_sha256").to_owned()),
+                    ("label", label),
+                ]),
+            ),
+        ])),
+        live_url: .None,
+        ensure_live_url,
+    })?
+    let page = viewer.render.Page.empty()
+    page.glb_a = .Some(glb)
+    page.label_a = .Some(text.copy(revision))
+    page.default_mode = "spec"
+    page.review = .Some(json.obj([("change_receipt", receipt.clone()), ("check_policy", saved.at("policy").to_owned())]))
+    page.viewer_context = .Some(context)
+    viewer.render.render_unified(paths.join(directory, "viewer.html"), page)
+}
+
+/// `reference`: how to open a revision in the live viewer.
+pub fn reference(home: viewer.live.Home, root: str, revision: str, open_browser: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let token = enable(home, root)?
+    let record = viewer.live.record(home, token)?
+    let config = if open_browser { viewer.live.ensure_service(home)? } else { viewer.live.configuration(home)? }
+    let url: Option<str> = if config.port != 0 { .Some("http://127.0.0.1:${config.port}/projects/${token}/") } else { .None }
+    let result = json.obj([
+        ("revision_id", .Str(text.copy(revision))),
+        ("opened", .Bool(false)),
+        ("comments_enabled", .Bool(url.is_some())),
+        ("pinned_revision_id", json.Json.Null),
+    ])
+    if url is .Some(url) {
+        result.set("url", .Str(url.clone()))
+        result.set("canonical_url", .Str(url))
+    }
+    if record.at("working_snapshots").at(revision).str_at("html").cloned() is .Some(html) { result.set("snapshot", .Str(paths.join(root, html))) }
+    if open_browser { result.update(viewer.live.open_project(home, root)?) }
+    .Ok(result)
+}
+
+/// `finish_response` for a newly executed attempt: prepares its view and adds it to the response.
+pub fn finish_response(layout: project.layout.Layout, root: str, revision: str, open_browser: bool, move payload: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    if (!(match payload.at("command").str() { .Some("run") | .Some("import") | .Some("changes") | .Some("check-spec") => true, _ => false })) { return payload }
+    let found: Result<json.Json, str> = match ((try viewer.live.Home.for_layout(layout)).map_err { move f => f.message }) {
+        .Ok(home) => {
+            let made: Result<json.Json, str> = match prepare(home, root, revision, open_browser) { .Ok(_) => reference(home, root, revision, open_browser), .Err(e) => .Err(e) }
+            if made is .Err(message) { let _ = note_failure(home, root, revision, message) }
+            made
+        }
+        .Err(e) => .Err(e)
+    }
+    match move found {
+        .Ok(result) => {
+            let opened = result.at("opened").truthy() || payload.at("project_viewer").at("opened").truthy()
+            result.set("opened", .Bool(opened))
+            payload.set("project_viewer", result)
+            payload.set("viewer_opened", .Bool(opened))
+        }
+        .Err(message) => payload.set("project_viewer", json.obj([
+            ("status", .Str("unavailable")),
+            ("opened", .Bool(false)),
+            ("revision_id", .Str(text.copy(revision))),
+            ("message", .Str(message)),
+        ]))
+    }
+    payload
+}
+
+priv fn note_failure(home: viewer.live.Home, root: str, revision: str, message: str) -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let token = enable(home, root)?
+    let _lock = home.locked("registry")?
+    defer host.Lock.release(move _lock)
+    let record = viewer.live.record(home, token)?
+    let short = text.start(message, 2000).to_owned()
+    change_child(mut record, "view_failures") { mut found => found.set(revision, .Str(short.clone())) }?
+    save(home, token, record)
+}
+
+/// `d.setdefault(key, {})`, then `change` on the object.
+priv fn change_child(mut value: json.Json, key: str, change: (mut json.Json) -> ()) -> Result<(), str> {
+    if !value.has(key) { value.set(key, json.obj([])) }
+    if !value.at(key).is_obj() { return .Err("Viewer record field ${key} is not an object.") }
+    value.edit_at(key) { mut found => change(mut found) }
+    .Ok(())
+}

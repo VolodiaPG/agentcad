@@ -1,0 +1,230 @@
+// `agentcad promote` (commands/promote.py).
+namespace cmd_promote
+
+/// `runtime_dir()` of project_viewer.py, which creates the folder.
+priv fn viewer_dir(ctx: project.Ctx) -> str needs { std.sys.Env, std.sys.Fs } fails { versioning.Error } {
+    let path = if ctx.layout.configured() {
+        ctx.layout.artifact_path(".agentcad/viewer") catch { e => fail versioning.Error.from_fault(e) }
+    } else {
+        match std.sys.Env.var("AGENTCAD_VIEWER_HOME") {
+            .Some(home) => home.clone()
+            .None => paths.join((std.sys.Env.var("HOME") ?? "").clone(), ".cache/agentcad/viewer")
+        }
+    }
+    if !files.exists(path) {
+        std.sys.Fs.make_dir_all(paths.parent(path) ?? "/") catch { e => fail versioning.Error.os(e, path) }
+        if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) { if !files.is_dir(path) { fail versioning.Error.os(e.clone(), path) } }
+    }
+    paths.resolve(path)
+}
+
+priv fn viewer_lock(dir: str) -> host.Lock needs { host.C, std.sys.Clock } fails { versioning.Error } {
+    match versioning.file_lock(paths.join(dir, "registry.lock"), 8000, 50)? { .Some(v) => v, .None => fail {
+        let error = versioning.Error.value("Viewer registry is busy; retry shortly.")
+        // Python's ViewerUnavailable is neither OSError nor ValueError.
+        error.kind = versioning.Kind.Project
+        error
+    } }
+}
+
+priv fn unhex(text_: str) -> Vec<u8> { [text.u8_radix(text.lossy(c), 16) ?? 0 for c in seq.chunks(text.bytes(text_), 2)] }
+
+/// HMAC-SHA256 in hexadecimal.
+priv fn hmac(key: [u8], message: [u8]) -> str {
+    let block = if key.len() > 64 { unhex(versioning.sha256_hex(key)) } else { key.to_vec() }
+    while block.len() < 64 { block.push(0) }
+    let inner: Vec<u8> = [b ^ 0x36 for b in block]
+    seq.append(mut inner, message)
+    let outer: Vec<u8> = [b ^ 0x5c for b in block]
+    for item in unhex(versioning.sha256_hex(inner)) { outer.push(item) }
+    versioning.sha256_hex(outer)
+}
+
+/// `record_failure`: marks the registered project of the live viewer, if there is a viewer.
+priv fn record_failure(ctx: project.Ctx, root: str, label: str, status: str, started_ns: i64) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { versioning.Error } {
+    let dir = viewer_dir(ctx)?
+    if !files.exists(paths.join(dir, "config.json")) { return }
+    let config = {
+        let _lock = viewer_lock(dir)?
+        defer host.Lock.release(move _lock)
+        versioning.read_json(paths.join(dir, "config.json"))?
+    }
+    let secret = versioning.need_str(config, "secret")?
+    let token = hmac(text.bytes(secret), text.bytes(paths.resolve(root).clone()))
+    let _lock = viewer_lock(dir)?
+    defer host.Lock.release(move _lock)
+    let path = paths.join(dir, "project-${token}.json")
+    if !files.exists(path) { return }
+    let record = versioning.read_json(path)?
+    let latest = record.at("attempt").at("started_ns").int() ?? 0
+    if record.truthy() && started_ns >= latest {
+        record.set("attempt", json.obj([
+            ("status", .Str(text.copy(status))),
+            ("label", .Str(text.copy(label))),
+            ("started_ns", .Int(started_ns)),
+            ("finished_at", .Float(clock.now_ns().to_f64() / 1.0e9)),
+        ]))
+        versioning.atomic_write_json(path, record)?
+    }
+}
+
+priv fn payload(ctx: project.Ctx, args: cmdline.Args, started_ns: i64) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let store = changes_core.promotion.PromotionStore.new(ctx.layout.build_root)
+    let revision: Option<view str> = if args.str("revision") is .Some(r) && !r.is_empty() { .Some(r) } else { .None }
+    let target: view str = args.str("target_id") ?? "cad"
+    let status_only = args.flag("status_only")
+    let key: view str = match args.str("idempotency_key") {
+        .Some(k) if !k.is_empty() => k
+        _ => fail versioning.Error.project(
+            "promotion_key_required",
+            "A caller-known --idempotency-key is required.",
+            "Choose and save one key before requesting promotion; reuse it for retries and --status.",
+        )
+    }
+    let replayed = false
+    let operation = if status_only {
+        let operation = store.read(key)?
+        let request = versioning.need(operation, "request")?
+        let other = match revision {
+            .Some(r) => !text.is(versioning.need(versioning.need(request, "candidate")?, "revision_id")?.str(), r)
+            .None => false
+        }
+        if other || !text.is(versioning.need(request, "target_id")?.str(), target) {
+            fail versioning.Error.project(
+                "promotion_request_conflict",
+                "This key names another revision.",
+                "Use the original revision or omit it for --status.",
+            )
+        }
+        operation
+    } else {
+        let .Some(revision) = revision else {
+            fail versioning.Error.project(
+                "promotion_revision_required",
+                "Pass a retained revision ID, or use --status.",
+                "Inspect the staged result's change.revision_id.",
+            )
+        }
+        replayed = store.promote(revision, key, target)?.1
+        store.read(key)?
+    }
+    let result = versioning.need(operation, "result")?
+    let manifest = store.manifest()?
+    let now = changes_core.promotion.current_target(manifest, store.state(manifest)?, "cad")
+    let promoted = text.is(result.at("outcome").str(), "promoted")
+    let advanced = !status_only && !replayed && promoted
+    let accepted = if promoted { versioning.need(operation, "accepted_version")?.to_owned() } else { json.Json.Null }
+    let status = if text.is(result.at("outcome").str(), "not_promoted") { "not_promoted" } else { "success" }
+    let out = json.obj([
+        ("command", .Str("promote")),
+        ("status", .Str(status.clone())),
+        ("request_key", .Str(key.to_owned())),
+        (
+            "revision_id",
+            versioning.need(versioning.need(versioning.need(operation, "request")?, "candidate")?, "revision_id")?.to_owned(),
+        ),
+    ])
+    out.update(store.response_fields(key)?)
+    let step = if accepted.truthy() { json.Json.Str("${versioning.need_str(accepted, "path")?}output.step") } else { json.Json.Null }
+    out.update(json.obj([
+        ("current_advanced", .Bool(advanced)),
+        ("status_only", .Bool(status_only)),
+        ("replayed", .Bool(replayed)),
+        ("accepted_revision_now", now.at("revision_id").to_owned()),
+        ("accepted_version_now", changes_core.promotion.legacy_current(manifest).at("version").to_owned()),
+        ("working_revision_now", store.changes.working_revision_id()?),
+        ("outputs", json.obj([("step", step)])),
+        ("more_at", .Str("agentcad docs promote")),
+    ]))
+    let root = if ctx.layout.configured() { " --build-dir ${shlex.quote(store.root.clone())}" } else { "" }
+    if accepted.truthy() {
+        out.set("version", versioning.need(accepted, "version")?.to_owned())
+        out.set("label", versioning.need(accepted, "label")?.to_owned())
+        let plan = operation.at("materialization")
+        if plan.truthy() { out.set("outputs", versioning.need(versioning.need(plan, "meta")?, "outputs")?.to_owned()) }
+        if advanced {
+            let label = "v${versioning.py_str(accepted.at("version"))} · ${versioning.py_str(accepted.at("label"))}"
+            if (try record_failure(ctx, store.root, label, "accepted_without_viewer", started_ns)) is .Err(e) {
+                if e.kind != versioning.Kind.Os { fail e }
+                out.set("warnings", json.arr(["The model was accepted, but the live viewer status could not update: ${e.message}"]))
+            }
+        }
+    }
+    if replayed || status_only {
+        out.set("notes", json.arr([
+            "The receipt and before/after versions describe the original decision; this lookup/replay changes no selection.",
+        ]))
+    }
+    let revision_id = versioning.py_str(out.at("revision_id"))
+    if !text.is(result.at("lifecycle").str(), "completed") {
+        out.set("status", .Str("pending"))
+        out.set("suggestion", .Str("agentcad promote ${revision_id} --idempotency-key ${shlex.quote(key)}${root} — resume the same saved operation"))
+    } else if text.is(result.at("outcome").str(), "not_promoted") {
+        out.set("suggestion", .Str("agentcad check-spec ${shlex.quote(revision_id)}${root} — inspect saved checks; after repair or new evidence, use a new promotion key"))
+    } else if !status_only {
+        let step = versioning.need_str(versioning.need(out, "outputs")?, "step")?
+        let step = shlex.quote(ctx.layout.response_path(paths.join(store.root, step)))
+        out.set("next_actions", json.arr([
+            "agentcad view ${step}${root} — inspect the accepted model",
+            "agentcad inspect ${step}${root} — inspect the saved geometry",
+        ]))
+    }
+    out
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let started_ns = clock.now_ns()
+    let on = args.flag("experimental_changes")
+    if !on {
+        ctx.quiet = true
+        fail changes_core.experimental.stop(
+            mut ctx,
+            changes_core.experimental.required(changes_core.experimental.DEFAULT_REQUIRED),
+            false,
+        )
+    }
+    if ctx.layout.configured() && files.exists(ctx.layout.manifest_path()) {
+        if (try ctx.layout.read_manifest(false)) is .Err(f) { fail changes_core.experimental.fault(mut ctx, f, on) }
+    }
+    ctx.quiet = args.flag("status_only")
+    let key = json.of(args.str("idempotency_key").cloned())
+    let revision = json.of(args.str("revision").cloned())
+    let outputs = json.obj([("step", json.Json.Null)])
+    match (try payload(ctx, args, started_ns)) {
+        .Ok(out) => {
+            let refused = text.is(out.at("status").str(), "not_promoted")
+            changes_core.experimental.emit(mut ctx, out, on)
+            if refused { fail .Exit(1) } else {}
+        }
+        .Err(e) => {
+            if e.kind == versioning.Kind.Unported { fail project.Stop.Defer }
+            let out = if e.kind == versioning.Kind.Project && !e.reason.is_empty() {
+                let out = if e.reason == "promotion_refused" { changes_core.promotion.refused_payload("promote", e) } else {
+                    project.layout.Fault.new(e.reason, e.message.clone(), e.suggestion.clone()).payload("promote")
+                }
+                out.update(json.obj([("request_key", key), ("revision_id", revision), ("current_advanced", .Bool(false)), ("outputs", outputs)]))
+                out
+            } else {
+                let shown = shlex.quote(versioning.py_str(key))
+                json.obj([
+                    ("command", .Str("promote")),
+                    ("status", .Str("error")),
+                    ("reason", .Str("promotion_unavailable")),
+                    ("message", .Str("Could not finish or read promotion: ${e.message}")),
+                    ("request_key", key),
+                    ("revision_id", revision),
+                    ("current_advanced", .Bool(false)),
+                    ("outputs", outputs),
+                    ("more_at", .Str("agentcad docs promote")),
+                    (
+                        "suggestion",
+                        .Str("Inspect the retained revision and retry the same key, or run agentcad promote --idempotency-key ${shown} --status."),
+                    ),
+                ])
+            }
+            if !out.has("command") { out.set("command", .Str("promote")) }
+            changes_core.experimental.emit(mut ctx, out, on)
+            fail .Exit(1)
+        }
+    }
+}

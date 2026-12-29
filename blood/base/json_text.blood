@@ -1,0 +1,170 @@
+namespace json_text
+
+/// What the bytes so far have started. `high` is the first half of a surrogate pair that waits for its second, or 0.
+@derive(Copy)
+enum State {
+    Plain { high: u32 },
+    /// After a backslash.
+    Escape { high: u32 },
+    /// After `\u`, with this many digits to come.
+    Hex { high: u32, left: u8, value: u32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    Unterminated,
+    Control,
+    Escape,
+    Unicode,
+}
+
+/// What `read` found: the text, and how many bytes it took with the closing quote.
+pub struct Found {
+    text: Vec<u8>,
+    used: u64,
+}
+
+/// What is wrong, with the place of the first byte that is wrong, or of the `u` of a wrong `\u`.
+@derive(Copy, Eq, Show)
+pub struct Bad {
+    problem: Problem,
+    place: u64,
+}
+
+/// Reads a string from behind its opening quote. Half a surrogate pair has no place in UTF-8, so it becomes U+FFFD.
+pub fn read(bytes: [u8], from: u64) -> Found fails { Bad } {
+    let out: Vec<u8> = []
+    let state: State = .Plain { high: 0 }
+    let mark: u64 = 0
+    let index = from
+    while index < bytes.len() {
+        let byte = bytes[index]
+        match state {
+            .Plain { high } => {
+                if byte == '\\' {
+                    state = .Escape { high }
+                } else if byte < 32 {
+                    fail Bad { problem: .Control, place: index - from }
+                } else {
+                    flush(high, mut out)
+                    if byte == '"' { return Found { text: out, used: index + 1 - from } }
+                    out.push(byte)
+                    state = .Plain { high: 0 }
+                }
+            }
+            .Escape { high } => {
+                if byte == 'u' {
+                    mark = index - from
+                    state = .Hex { high, left: 4, value: 0 }
+                } else {
+                    let .Some(meant) = short(byte) else { fail Bad { problem: .Escape, place: index - from } }
+                    flush(high, mut out)
+                    out.push(meant)
+                    state = .Plain { high: 0 }
+                }
+            }
+            .Hex { high, left, value } => {
+                let .Some(digit) = hex(byte) else { fail Bad { problem: .Unicode, place: mark } }
+                let value = value * 16 + digit
+                state = if left > 1 { .Hex { high, left: left - 1, value } } else { finish(high, value, mut out) }
+            }
+        }
+        index += 1
+    }
+    // Python looks for four digits and one byte more.
+    if mark > 0 && mark + 5 >= bytes.len() - from { fail Bad { problem: .Unicode, place: mark } }
+    fail Bad { problem: .Unterminated, place: 0 }
+}
+
+/// Adds what a `\u` with its four digits stands for, or keeps it if it is the first half of a pair.
+fn finish(high: u32, value: u32, mut out: Vec<u8>) -> State requires value < 0x10000 && (high == 0 || high >= 0xd800 && high < 0xdc00) {
+    if high != 0 && value >= 0xdc00 && value < 0xe000 {
+        push(0x10000 + (high - 0xd800) * 0x400 + (value - 0xdc00), mut out)
+        return .Plain { high: 0 }
+    }
+    flush(high, mut out)
+    if value >= 0xd800 && value < 0xdc00 { return .Plain { high: value } }
+    push(if value >= 0xdc00 && value < 0xe000 { 0xfffd } else { value }, mut out)
+    .Plain { high: 0 }
+}
+
+/// Adds U+FFFD for the first half of a pair whose second didn't come.
+fn flush(high: u32, mut out: Vec<u8>) { if high != 0 { push(0xfffd, mut out) } }
+
+/// Adds a character in UTF-8.
+fn push(code: u32, mut out: Vec<u8>) requires code < 0x110000 { let _ = out.push_scalar(code) }
+
+/// What a backslash and this letter mean.
+fn short(letter: u8) -> Option<u8> {
+    match letter {
+        '"' | '\\' | '/' => .Some(letter),
+        'b' => .Some(8),
+        'f' => .Some(12),
+        'n' => .Some(10),
+        'r' => .Some(13),
+        't' => .Some(9),
+        _ => .None,
+    }
+}
+
+fn hex(letter: u8) -> Option<u32> {
+    if letter >= '0' && letter <= '9' { return .Some((letter - '0').to_u32()) }
+    if letter >= 'a' && letter <= 'f' { return .Some((letter - 'a' + 10).to_u32()) }
+    if letter >= 'A' && letter <= 'F' { return .Some((letter - 'A' + 10).to_u32()) }
+    .None
+}
+
+/// Writes a text with its quotes. Every character but printable ASCII is escaped, as Python's `ensure_ascii` does.
+pub fn write(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    let start: u64 = 0
+    let at: u64 = 0
+    // Plain text goes in whole pieces, since most strings need no escape at all.
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b >= 32 && b < 127 && b != '"' && b != '\\' {
+            at += 1
+            continue
+        }
+        if at > start { out.push_bytes(bytes[start..at]) }
+        let one = std.text.decode_char(s, at)
+        write_one(one.c, mut out)
+        at += one.len
+        start = at
+    }
+    if at > start { out.push_bytes(bytes[start..at]) }
+    out.push_byte('"')
+}
+
+fn write_one(code: u32, mut out: std.bytes.Bytes) {
+    let letter: u8 = match code {
+        0x22 => '"',
+        0x5c => '\\',
+        0x0a => 'n',
+        0x0d => 'r',
+        0x09 => 't',
+        0x08 => 'b',
+        0x0c => 'f',
+        _ => 0,
+    }
+    if letter != 0 {
+        out.push_byte('\\')
+        out.push_byte(letter)
+    } else if code < 0x10000 {
+        write_unit(code, mut out)
+    } else {
+        write_unit(0xd800 + (code - 0x10000) / 0x400, mut out)
+        write_unit(0xdc00 + (code - 0x10000) % 0x400, mut out)
+    }
+}
+
+fn write_unit(unit: u32, mut out: std.bytes.Bytes) requires unit < 0x10000 {
+    out.push_str("\\u")
+    out.push_byte(digit(unit / 0x1000))
+    out.push_byte(digit(unit / 0x100 % 0x10))
+    out.push_byte(digit(unit / 0x10 % 0x10))
+    out.push_byte(digit(unit % 0x10))
+}
+
+fn digit(value: u32) -> u8 requires value < 16 { if value < 10 { '0' + value.to_u8() } else { 'a' - 10 + value.to_u8() } }

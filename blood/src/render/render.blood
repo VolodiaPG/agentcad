@@ -1,0 +1,35 @@
+// The picture side of agentcad: render.py, section.py, part_rendering.py, label_layout.py, view_spec.py,
+// geometry_images.py and the section specs of viewer_config.py. Shapes are kernel handles (`i64`).
+namespace render
+
+pub fn point(x: f64, y: f64, z: f64) -> json.Json { json.arr([x, y, z]) }
+
+/// One kernel operation with these fields.
+pub fn ask(operation: str, move fields: Vec<(str, json.Json)>) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { kernel.call(operation, json.obj(fields)) }
+
+/// The handle that an operation answers with.
+pub fn handle(answer: json.Json, key: str) -> Result<i64, str> { answer.int_at(key).ok_or("the geometry kernel gave no ${key}") }
+
+/// step_io.py `load_cad_shape` for a file that exists. The error has Python's message.
+pub fn load_cad_shape(path: str) -> Result<i64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let name = if paths.name(path) is .Some(n) { n.to_owned() } else { "" }
+    // pathlib's `suffix`
+    let suffix = match text.rfind(name, ".") {
+        .Some(i) if i > 0 && i + 1 < name.len() => name[i..].lower()
+        _ => ""
+    }
+    let format = match suffix {
+        ".step" | ".stp" => "step"
+        ".brep" => "brep"
+        _ => return .Err("Unsupported CAD extension '${suffix}' for ${name}. load_cad_shape handles .step / .stp / .brep — use file_detect for graceful intake of other formats.")
+    }
+    if format == "step" { step_cache.load(path, {  => load_cad_shape_read(path, format, name) }) } else { load_cad_shape_read(path, format, name) }
+}
+
+priv fn load_cad_shape_read(path: str, format: str, name: str) -> Result<i64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = ask("view_load", [("path", .Str(text.copy(path))), ("format", .Str(text.copy(format))), ("name", .Str(text.copy(name)))])?
+    match answer.int_at("shape") {
+        .Some(shape) => .Ok(shape)
+        .None => .Err((answer.str_at("message") ?? "cannot load the file").to_owned())
+    }
+}

@@ -1,0 +1,296 @@
+// viewer.html (commands/view.py `_render_unified` and its callers).
+namespace viewer.render
+
+priv const TEMPLATE: str = viewer.render.texts.VIEWER_HTML
+
+priv const FAVICON: str = viewer.render.texts.FAVICON_URI_TXT
+
+/// What goes into one page. What is left empty or None is absent from it.
+pub struct Page {
+    glb_a: Option<str>,
+    glb_b: Option<str>,
+    label_a: Option<str>,
+    label_b: Option<str>,
+    /// Empty means "single-a".
+    default_mode: str,
+    preview_png: Option<str>,
+    diff_side_png: Option<str>,
+    diff_overlay_png: Option<str>,
+    diff_volume_png: Option<str>,
+    parts: Vec<json.Json>,
+    /// Empty means "a".
+    parts_model: str,
+    part_changes: Option<json.Json>,
+    groups: Vec<json.Json>,
+    review: Option<json.Json>,
+    part_review: Option<json.Json>,
+    viewer_context: Option<json.Json>,
+    viewer_config: Option<json.Json>,
+    previous_parts: Vec<json.Json>,
+}
+
+pub fn Page.empty() -> Page {
+    Page {
+        glb_a: .None,
+        glb_b: .None,
+        label_a: .None,
+        label_b: .None,
+        default_mode: "",
+        preview_png: .None,
+        diff_side_png: .None,
+        diff_overlay_png: .None,
+        diff_volume_png: .None,
+        parts: [],
+        parts_model: "",
+        part_changes: .None,
+        groups: [],
+        review: .None,
+        part_review: .None,
+        viewer_context: .None,
+        viewer_config: .None,
+        previous_parts: [],
+    }
+}
+
+priv fn data_uri(path: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(path) = path else { return .Ok("") }
+    let data = match (try files.read(path)) { .Ok(v) => v, .Err(e) => return .Err(viewer.util.os_error(e, path)) }
+    let mime = if path.clone().ends_with(".png") { "image/png" } else { "application/octet-stream" }
+    .Ok("data:${mime};base64,${viewer.proc.base64(data)}")
+}
+
+priv fn keep(items: [json.Json], fields: [str]) -> json.Json {
+    .Arr(
+        [json.Json.Obj([(k.clone(), v.to_owned()) for k in fields if item.get(k) is .Some(v)]) for item in items],
+    )
+}
+
+priv fn safe(value: Option<json.Json>) -> str { match value { .Some(v) if v.truthy() => v.dumps().replace("</", "<\\/"), _ => "null" } }
+
+priv fn plain(value: Option<json.Json>) -> str { match value { .Some(v) if v.truthy() => v.dumps(), _ => "null" } }
+
+priv fn label(given: Option<str>, glb: Option<str>) -> str {
+    match given {
+        .Some(s) if !s.is_empty() => s.clone()
+        _ => if glb is .Some(p) { viewer.util.file_name(p) } else { "" }
+    }
+}
+
+/// Python replaces one key after the other, so that a key inside an inserted label is replaced too. That is only
+/// needed if a value holds "__"; otherwise one pass over the template gives the same page without copying the
+/// embedded models once for every key.
+priv fn fill(replacements: [(str, str)]) -> str {
+    // The data URIs are base64, which has no "_".
+    if (seq.any(replacements, { pair => !pair.0.ends_with("_URL__") && pair.1.contains("__") })) {
+        let html = TEMPLATE.clone()
+        for (key, value) in replacements { if html.contains(key) { html = html.replace(key, value) } }
+        return html
+    }
+    let html = ""
+    let bytes = text.bytes(TEMPLATE)
+    let done: u64 = 0
+    let at: u64 = 0
+    while at + 1 < bytes.len() {
+        if bytes[at] == '_' && bytes[at + 1] == '_' {
+            if (seq.find(replacements, { pair => seq.starts_with(bytes[at..], text.bytes(pair.0)) }) is .Some(pair)) {
+                html.push(TEMPLATE[done..at])
+                html.push(pair.1)
+                at += pair.0.len()
+                done = at
+                continue
+            }
+        }
+        at += 1
+    }
+    html.push(TEMPLATE[done..])
+    html
+}
+
+pub fn render_unified(out: str, page: Page) -> Result<(), str> needs { std.sys.Fs } {
+    let part: [str; 6] = ["id", "id_source", "name", "color", "part_of", "connection"]
+    let replacements: Vec<(str, str)> = [
+        ("__FAVICON_URL__", FAVICON.clone()),
+        ("__MODEL_A_URL__", data_uri(page.glb_a)?),
+        ("__MODEL_B_URL__", data_uri(page.glb_b)?),
+        ("__LABEL_A__", label(page.label_a, page.glb_a)),
+        ("__LABEL_B__", label(page.label_b, page.glb_b)),
+        ("__PREVIEW_PNG_URL__", data_uri(page.preview_png)?),
+        ("__DIFF_SIDE_PNG_URL__", data_uri(page.diff_side_png)?),
+        ("__DIFF_OVERLAY_PNG_URL__", data_uri(page.diff_overlay_png)?),
+        ("__DIFF_VOLUME_PNG_URL__", data_uri(page.diff_volume_png)?),
+        ("__DEFAULT_MODE__", render_unified_or(page.default_mode, "single-a")),
+        ("__PARTS_MODEL__", render_unified_or(page.parts_model, "a")),
+        ("__PARTS_JSON__", keep(page.parts, part).dumps()),
+        ("__PART_CHANGES_JSON__", plain(page.part_changes)),
+        ("__GROUPS_JSON__", keep(page.groups, ["id", "name", "color", "part_ids"]).dumps()),
+        ("__REVIEW_JSON__", safe(page.review)),
+        ("__PART_REVIEW_JSON__", plain(page.part_review)),
+        (
+            "__VIEWER_CONTEXT_JSON__",
+            (if page.viewer_context.clone() is .Some(c) && c.truthy() { c } else { json.obj([]) }).dumps(),
+        ),
+        ("__VIEWER_CONFIG_JSON__", safe(page.viewer_config)),
+        ("__COMMENT_PARTS_JSON__", keep(page.previous_parts, part).dumps()),
+    ]
+    let html = fill(replacements)
+    (try files.write(out, text.bytes(html))).map_err { move e => viewer.util.os_error(e, out) }
+}
+
+priv fn render_unified_or(text_: str, default: str) -> str { if text_.is_empty() { text.copy(default) } else { text.copy(text_) } }
+
+/// project.py `derived_dir`: beside the first input, or inside a configured build root.
+pub fn derived_dir(layout: project.layout.Layout, command: str, inputs: [str]) -> str needs { std.sys.Fs } fails { project.layout.Fault } {
+    let first = paths.resolve(inputs[0])
+    if !layout.configured() { return viewer.util.pure((paths.parent(inputs[0]) ?? ".").to_owned()).clone() }
+    if (seq.all(inputs, { p => paths.is_relative_to(paths.resolve(p), layout.build_root) })) { return layout.artifact_path((paths.parent(first) ?? "/").to_owned())? }
+    let joined: Vec<str> = [paths.resolve(p).clone() for p in inputs]
+    let digest = sha256.hex(text.bytes(text.join(joined, "\u{0}")))
+    let stem = {
+        let out = ""
+        let count: u64 = 0
+        for c in viewer.util.stem(first).chars() {
+            if count == 64 { break }
+            count += 1
+            out.push_scalar(if text.is_alnum(c) || c == '_' || c == '.' || c == '-' { c } else { '_' })
+        }
+        out
+    }
+    let result = layout.artifact_path("derived/${command}/${stem}-${digest[..16]}")?
+    if (try std.sys.Fs.make_dir_all(result)) is .Err(e) {
+        fail project.layout.Fault.new(
+            "build_root_unwritable",
+            "Cannot create derived directory ${result.clone()}: ${viewer.util.os_error(e, result)}",
+            "Choose a writable directory with --build-dir or fix its permissions.",
+        )
+    }
+    result
+}
+
+/// `_diff_name_parts`
+pub fn diff_name_parts(a: str, b: str) -> (str, str) {
+    let (x, y) = (viewer.util.stem(a), viewer.util.stem(b))
+    if x != y { return (x, y) }
+    ("${diff_name_parts_parent(a)}_${x}", "${diff_name_parts_parent(b)}_${y}")
+}
+
+priv fn diff_name_parts_parent(p: str) -> str { if paths.parent(p) is .Some(d) { viewer.util.file_name(d) } else { "" } }
+
+/// `_diff_display_labels`
+pub fn diff_display_labels(a: str, b: str) -> (str, str) {
+    let (x, y) = (viewer.util.file_name(a), viewer.util.file_name(b))
+    if x != y { return (x, y) }
+    ("${diff_display_labels_parent(a)}/${x}", "${diff_display_labels_parent(b)}/${y}")
+}
+
+priv fn diff_display_labels_parent(p: str) -> str { if paths.parent(p) is .Some(d) { viewer.util.file_name(d) } else { "" } }
+
+priv fn normalized(value: json.Json) -> json.Json {
+    match value {
+        .Float(v) => .Float(pyfmt.round(v, 6))
+        .Obj(items) => .Obj([(k.clone(), normalized(v)) for (k, v) in items])
+        .Arr(items) => .Arr([normalized(v) for v in items])
+        other => other.clone()
+    }
+}
+
+/// commands/run.py `_part_change_summary`: the stable-id part delta that viewer.html shows.
+pub fn part_change_summary(previous: [json.Json], current: [json.Json], previous_label: str) -> json.Json {
+    let before = by_id(previous)
+    let after = by_id(current)
+    let added: Vec<json.Json> = [part_change_summary_snapshot(pair.0, pair.1) for pair in after if part_change_summary_find(before, pair.0).is_none()]
+    let removed: Vec<json.Json> = [part_change_summary_snapshot(pair.0, pair.1) for pair in before if part_change_summary_find(after, pair.0).is_none()]
+    let renamed: Vec<json.Json> = []
+    let changed: Vec<json.Json> = []
+    for (id, old) in before {
+        let .Some(new) = part_change_summary_find(after, id) else { continue }
+        if !json.same(field_of(old, "name"), field_of(new, "name")) {
+            renamed.push(json.obj([
+                ("id", .Str(id.clone())),
+                ("from", name_or_id(id, old)),
+                ("to", name_or_id(id, new)),
+            ]))
+        }
+        let fields: Vec<str> = []
+        if !json.same(normalized(field_of(old, "metrics")), normalized(field_of(new, "metrics"))) { fields.push("geometry") }
+        if !json.same(field_of(old, "part_of"), field_of(new, "part_of")) { fields.push("group") }
+        if !json.same(field_of(old, "color"), field_of(new, "color")) { fields.push("color") }
+        if !fields.is_empty() {
+            changed.push(json.obj([("id", .Str(id.clone())), ("name", name_or_id(id, new)), ("fields", json.arr(fields))]))
+        }
+    }
+    let counts: [(u64, str); 4] = [
+        (added.len(), "added"),
+        (removed.len(), "removed"),
+        (renamed.len(), "renamed"),
+        (changed.len(), "changed"),
+    ]
+    let total = {
+        let total: u64 = 0
+        for c in counts { total += c.0 }
+        total
+    }
+    let summary = if total == 0 { "No named part changes" } else { text.join(["${c.0} ${c.1}" for c in counts if c.0 > 0], " · ") }
+    json.obj([
+        ("against", .Str(text.copy(previous_label))),
+        ("summary", .Str(summary)),
+        ("added", .Arr(added)),
+        ("removed", .Arr(removed)),
+        ("renamed", .Arr(renamed)),
+        ("changed", .Arr(changed)),
+    ])
+}
+
+priv fn part_change_summary_find(list: [(str, json.Json)], id: str) -> Option<json.Json> {
+    if seq.find(list, { pair => pair.0 == id }) is .Some(pair) { .Some(pair.1.clone()) } else { .None }
+}
+
+priv fn part_change_summary_named(part: json.Json) -> Option<json.Json> {
+    (if part.get("name") is .Some(n) && n.truthy() { Option<view json.Json>.Some(n) } else { Option<view json.Json>.None }).cloned()
+}
+
+priv fn part_change_summary_snapshot(id: str, part: json.Json) -> json.Json {
+    let out = json.obj([("id", .Str(text.copy(id)))])
+    if part_change_summary_named(part) is .Some(name) { out.set("name", name) }
+    out
+}
+
+priv fn field_of(part: json.Json, key: str) -> json.Json { part.at(key).to_owned() }
+
+priv fn name_or_id(id: str, part: json.Json) -> json.Json { part_change_summary_named(part) ?? .Str(text.copy(id)) }
+
+/// `_render_diff`: the page of two models. `page` carries everything but the paths of the models and the file.
+/// Returns (file, mode). `glb_a` must be resolved.
+pub fn render_diff(glb_a: str, glb_b: str, overlay: bool, out_dir: Option<view str>, move page: Page) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let mode = if (if page.review is .Some(r) { r.truthy() } else { false }) { "spec" } else if overlay { "overlay" } else { "side-by-side" }
+    let (name_a, name_b) = diff_name_parts(glb_a, glb_b)
+    let (default_a, default_b) = diff_display_labels(glb_a, glb_b)
+    let label_a = if page.label_a.clone() is .Some(s) && !s.is_empty() { s } else { default_a }
+    let label_b = if page.label_b.clone() is .Some(s) && !s.is_empty() { s } else { default_b }
+    if page.part_changes.is_none() && (!page.previous_parts.is_empty() || !page.parts.is_empty()) { page.part_changes = .Some(part_change_summary(page.previous_parts, page.parts, label_a)) }
+    let folder = match out_dir { .Some(d) => d.to_owned(), .None => (paths.parent(glb_a) ?? "/").to_owned() }
+    let html = paths.join(folder, "diff_${name_a}_${name_b}.html")
+    page.glb_a = .Some(text.copy(glb_a))
+    page.glb_b = .Some(text.copy(glb_b))
+    page.label_a = .Some(label_a)
+    page.label_b = .Some(label_b)
+    page.default_mode = mode.clone()
+    page.parts_model = "b"
+    render_unified(html, page)?
+    .Ok((html, mode.clone()))
+}
+
+/// The parts by their id, in the order of the ids. The last one of an id counts.
+priv fn by_id(parts: [json.Json]) -> Vec<(str, json.Json)> {
+    let out: Vec<(str, json.Json)> = []
+    for part in parts {
+        if part.some("id") is .Some(id) {
+            let key = viewer.util.str_of(id)
+            match seq.position(out, { row => row.0 == key }) {
+                .Some(i) => { out[i].1 = part.clone() }
+                .None => out.push((key, part.clone()))
+            }
+        }
+    }
+    out.sort_by { a, b => text.bytes(a.0).cmp(text.bytes(b.0)) }
+    out
+}

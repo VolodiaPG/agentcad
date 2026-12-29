@@ -1,0 +1,389 @@
+// `agentcad parts view` (commands/parts.py).
+namespace cmd_viewer.parts_view
+
+/// `int(ref)`
+priv fn integer(text_: str) -> Option<i64> {
+    let clean = pyfmt.strip(text_).to_owned()
+    let digits: str = ((if text.strip_prefix(clean, "+") is .Some(first) { Option<view str>.Some(first) } else { text.strip_prefix(clean, "-") }) ?? clean).to_owned()
+    if (digits.is_empty()
+        || !seq.all(std.text.split(digits, "_"), { g => !g.is_empty() && seq.all(text.bytes(g), { b => std.text.is_ascii_digit(b) }) })) { return .None }
+    if text.int(digits.replace("_", "")) is .Some(v) { .Some(if clean.starts_with("-") { -v } else { v }) } else { .None }
+}
+
+priv fn resolve_version(manifest: json.Json, reference: str) -> Option<json.Json> {
+    let versions_ = if manifest.get("versions") is .Some(v) { v.items().to_vec() } else { [] }
+    let reference = text.copy(reference)
+    if reference == "current" || reference == "latest" {
+        match (if manifest.get("current") is .Some(c) && c.truthy() && reference == "current" { Option<view json.Json>.Some(c) } else { Option<view json.Json>.None }) {
+            .Some(current) => { reference = viewer.util.str_of(current) }
+            .None => return {
+                let found: Option<view json.Json> = .None
+                for v in versions_ { if text.is(v.str_at("status"), "success") { found = .Some(v) } }
+                found
+            }.cloned()
+        }
+    }
+    let number: Option<i64> = if integer(reference) is .Some(first) { .Some(first) } else { if text.strip_prefix(reference, "v") is .Some(r) && !r.is_empty() && seq.all(text.bytes(r), { b => std.text.is_ascii_digit(b) }) { text.int(r) } else { .None } }
+    let path = text.trim_matches(pyfmt.strip(reference), "/").to_owned()
+    seq.find(versions_, { v =>
+        (if number is .Some(n) { seq.is(v.num_at("version"), n.to_f64()) } else { false })
+            || text.is(v.str_at("label"), reference) || text.trim_matches(if v.get("path") is .Some(p) { viewer.util.str_of(p) } else { "" }, "/") == path
+    }).cloned()
+}
+
+/// A part with the string id that agents refer to it by; older versions stored a number.
+priv fn normalize_part(part: json.Json, index: u64) -> json.Json {
+    let out = part.clone()
+    if !out.has("id_source") {
+        let raw = out.get("id").cloned() ?? .Int(index.to_i64())
+        let id = match raw {
+            .Int(v) => "part_${v}"
+            .Bool(_) => "part_${viewer.util.str_of(raw)}"
+            other => viewer.util.str_of(other)
+        }
+        out.set("legacy_id", raw)
+        out.set("id", .Str(id))
+        out.set("id_source", .Str("legacy"))
+        out.set("version_local", .Bool(true))
+    }
+    out
+}
+
+priv fn id_of(value: json.Json) -> str { if value.get("id") is .Some(i) { viewer.util.str_of(i) } else { "None" } }
+
+priv fn groups_of(meta: json.Json, parts: [json.Json]) -> Vec<json.Json> {
+    let stored = if meta.get("groups") is .Some(v) { v.items().to_vec() } else { [] }
+    if !stored.is_empty() { return stored }
+    let groups: Vec<json.Json> = []
+    for part in parts {
+        let group_id = match (if part.get("part_of") is .Some(g) && g.truthy() { Option<view json.Json>.Some(g) } else { Option<view json.Json>.None }) {
+            .Some(g) => g.clone()
+            .None => continue
+        }
+        let at = match (seq.position(groups, { g => seq.is(g.get("id"), group_id) })) {
+            .Some(i) => i
+            .None => {
+                groups.push(json.obj([("id", group_id.to_owned()), ("name", group_id.to_owned()), ("part_ids", .Arr([]))]))
+                groups.len() - 1
+            }
+        }
+        groups[at].edit_at("part_ids") { mut ids => ids.push(part.at("id").to_owned()) }
+        if ((if part.get("color") is .Some(c) && c.truthy() { Option<view json.Json>.Some(c) } else { Option<view json.Json>.None }) is .Some(color)) { if !groups[at].has("color") { groups[at].set("color", color.to_owned()) } }
+    }
+    groups
+}
+
+priv fn dedupe(move values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in move values { if (!seq.any(out, { v => v == value })) { out.push(value) } }
+    out
+}
+
+priv fn parts_for_groups(groups: [json.Json], wanted: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for group in groups {
+        if (!(if group.str_at("id") is .Some(i) { seq.any(wanted, { w => w == i }) } else { false })) { continue }
+        for id in group.at("part_ids").items() { out.push(viewer.util.str_of(id)) }
+    }
+    dedupe(out)
+}
+
+/// The ids that no item has, and every id there is.
+priv fn check_ids(items: [json.Json], ids: [str]) -> (Vec<str>, Vec<str>) {
+    let available = dedupe([id_of(i) for i in items])
+    let missing: Vec<str> = [id.clone() for id in ids if !seq.any(available, { a => a == id })]
+    available.sort_by { a, b => text.bytes(a).cmp(text.bytes(b)) }
+    (missing, available)
+}
+
+priv fn slug(values: [str]) -> str {
+    let raw = text.join([v.clone() for v in values if !v.is_empty()], "_")
+    let out = ""
+    let replaced = false
+    for c in raw.chars() {
+        if text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-' {
+            out.push_scalar(c)
+            replaced = false
+        } else if !replaced {
+            out.push("_")
+            replaced = true
+        }
+    }
+    let slug = text.start(text.trim_matches_by(out, { c => c == '.' || c == '_' || c == '-' }), 80).to_owned()
+    if slug.is_empty() { "all" } else { slug }
+}
+
+/// version.meta_value: the version's own metadata, then the manifest's entry.
+priv fn pick(meta: json.Json, entry: json.Json, key: str, fallback: str) -> json.Json {
+    (if meta.get(key) is .Some(first) { Option<view json.Json>.Some(first) } else { entry.get(fallback) }).cloned() ?? json.Json.Null
+}
+
+priv fn base_response(manifest: json.Json, entry: json.Json, meta: json.Json) -> json.Json {
+    let out = json.obj([
+        ("project", manifest.at("name").to_owned()),
+        ("version", pick(meta, entry, "version", "version")),
+        ("label", pick(meta, entry, "label", "label")),
+        ("version_status", pick(meta, entry, "status", "status")),
+        ("path", entry.at("path").to_owned()),
+    ])
+    for key in ["viewer", "viewer_glb", "script", "outputs"] {
+        if meta.get(key) is .Some(value) && value.truthy() { out.set(key, value.to_owned()) }
+    }
+    out
+}
+
+priv fn fail_(mut ctx: project.Ctx, move message: str, move extra: Vec<(str, json.Json)>) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } { cmd_viewer.refuse(mut ctx, "parts", message, extra) }
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    if ctx.layout.configured() { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
+    ctx.layout.preflight() catch { e => fail project.Stop.from_fault(e) }
+    let manifest = ctx.manifest()?
+    let reference = (args.str("ref") ?? "").to_owned()
+    let .Some(entry) = resolve_version(manifest, reference) else {
+        fail fail_(mut ctx, "Version '${reference}' not found.", [("ref", .Str(reference.clone()))])
+    }
+    let folder = ctx.layout.version_dir(entry) catch { e => fail project.Stop.from_fault(e) }
+    let meta_path = paths.join(folder, "meta.json")
+    if !files.exists(meta_path) {
+        let message = "meta.json not found for version '${viewer.util.str_of(run_entry_field(entry, "label"))}'."
+        fail fail_(mut ctx, message, [
+            ("version", run_entry_field(entry, "version")),
+            ("label", run_entry_field(entry, "label")),
+            ("path", .Str(meta_path.clone())),
+        ])
+    }
+    let meta = match viewer.util.read_json(meta_path) {
+        .Ok(.Some(m)) if m.is_obj() => m
+        _ => fail fail_(mut ctx, "meta.json is not valid JSON: ${meta_path.clone()}", [("path", .Str(meta_path.clone()))])
+    }
+    let parts = {
+        let out: Vec<json.Json> = []
+        let i: u64 = 0
+        for item in if meta.get("parts") is .Some(v) { v.items().to_vec() } else { [] } {
+            out.push(normalize_part(item, i))
+            i += 1
+        }
+        out
+    }
+    let groups = groups_of(meta, parts)
+    let version = pick(meta, entry, "version", "version")
+    let label = pick(meta, entry, "label", "label")
+    let about: Vec<(str, json.Json)> = [("ref", json.Json.Str(reference.clone())), ("version", version.clone()), ("label", label.clone())]
+    if parts.is_empty() { fail fail_(mut ctx, "Version '${reference}' has no parts snapshot.", about) }
+    let isolate = dedupe(args.list("isolate_ids"))
+    let hide = dedupe(args.list("hide_ids"))
+    let isolate_groups = dedupe(args.list("isolate_group_ids"))
+    let hide_groups = dedupe(args.list("hide_group_ids"))
+    let focus_group = cmd_viewer.text(args, "focus_group_id")
+    let focus_group_named: Option<str> = if focus_group.clone() is .Some(g) && !g.is_empty() { .Some(g) } else { .None }
+    let requested_groups = isolate_groups.clone()
+    requested_groups.append_move(hide_groups.clone())
+    if focus_group_named is .Some(g) { requested_groups.push(g.clone()) }
+    let (missing, available) = check_ids(groups, requested_groups)
+    if !missing.is_empty() {
+        fail fail_(mut ctx, "Unknown group id requested for review viewer.", [
+            ("ref", .Str(reference.clone())),
+            ("missing_group_ids", json.arr(missing)),
+            ("available_group_ids", json.arr(available)),
+        ])
+    }
+    isolate.append_move(parts_for_groups(groups, isolate_groups))
+    isolate = dedupe(isolate)
+    hide.append_move(parts_for_groups(groups, hide_groups))
+    hide = dedupe(hide)
+    let group_focus = match focus_group_named { .Some(g) => parts_for_groups(groups, [g.clone()]), .None => [] }
+    let focus: Option<str> = if ((if cmd_viewer.text(args, "focus_id") is .Some(f) && !f.is_empty() { Option<str>.Some(f) } else { Option<str>.None })) is .Some(first) { .Some(first) } else { seq.first(group_focus).cloned() }
+    let requested = isolate.clone()
+    requested.append_move(hide.clone())
+    if focus is .Some(f) && !f.is_empty() { requested.push(f.clone()) }
+    let (missing, available) = check_ids(parts, requested)
+    if !missing.is_empty() {
+        fail fail_(
+            mut ctx,
+            "Unknown part id requested for review viewer.",
+            [("ref", .Str(reference.clone())), ("missing_ids", json.arr(missing)), ("available_ids", json.arr(available))],
+        )
+    }
+    let viewer_glb: json.Json = match meta.get("viewer_glb") {
+        .Some(v) if v.truthy() => v.to_owned()
+        _ => fail fail_(mut ctx, "Version '${reference}' has no viewer_glb artifact.", about)
+    }
+    let glb = ctx.layout.artifact_path(viewer.util.str_of(viewer_glb)) catch { e => fail project.Stop.from_fault(e) }
+    if !files.exists(glb) {
+        fail fail_(
+            mut ctx,
+            "viewer_glb not found for version '${reference}'.",
+            [("ref", .Str(reference.clone())), ("viewer_glb", viewer_glb), ("path", .Str(glb.clone()))],
+        )
+    }
+    let ghost = args.flag("ghost_rest")
+    let review_label = cmd_viewer.text(args, "review_label")
+    let note = cmd_viewer.text(args, "note")
+    let selected: Option<str> = if ((if focus.clone() is .Some(f) && !f.is_empty() { Option<str>.Some(f) } else { Option<str>.None })) is .Some(first) { .Some(first) } else { seq.first(isolate).cloned() }
+    let review_state = json.obj([
+        ("mode", .Str("part-review")),
+        ("source", .Str("agentcad parts view")),
+        ("temporary", .Bool(true)),
+        ("persisted", .Bool(false)),
+        ("version", version.clone()),
+        ("label", label.clone()),
+        ("review_label", json.of(review_label.clone())),
+        ("note", json.of(note.clone())),
+        ("selected", json.of(selected.clone())),
+        ("focus", json.of(focus.clone())),
+        ("isolated", json.arr(isolate.clone())),
+        ("hidden", json.arr(hide.clone())),
+        ("isolated_groups", json.arr(isolate_groups.clone())),
+        ("hidden_groups", json.arr(hide_groups.clone())),
+        ("focus_group", json.of(focus_group.clone())),
+        ("ghost_rest", .Bool(ghost)),
+    ])
+    let built = viewer.config.build(viewer.config.Flags {
+        config_json: cmd_viewer.text(args, "config_json"),
+        mode: .None,
+        camera_preset: cmd_viewer.text(args, "camera_preset"),
+        isolate_ids: isolate.clone(),
+        hide_ids: hide.clone(),
+        focus_id: focus.clone(),
+        isolate_group_ids: isolate_groups.clone(),
+        hide_group_ids: hide_groups.clone(),
+        focus_group_id: focus_group.clone(),
+        ghost_rest: .Some(ghost),
+        comments_open: cmd_viewer.tri(args, "comments_open"),
+        spec_open: .None,
+        section_spec: cmd_viewer.text(args, "section_spec"),
+        section_flip: cmd_viewer.tri(args, "section_flip"),
+        label: review_label.clone(),
+        note: note.clone(),
+        entity_ids: [],
+    })
+    let viewer_config: Option<json.Json> = match move built {
+        .Ok(c) => c
+        .Err(e) => fail fail_(mut ctx, e, [("ref", .Str(reference.clone()))])
+    }
+    let review_named: Option<str> = if review_label.clone() is .Some(l) && !l.is_empty() { .Some(l) } else { .None }
+    let name: Vec<str> = ["parts_review"]
+    match review_named {
+        .Some(l) => name.push(l.clone())
+        .None => {
+            for (word, ids) in [
+                ("isolate", seq.lent(isolate)),
+                ("hide", seq.lent(hide)),
+                ("isolate_group", seq.lent(isolate_groups)),
+                ("hide_group", seq.lent(hide_groups)),
+            ] {
+                if !ids.is_empty() {
+                    name.push(word.clone())
+                    name.append_move(ids.to_owned())
+                }
+            }
+            if focus is .Some(f) && !f.is_empty() {
+                name.push("focus")
+                name.push(f.clone())
+            }
+            if ghost { name.push("ghost") }
+        }
+    }
+    let html = paths.join(folder, "${slug(name)}.html")
+    let shown = viewer.util.str_of(label)
+    let viewer_label = match review_named { .Some(l) => "${shown} · ${l}", .None => "${shown} parts" }
+    let home = viewer.live.Home.for_layout(ctx.layout) catch { e => fail project.Stop.from_fault(e) }
+    let view_id = viewer.live.make_view_id()
+    let context = viewer.canonical.build_viewer_context(home, viewer.canonical.Context {
+        root: .Some(ctx.layout.build_root.clone()),
+        label: if label.is_null() { .None } else { .Some(label.clone()) },
+        kind: "parts_view",
+        version: if version.is_null() { .None } else { .Some(version.clone()) },
+        view_id: .Some(view_id.clone()),
+        models: .Some(json.obj([("a", json.obj([("version", version.clone()), ("label", label.clone())]))])),
+        ensure_live_url: true,
+        ..viewer.canonical.Context.empty(),
+    })
+    let context = match move context { .Ok(c) => c, .Err(e) => fail fail_(mut ctx, e, []) }
+    let page = viewer.render.Page {
+        glb_a: .Some(glb),
+        label_a: .Some(viewer_label.clone()),
+        preview_png: viewer.canonical.existing_file(paths.join(folder, "preview.png")),
+        diff_side_png: viewer.canonical.existing_file(paths.join(folder, "diff_side.png")),
+        diff_overlay_png: viewer.canonical.existing_file(paths.join(folder, "diff_overlay.png")),
+        diff_volume_png: viewer.canonical.existing_file(paths.join(folder, "diff_volume.png")),
+        parts: parts.clone(),
+        groups: groups.clone(),
+        part_review: .Some(review_state.clone()),
+        viewer_context: .Some(context),
+        viewer_config: viewer_config.clone(),
+        ..viewer.render.Page.empty(),
+    }
+    if viewer.render.render_unified(html, page) is .Err(e) { fail fail_(mut ctx, e, []) }
+    let snapshot_url = viewer.util.as_uri(html)
+    let metadata = json.obj([("version", version.clone()), ("version_label", label.clone())])
+    if viewer_config is .Some(c) { metadata.set("viewer_config", c.clone()) }
+    let open = args.flag("open_browser")
+    let project_viewer = viewer.live.handoff_view(
+        home,
+        ctx.layout.build_root,
+        html,
+        viewer_label,
+        "parts_view",
+        .Some(view_id),
+        metadata,
+        open,
+        false,
+    )
+    let canonical_url: Option<json.Json> = if project_viewer.at("url").truthy() { project_viewer.get("url").cloned() } else { .None }
+    let url = canonical_url.clone() ?? .Str(snapshot_url.clone())
+    if open && canonical_url.is_none() { let _ = viewer.proc.open_browser(snapshot_url) }
+    let relative = ctx.layout.response_path(html)
+    let handoff_label = review_named.clone() ?? "part review"
+    let message = if canonical_url.is_some() {
+        "Open this live ${handoff_label} viewer to inspect ${shown} and leave persistent comments. Part visibility is temporary; submitted review comments are saved."
+    } else {
+        "Open this temporary ${handoff_label} snapshot to inspect ${shown}. Browser changes are not saved. Run `agentcad viewer open` for persistent comments."
+    }
+    let ids: Vec<str> = []
+    if selected is .Some(s) { ids.push(s.clone()) }
+    ids.append_move(isolate.clone())
+    let ids = dedupe([i for i in move ids if !i.is_empty()])
+    let response = json.obj([("command", .Str("parts view")), ("status", .Str("success"))])
+    response.update(base_response(manifest, entry, meta))
+    let capabilities = viewer.canonical.viewer_capabilities(project_viewer, false, true, true, false)
+    let context = viewer.canonical.viewer_handoff_context(
+        ctx.layout,
+        version,
+        .None,
+        label,
+        .None,
+        ids,
+    )
+    response.update(json.obj([
+        ("temporary", .Bool(true)),
+        ("persisted", .Bool(false)),
+        ("lifecycle", .Str("temporary")),
+        ("review_viewer", .Str(relative.clone())),
+        ("url", url.clone()),
+        ("snapshot_url", .Str(snapshot_url.clone())),
+        ("project_viewer", project_viewer),
+        ("viewer_capabilities", capabilities),
+        ("context", context),
+        ("part_review", review_state),
+        ("viewer_config", (viewer_config ?? .Null)),
+        (
+            "handoff",
+            json.obj([
+                ("kind", .Str("temporary_part_review")),
+                ("label", json.of(review_label)),
+                ("note", json.of(note)),
+                ("viewer", .Str(relative)),
+                ("url", url),
+                ("snapshot_url", .Str(snapshot_url)),
+                ("message", .Str(message)),
+                ("temporary", .Bool(true)),
+                ("persisted", .Bool(false)),
+            ]),
+        ),
+    ]))
+    if !groups.is_empty() { response.set("groups", .Arr(groups)) }
+    ctx.emit(response)
+}
+
+priv fn run_entry_field(entry: json.Json, key: str) -> json.Json { entry.at(key).to_owned() }

@@ -1,0 +1,106 @@
+// Small pieces of Python's text behavior that messages depend on.
+namespace usage.py
+
+pub fn rstrip(text_: str) -> view str { text.trim_end_matches_by(text_, { c => pyfmt.is_space(c) }) }
+
+/// `repr(str)`.
+pub fn repr(text_: str) -> str {
+    let quote_ = if text_.contains("'") && !text_.contains("\"") { '"' } else { '\'' }
+    let out = ""
+    out.push_scalar(quote_)
+    for c in text_.chars() {
+        let code = c
+        if c == quote_ || c == '\\' {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\t' { out.push("\\t") } else if code < 32 || (code >= 0x7f && code < 0xa1) || code == 0xad { out.push("\\x${text.hex(code.to_u64(), 2)}") } else if (text.is_space(c) && c != ' ') || (code >= 0x200b && code < 0x2010) || (code >= 0x2028 && code < 0x202f)
+            || (code >= 0x2060 && code < 0x2070) || code == 0xfeff { out.push("\\u${text.hex(code.to_u64(), 4)}") } else { out.push_scalar(c) }
+    }
+    out.push_scalar(quote_)
+    out
+}
+
+/// What `int()` accepts, or None for anything this can't settle.
+pub fn int(word: str) -> Option<Result<i64, ()>> {
+    let text_ = pyfmt.strip(word).to_owned()
+    if !std.text.is_ascii(text_) { return .None }
+    let digits: str = ((if text.strip_prefix(text_, "+") is .Some(first) { Option<view str>.Some(first) } else { text.strip_prefix(text_, "-") }) ?? text_).to_owned()
+    if (digits.is_empty()
+        || !seq.all(std.text.split(digits, "_"), { g => !g.is_empty() && seq.all(text.bytes(g), { b => std.text.is_ascii_digit(b) }) })) { return .Some(.Err(())) }
+    let plain = {
+        let out = ""
+        for c in text_.chars() { if c != '_' { out.push_scalar(c) } }
+        out
+    }
+    match text.int(plain) { .Some(v) => .Some(.Ok(v)), .None => .None }
+}
+
+/// What `float()` accepts, or None for anything this can't settle.
+pub fn float(word: str) -> Option<Result<f64, ()>> {
+    let text_ = pyfmt.strip(word)
+    if !std.text.is_ascii(text_) { return .None }
+    let bytes = text.bytes(text_)
+    let plain = ""
+    for i in 0..bytes.len() {
+        if bytes[i] == '_' {
+            let between = i > 0 && std.text.is_ascii_digit(bytes[i - 1]) && i + 1 < bytes.len() && std.text.is_ascii_digit(bytes[i + 1])
+            if !between { return .Some(.Err(())) }
+        } else { plain.push_scalar(bytes[i].to_u32()) }
+    }
+    .Some(text.float(plain).ok_or(()))
+}
+
+/// `str(Path(text))`.
+pub fn path(text_: str) -> str {
+    let parts: Vec<str> = [p.to_owned() for p in std.text.split_views(text_, "/") if !p.is_empty() && p != "."]
+    let joined = text.join(parts, "/")
+    if text_.starts_with("//") && !text_.starts_with("///") { "//${joined}" } else if text_.starts_with("/") { "/${joined}" } else if joined.is_empty() { "." } else { joined }
+}
+
+/// `strerror` of an I/O error, without Rust's "(os error N)".
+pub fn strerror(error: std.sys.IoError) -> str {
+    let shown = files.reason(error)
+    match text.find(shown, " (os error ") { .Some(at) => shown[..at].clone(), .None => shown }
+}
+
+/// `str(OSError)` for an error about one file.
+pub fn os_error(error: std.sys.IoError, name: str) -> str {
+    match files.code(error) {
+        .Some(code) => "[Errno ${code}] ${strerror(error)}: ${repr(name)}"
+        .None => files.reason(error)
+    }
+}
+
+/// `str(UnicodeDecodeError)` for bytes that are not UTF-8.
+pub fn utf8(bytes: [u8]) -> Result<str, str> {
+    let at = match text.invalid_at(bytes) {
+        .None => return .Ok(text.utf8(bytes) ?? "")
+        .Some(found) => found
+    }
+    let first = bytes[at]
+    let bad = bad_length(bytes, at)
+    let length = bad ?? bytes.len() - at
+    let reason = if bad.is_none() { "unexpected end of data" } else if (first >= 0x80 && first < 0xc2) || first >= 0xf5 { "invalid start byte" } else { "invalid continuation byte" }
+    let span = if length == 1 { "byte 0x${text.hex(first.to_u64(), 2)} in position $at" } else { "bytes in position $at-${at + length - 1}" }
+    .Err("'utf-8' codec can't decode $span: $reason")
+}
+
+/// Text mode's universal newlines.
+pub fn newlines(move text_: str) -> str {
+    if !text_.contains("\r") { return text_ }
+    text_.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// How many bytes at `at` belong to the invalid character, or None if the text ends inside it.
+priv fn bad_length(bytes: [u8], at: u64) -> Option<u64> {
+    let first = bytes[at]
+    let width: u64 = if first >= 0xc2 && first <= 0xdf { 2 } else if first >= 0xe0 && first <= 0xef { 3 } else if first >= 0xf0 && first <= 0xf4 { 4 } else { return .Some(1) }
+    for i in 1..width {
+        if at + i >= bytes.len() { return .None }
+        let low: u8 = if i == 1 && first == 0xe0 { 0xa0 } else if i == 1 && first == 0xf0 { 0x90 } else { 0x80 }
+        let high: u8 = if i == 1 && first == 0xed { 0x9f } else if i == 1 && first == 0xf4 { 0x8f } else { 0xbf }
+        let next = bytes[at + i]
+        if next < low || next > high { return .Some(i) }
+    }
+    .Some(width)
+}

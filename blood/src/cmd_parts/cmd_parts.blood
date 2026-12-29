@@ -1,0 +1,185 @@
+// `agentcad parts list|show` (commands/parts.py). `parts view` is not ported.
+namespace cmd_parts
+
+/// `int(text)`.
+priv fn int(text_: str) -> Option<i64> {
+    let t = text_.trim_view().to_owned()
+    let digits: view str = (if text.strip_prefix(t, "+") is .Some(first) { Option<view str>.Some(first) } else { text.strip_prefix(t, "-") }) ?? t
+    if (digits.is_empty() || digits.starts_with("_") || digits.ends_with("_") || digits.contains("__")
+        || !seq.all(text.bytes(digits), { b => std.text.is_ascii_digit(b) || b == '_' })) { return .None }
+    text.int(t.replace("_", ""))
+}
+
+priv fn equals_int(value: json.Json, number: i64) -> bool {
+    match value {
+        .Int(v) => v == number
+        .Float(v) => v == number.to_f64()
+        .Bool(b) => (if b { 1i64 } else { 0 }) == number
+        _ => false
+    }
+}
+
+/// `_resolve_version`: a number, vN, label, version directory, `current` or `latest`.
+pub fn resolve_version(manifest: json.Json, reference: str) -> Option<json.Json> {
+    let versions_ = manifest.at("versions").items()
+    let reference = text.copy(reference)
+    if reference == "current" || reference == "latest" {
+        if reference == "current" && manifest.at("current").truthy() { reference = versioning.py_str(manifest.at("current")) } else {
+            return {
+                let found: Option<view json.Json> = .None
+                for back in 0..versions_.len() {
+                    let v = versions_[versions_.len() - 1 - back]
+                    if text.is(v.at("status").str(), "success") {
+                        found = .Some(versions_[versions_.len() - 1 - back])
+                        break
+                    }
+                }
+                found
+            }.cloned()
+        }
+    }
+    let number: Option<i64> = if int(reference) is .Some(first) { .Some(first) } else { match text.strip_prefix(reference, "v") {
+        .Some(rest) => if (!rest.is_empty() && seq.all(text.bytes(rest), { b => std.text.is_ascii_digit(b) })) { text.int(rest) } else { .None }
+        .None => .None
+    } }
+    let normalized = text.trim_matches(reference.trim_view(), "/")
+    for v in versions_ {
+        if number is .Some(n) { if equals_int(v.at("version"), n) { return .Some(v.clone()) } }
+        if text.is(v.at("label").str(), reference) { return .Some(v.clone()) }
+        let path = if v.get("path") is .Some(p) { versioning.py_str(p) } else { "" }
+        if text.trim_matches(path, "/") == normalized { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// Prints a `parts` error and stops.
+priv fn error(mut ctx: project.Ctx, move message: str, move extra: Vec<(str, json.Json)>) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    let payload = json.obj([("command", .Str("parts")), ("status", .Str("error")), ("message", .Str(message))])
+    payload.update(json.obj(extra))
+    ctx.fail_(payload)
+}
+
+/// `_load_version_meta`. Errors are printed as `parts` errors, from `review` too.
+pub fn load_meta(mut ctx: project.Ctx, entry: json.Json) -> json.Json needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let path = paths.join(ctx.layout.version_dir(entry) catch { e => fail project.Stop.from_fault(e) }, "meta.json")
+    if !files.exists(path) {
+        let message = "meta.json not found for version '${versioning.py_str(entry.at("label"))}'."
+        fail error(
+            mut ctx,
+            message,
+            [("version", entry.at("version").to_owned()), ("label", entry.at("label").to_owned()), ("path", .Str(path.clone()))],
+        )
+    }
+    match (try versioning.read_json(path)) {
+        .Ok(meta) => if meta.is_obj() { meta } else { fail error(mut ctx, "meta.json is not an object.", []) }
+        // Python stops with a traceback here.
+        .Err(e) => fail error(mut ctx, e.message, [])
+    }
+}
+
+/// `_parts_from_meta`, with string ids for the parts of old versions.
+pub fn parts_from_meta(meta: json.Json) -> Vec<json.Json> {
+    {
+        let rows: Vec<json.Json> = []
+        let i: u64 = 0
+        for item in meta.at("parts").items() {
+            let out = item.clone()
+            if !out.has("id_source") {
+                let raw = out.get("id").cloned() ?? .Int(i.to_i64())
+                out.set("legacy_id", raw.clone())
+                let id = match raw { .Int(_) | .Bool(_) => "part_${versioning.py_str(raw)}", _ => versioning.py_str(raw) }
+                out.set("id", .Str(id))
+                out.set("id_source", .Str("legacy"))
+                out.set("version_local", .Bool(true))
+            }
+            rows.push(out)
+            i += 1
+        }
+        rows
+    }
+}
+
+priv fn groups_from_meta(meta: json.Json, parts: [json.Json]) -> Vec<json.Json> {
+    let saved = meta.at("groups").items()
+    if !saved.is_empty() { return saved.to_vec() }
+    let groups: Vec<(json.Json, json.Json)> = []
+    for part in parts {
+        let id = part.at("part_of")
+        if !id.truthy() { continue }
+        let index = match (seq.position(groups, { pair => pair.0 == id })) {
+            .Some(i) => i
+            .None => {
+                groups.push((id.to_owned(), json.obj([("id", id.to_owned()), ("name", id.to_owned()), ("part_ids", .Arr([]))])))
+                groups.len() - 1
+            }
+        }
+        groups[index].1.edit_at("part_ids") { mut ids => ids.push(part.at("id").to_owned()) }
+        if part.at("color").truthy() && !groups[index].1.has("color") { groups[index].1.set("color", part.at("color").to_owned()) }
+    }
+    [g for (_, g) in move groups]
+}
+
+priv fn base_response(command: str, manifest: json.Json, entry: json.Json, meta: json.Json) -> json.Json {
+    let out = json.obj([
+        ("command", .Str(text.copy(command))),
+        ("status", .Str("success")),
+        ("project", manifest.at("name").to_owned()),
+        ("version", base_response_field(meta, entry, "version", "version")),
+        ("label", base_response_field(meta, entry, "label", "label")),
+        ("version_status", base_response_field(meta, entry, "status", "status")),
+        ("path", entry.at("path").to_owned()),
+    ])
+    for name in ["viewer", "viewer_glb", "script", "outputs"] { if meta.at(name).truthy() { out.set(name, meta.at(name).to_owned()) } }
+    out
+}
+
+priv fn base_response_field(meta: json.Json, entry: json.Json, name: str, fallback: str) -> json.Json { meta.get(name).cloned() ?? entry.at(fallback).to_owned() }
+
+priv fn open(mut ctx: project.Ctx, args: cmdline.Args) -> (json.Json, json.Json, json.Json) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    if ctx.layout.configured() { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
+    let manifest = ctx.manifest()?
+    let reference = (args.str("ref") ?? "").to_owned()
+    let .Some(entry) = resolve_version(manifest, reference) else {
+        fail error(mut ctx, "Version '${reference}' not found.", [("ref", .Str(reference.clone()))])
+    }
+    let meta = load_meta(mut ctx, entry)?
+    (manifest, entry, meta)
+}
+
+pub fn list(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let (manifest, entry, meta) = open(mut ctx, args)?
+    let parts = parts_from_meta(meta)
+    let groups = groups_from_meta(meta, parts)
+    let out = base_response("parts list", manifest, entry, meta)
+    out.set("part_count", .Int(parts.len().to_i64()))
+    out.set("group_count", .Int(groups.len().to_i64()))
+    out.set("parts", .Arr(parts))
+    out.set("groups", .Arr(groups))
+    ctx.emit(out)
+}
+
+pub fn show(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let (manifest, entry, meta) = open(mut ctx, args)?
+    let wanted = (args.str("part_id") ?? "").to_owned()
+    let parts = parts_from_meta(meta)
+    if find_part(parts, wanted) is .Some(part) {
+        let out = base_response("parts show", manifest, entry, meta)
+        out.set("part", part)
+        ctx.emit(out)
+        return
+    }
+    let reference = (args.str("ref") ?? "").to_owned()
+    let available: Vec<json.Json> = [p.at("id").to_owned() for p in parts]
+    fail error(
+        mut ctx,
+        "Part '${wanted}' not found in version '${reference}'.",
+        [("ref", .Str(reference.clone())), ("part_id", .Str(wanted.clone())), ("available_ids", .Arr(available))],
+    )
+}
+
+pub fn find_part(parts: [json.Json], wanted: str) -> Option<json.Json> {
+    seq.find(parts, { part =>
+        versioning.py_str(part.at("id")) == wanted
+            || (if part.get("legacy_id") is .Some(id) { versioning.py_str(id) == wanted } else { false })
+    }).cloned()
+}

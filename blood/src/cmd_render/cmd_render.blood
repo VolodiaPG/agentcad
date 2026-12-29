@@ -1,0 +1,358 @@
+// `agentcad render` (commands/render.py and commands/_input_recovery.py).
+namespace cmd_render
+
+priv const MAX_DIMENSION: i64 = 8192
+
+priv const MAX_PIXELS: i64 = 32_000_000
+
+priv const MAX_ANTIALIASED_PIXELS: i64 = 9_000_000
+
+/// `_parse_size`. Click words the refusals, so those lines go to Python.
+priv fn parse_size(value: str) -> Option<(i64, i64)> {
+    let (w, h) = text.split_once(value.replace("X", "x"), "x")?
+    if !parse_size_ok(w) || !parse_size_ok(h) { return .None }
+    let (w, h) = (text.int(w)?, text.int(h)?)
+    if w < 1 || h < 1 || w > MAX_DIMENSION || h > MAX_DIMENSION || w * h > MAX_PIXELS { return .None }
+    .Some((w, h))
+}
+
+priv fn parse_size_ok(t: str) -> bool {
+    !t.is_empty() && t.len() <= 5 && seq.all(text.bytes(t), { b => std.text.is_ascii_digit(b) })
+}
+
+priv fn parse_focus(text_: str) -> Result<[f64; 3], str> {
+    let parts: Vec<str> = [item.to_owned() for item in std.text.split_views(text_, ",")]
+    if parts.len() != 3 { return .Err(parse_focus_bad(text_)) }
+    let out: [f64; 3] = [0.0; 3]
+    for i in 0..3 {
+        out[i] = match (if render.spec.float(parts[i]) is .Some(v) && v.is_finite() { Option<f64>.Some(v) } else { Option<f64>.None }) { .Some(v) => v, .None => return .Err(parse_focus_bad(text_)) }
+    }
+    .Ok(out)
+}
+
+priv fn parse_focus_bad(text_: str) -> str { "Invalid --focus '${text_}'. Expected 'x,y,z' (3 numeric values)." }
+
+/// `str(Path(folder) / name)`
+priv fn join(folder: str, name: str) -> str {
+    let whole = if name.starts_with("/") || folder == "." { text.copy(name) } else { "${folder}/${name}" }
+    let kept: Vec<str> = [p.to_owned() for p in std.text.split_views(whole, "/") if !p.is_empty() && p != "."]
+    let text_ = text.join(kept, "/")
+    if whole.starts_with("/") { "/${text_}" } else if text_.is_empty() { "." } else { text_ }
+}
+
+priv fn parent_of(path: str) -> str {
+    match text.rsplit_once(path, "/") {
+        .Some(("", _)) => "/"
+        .Some((p, _)) => p.clone()
+        .None => "."
+    }
+}
+
+priv fn last_name(path: str) -> view str { if path == "." { "" } else { text.last_part(path, "/") ?? "" } }
+
+/// `_is_version_dir`: `v\d+_\w+` at the start of the name, and a meta.json inside.
+priv fn is_version_dir(folder: str) -> bool needs { std.sys.Fs } {
+    let .Some(rest) = text.strip_prefix(last_name(folder), "v") else { return false }
+    let digits = {
+        let count: u64 = 0
+        for c in rest.chars() {
+            if !text.is_digit(c) { break }
+            count += 1
+        }
+        count
+    }
+    if digits == 0 { return false }
+    let .Some(label) = text.strip_prefix(rest[digits..], "_") else { return false }
+    (if ({
+        let found: Option<u32> = .None
+        for item in label.chars() {
+            found = .Some(item)
+            break
+        }
+        found
+    }) is .Some(c) { text.is_alnum(c) || c == '_' } else { false }) && files.exists(join(folder, "meta.json"))
+}
+
+/// `_format_custom_angle_name`
+priv fn angle_name(azimuth: f64, elevation: f64) -> str { "custom_${angle_name_number(azimuth)}_${angle_name_number(elevation)}" }
+
+priv fn angle_name_number(v: f64) -> str {
+    if v == v.trunc() { if v == 0.0 { "0" } else { pyfmt.fixed(v, 0) } } else { pyfmt.float_repr(v) }
+}
+
+/// `_current_step`: the STEP that the current version's metadata records, if it is there.
+priv fn current_step(ctx: project.Ctx) -> Option<str> needs { std.sys.Fs } {
+    let manifest = (try ctx.layout.read_manifest(false)).ok()?
+    let current = manifest.some("current")?
+    let entry = seq.find(seq.reversed([seq.lent(item) for item in manifest.get("versions")?.items()]), { v => seq.is(v.get("label"), current) && text.is(v.str_at("status"), "success") })?
+    let folder = (try ctx.layout.version_dir(entry)).ok()?
+    let meta = project.read_json(paths.join(folder, "meta.json")).ok()?
+    if !text.is(meta.str_at("status"), "success") { return .None }
+    let recorded = meta.get("outputs")?.str_at("step")?
+    if recorded.is_empty() { return .None }
+    let step = (try ctx.layout.artifact_path(recorded)).ok()?
+    if paths.is_relative_to(step, folder) && files.is_file(step) { .Some(step) } else { .None }
+}
+
+/// `missing_step_payload`
+priv fn missing_step(ctx: project.Ctx, command: str, step_file: str, move options: Vec<(str, json.Json)>) -> json.Json needs { std.sys.Fs } {
+    let message = "STEP file '${step_file}' not found or is not a file. "
+    let action = match current_step(ctx) {
+        .Some(step) => {
+            message.push("To use the current successful version's recorded outputs.step, run the corrected command in next_actions.")
+            let argv: Vec<str> = ["agentcad", text.copy(command), step.clone()]
+            for (option, value) in move options {
+                match move value {
+                    .Null | .Bool(false) => {}
+                    .Bool(true) => argv.push(option.clone())
+                    .Str(s) => argv.push("${option}=${s}")
+                    .Float(v) => argv.push("${option}=${pyfmt.float_repr(v)}")
+                    other => argv.push("${option}=${other.dumps()}")
+                }
+            }
+            if ctx.layout.configured() {
+                argv.push("--build-dir")
+                argv.push(ctx.layout.build_root.clone())
+            }
+            shlex.join(argv)
+        }
+        .None => {
+            message.push("No existing outputs.step is recorded for the current successful version in the selected build directory. Supply an existing STEP path or create a successful build first.")
+            "agentcad docs artifacts"
+        }
+    }
+    json.obj([
+        ("command", .Str(text.copy(command))),
+        ("status", .Str("error")),
+        ("message", .Str(message)),
+        ("next_actions", json.arr([action])),
+    ])
+}
+
+/// project.py `derived_dir("render", step_path)`
+priv fn derived_dir(ctx: project.Ctx, step: str) -> str needs { std.sys.Fs } fails { project.Stop } {
+    if !ctx.layout.configured() { return parent_of(step) }
+    let first = paths.resolve(step)
+    if paths.is_relative_to(first, ctx.layout.build_root) {
+        let parent = if paths.parent(first) is .Some(value) { value.to_owned() } else { "" }
+        return (ctx.layout.artifact_path(parent) catch { e => fail project.Stop.from_fault(e) }).clone()
+    }
+    let name = if paths.name(first) is .Some(n) { n.to_owned() } else { "" }
+    // `\w` of Python's `re` is not quite `is_alphanumeric`.
+    if !std.text.is_ascii(name) { fail project.Stop.Defer }
+    let stem: view str = match text.rfind(name, ".") { .Some(i) if i > 0 && i + 1 < name.len() => name[..i], _ => name }
+    let safe = {
+        let out = ""
+        let count: u64 = 0
+        for c in stem.chars() {
+            if count == 64 { break }
+            count += 1
+            out.push_scalar(if text.is_ascii_alnum(c) || "_.-".contains(text.of_char(c)) { c } else { '_' })
+        }
+        out
+    }
+    let digest = sha256.hex(text.bytes(first.clone()))
+    let folder = ctx.layout.artifact_path("derived/render/${safe}-${digest[..16]}") catch { e => fail project.Stop.from_fault(e) }
+    std.sys.Fs.make_dir_all(folder) catch { e => fail project.Stop.from_fault(project.layout.Fault.new(
+        "build_root_unwritable",
+        "Cannot create derived directory ${folder.clone()}: ${files.reason(e)}",
+        "Choose a writable directory with --build-dir or fix its permissions.",
+    )) }
+    folder.clone()
+}
+
+priv fn refused(mut ctx: project.Ctx, move message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    ctx.fail_(json.obj([
+        ("command", .Str("render")),
+        ("status", .Str("error")),
+        ("message", .Str(message)),
+        ("next_actions", json.arr(["agentcad render --help"])),
+    ]))
+}
+
+/// A failure that Python would show as a traceback.
+priv fn broken(mut ctx: project.Ctx, move message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    ctx.fail_(json.obj([("command", .Str("render")), ("status", .Str("error")), ("message", .Str(message))]))
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let step_file = (args.str("step_file") ?? "").to_owned()
+    let shown = (args.str("view") ?? "").to_owned()
+    let zoom = args.num("zoom") ?? 1.0
+    let size_text = (args.str("size") ?? "800x600").to_owned()
+    let (width, height): (i64, i64) = match parse_size(size_text) { .Some(s) => s, .None => fail project.Stop.Defer }
+    let msaa = args.int("msaa") ?? 0
+    // cli.json has no lower bound for --msaa.
+    if msaa < 0 || (msaa != 0 && width * height > MAX_ANTIALIASED_PIXELS) { fail project.Stop.Defer }
+    let name = args.str("name").cloned()
+    let focus = args.str("focus").cloned()
+    let no_fit = args.flag("no_fit")
+    let highlight = args.str("highlight").cloned()
+    let section_spec = args.str("section_spec").cloned()
+    let section_flip = args.flag("section_flip")
+    let named = (if name is .Some(n) && !n.is_empty() { Option<view str>.Some(n) } else { Option<view str>.None }).cloned()
+    // Python's float() and `\s` know more than ASCII, and take underscores between digits.
+    let plain = std.text.is_ascii(shown) && (if focus is .Some(f) { std.text.is_ascii(f) } else { true }) && (if section_spec is .Some(s) { std.text.is_ascii(s) } else { true })
+    if !plain { fail project.Stop.Defer }
+    if ((if focus is .Some(f) { f.contains("_") } else { false }) || (shown.contains(":") || std.text.split_views(shown, ",").len() == 2)
+        && shown.replace("lower_iso", "").contains("_")) { fail project.Stop.Defer }
+    let checked = checked_options(no_fit, focus, shown, named, section_spec, section_flip)
+    let (focus_point, views, cut) = match move checked { .Ok(v) => v, .Err(message) => fail refused(mut ctx, message) }
+    if step_file.is_empty() || !files.is_file(step_file) {
+        let options: Vec<(str, json.Json)> = [
+            ("--view", json.Json.Str(shown.clone())),
+            ("--zoom", .Float(zoom)),
+            ("--size", .Str("${width}x${height}")),
+            ("--msaa", .Int(msaa)),
+            ("--name", json.of(name.clone())),
+            ("--focus", json.of(focus.clone())),
+            ("--no-fit", .Bool(no_fit)),
+            ("--highlight", json.of(highlight.clone())),
+            ("--section", json.of(section_spec.clone())),
+            ("--section-flip", .Bool(section_flip)),
+            ("--no-daemon", .Bool(args.flag("no_daemon"))),
+        ]
+        let payload = missing_step(ctx, "render", step_file, options)
+        fail ctx.fail_(payload)
+    }
+    let step = join(".", step_file)
+    let parent = derived_dir(ctx, step)?
+    let versioned = is_version_dir(parent)
+    let folder = if versioned { join(parent, "renders") } else { parent.clone() }
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) { fail broken(mut ctx, "cannot make ${folder}: ${files.reason(e)}") }
+    let shape = match render.load_cad_shape(step) {
+        .Ok(s) => s
+        .Err(message) => fail ctx.fail_(json.obj([
+            ("command", .Str("render")),
+            ("status", .Str("malformed")),
+            ("message", .Str(message)),
+            ("suggestion", .Str("Re-export from your CAD tool; the file may be incomplete or corrupted.")),
+        ]))
+    }
+    let settings = render.scene.Settings.new(width, height)
+    settings.msaa = msaa
+    let validation: Option<json.Json> = .None
+    let found: Vec<json.Json> = []
+    if highlight.is_some() {
+        let checked: Result<(Vec<json.Json>, json.Json), str> = match (geom_validation.validate_shape(geom_base.Shape { at0: shape }, geom_validation.Options.new("deliverable"))) { .Ok(value) => with_markers(shape, value), .Err(e) => .Err(e) }
+        let (marks, report) = match move checked { .Ok(v) => v, .Err(message) => fail broken(mut ctx, message) }
+        // Ordinary renders are kept when an annotated variant is asked for.
+        folder = join(folder, "validation")
+        if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) { fail broken(mut ctx, "cannot make ${folder}: ${files.reason(e)}") }
+        found = marks
+        validation = .Some(report)
+    }
+    let (target, prefix, section_meta, evidence): (i64, str, Option<json.Json>, Option<json.Json>) = (shape, "", .None, .None)
+    if cut is .Some(wanted) {
+        let result: Result<(render.section.Cut, json.Json), str> = match render.section.cut_shape_by_section(
+            shape,
+            wanted.axis,
+            wanted.offset_mm,
+            wanted.flip,
+            .None,
+        ) { .Ok(value) => with_cavities(shape, value), .Err(e) => .Err(e) }
+        let (cut, found) = match move result { .Ok(r) => r, .Err(message) => fail refused(mut ctx, message) }
+        target = cut.shape
+        settings.section_cap = cut.cap_shape
+        settings.show_edges = true
+        folder = join(folder, "sections")
+        if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) { fail broken(mut ctx, "cannot make ${folder}: ${files.reason(e)}") }
+        let offset = pyfmt.float_repr(cut.metadata.num_at("offset_mm") ?? 0.0).replace("-", "m").replace(".", "p")
+        let flip = if wanted.flip { "_flip" } else { "" }
+        let file = last_name(step)
+        let stem: view str = match text.rfind(file, ".") { .Some(i) if i > 0 && i + 1 < file.len() => file[..i], _ => file }
+        let before = if versioned { "" } else { "${stem}_" }
+        prefix = "${before}section_${text.of_char(wanted.axis)}_${offset}${flip}_"
+        section_meta = .Some(cut.metadata)
+        evidence = .Some(found)
+    }
+    let renders = json.Json.Obj([])
+    let camera = render.scene.Camera { zoom, focus: focus_point, fit: !no_fit, margin: .None }
+    let scene: Option<render.scene.Scene> = .None
+    for wanted in views {
+        let (key, file): (str, str) = match (named, wanted) {
+            (.Some(n), _) => (n.clone(), "${n}.png")
+            (.None, .Named(v)) => (v.clone(), "${prefix}${v}.png")
+            (.None, .Angle(az, el)) => {
+                let key = angle_name(az, el)
+                let file = "${prefix}${key}.png"
+                (key, file)
+            }
+        }
+        let path = join(folder, file)
+        if ctx.layout.configured() {
+            path = (ctx.layout.artifact_path(path) catch { e => fail project.Stop.from_fault(e) }).clone()
+        }
+        // One scene draws every view of the call.
+        if scene.is_none() {
+            if !found.is_empty() {
+                let deflection = match (geom_validation.deflection_for_shape(geom_base.Shape { at0: target })) {
+                    .Ok(d) => d
+                    .Err(e) => fail broken(mut ctx, e)
+                }
+                settings.markers = .Some((.Arr(found.clone()), (deflection * 3.0).max(0.05)))
+            }
+            scene = match render.scene.Scene.open(target, [], settings.clone()) {
+                .Ok(s) => .Some(s)
+                .Err(e) => fail broken(mut ctx, e)
+            }
+        }
+        if scene is .Some(s) {
+            if ((match s.look(wanted, camera) { .Ok(_) => s.save(path), .Err(e) => Result<(), str>.Err(e) }) is .Err(e)) { fail broken(mut ctx, e) }
+        }
+        renders.set(key, .Str(path))
+    }
+    if versioned && section_meta.is_none() && validation.is_none() {
+        let meta_path = join(parent, "meta.json")
+        let updated: Result<(), str> = match project.read_json(meta_path) { .Ok(value) => record_renders(renders, parent, meta_path, value), .Err(e) => .Err(e) }
+        if updated is .Err(e) { fail broken(mut ctx, "Cannot update ${meta_path}: ${e}") }
+    }
+    let payload = json.obj([("command", .Str("render")), ("status", .Str("success")), ("renders", renders)])
+    if validation is .Some(report) {
+        let is_valid = report.at("is_valid").to_owned()
+        payload.set("validation", report)
+        payload.set("is_valid", is_valid)
+        payload.set("highlight", .Str("validation"))
+        payload.set("highlight_count", .Int(found.len().to_i64()))
+    }
+    if section_meta is .Some(meta) {
+        payload.set("section", meta)
+        payload.set("cavity_evidence", (evidence ?? .Null))
+    }
+    ctx.emit(payload)
+}
+
+priv fn checked_options(no_fit: bool, focus: Option<str>, shown: str, named: Option<str>, section_spec: Option<str>, section_flip: bool) -> Result<(Option<[f64; 3]>, Vec<render.scene.View>, Option<render.spec.Section>), str> {
+    if (no_fit && (if focus is .Some(f) { f.is_empty() } else { true })) { return .Err("--no-fit requires --focus") }
+    let point: Option<[f64; 3]> = match focus { .Some(f) => .Some(parse_focus(f)?), .None => .None }
+    let views = render.spec.parse_view_spec(shown)?
+    if named.is_some() && views.len() > 1 { return .Err("--name cannot be used with multiple views") }
+    let cut: Option<render.spec.Section> = match section_spec {
+        .Some(text_) => match (render.spec.parse_section_spec(text_, if section_flip { .Some(true) } else { .None })?) {
+            .Some(s) => .Some(s)
+            .None => return .Err("--section for render requires an axis such as 'x', 'y=0', or 'z=10'.")
+        }
+        .None => {
+            if section_flip { return .Err("--section-flip requires --section") }
+            .None
+        }
+    }
+    .Ok((point, views, cut))
+}
+
+priv fn with_markers(shape: i64, move report: json.Json) -> Result<(Vec<json.Json>, json.Json), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    .Ok((cmd_render.markers.validation_markers(geom_base.Shape { at0: shape }, report)?, report))
+}
+
+priv fn with_cavities(shape: i64, move c: render.section.Cut) -> Result<(render.section.Cut, json.Json), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok((c, render.section.analyze_cavity_evidence(shape)?)) }
+
+priv fn record_renders(renders: json.Json, parent: str, meta_path: str, move meta: json.Json) -> Result<(), str> needs { std.sys.Fs } {
+    let all = meta.get("renders").cloned() ?? .Obj([])
+    if !meta.is_obj() || !all.is_obj() { return .Err("expected an object") }
+    for (key, value) in renders.entries() {
+        let file: view str = last_name(value.str() ?? "")
+        all.set(key, .Str(join(join(last_name(parent), "renders"), file)))
+    }
+    meta.set("renders", all)
+    (try files.write(meta_path, "${meta.dumps_indent(2)}\n")).map_err { move e => files.reason(e) }
+}

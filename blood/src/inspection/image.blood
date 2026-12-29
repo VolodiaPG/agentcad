@@ -1,0 +1,143 @@
+// geometry_images.py: lazy four-view images whose targets are the issued baseline geometry IDs.
+namespace inspection.image
+
+/// `geometry_image`: a checked, ID-bound sheet under the cache policy that the caller holds.
+pub fn geometry_image(step: str, output_root: str, object_id: Option<view str>, isolate: bool, mut session: inspection.report.Session, mut cache: inspection.cache.Lease) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let image = build(step, output_root, object_id, isolate, mut session, mut cache)?
+    cache.use_paths([image.text("png").to_owned(), image.text("metadata").to_owned()])?
+    if !session.report_scope { image.set("retention", cache.reference()?) }
+    image
+}
+
+priv fn cached(png: str, metadata: str, key: json.Json) -> Option<json.Json> needs { std.sys.Fs } {
+    let saved = json.parse((try files.read_text(metadata)).ok()?).ok()?
+    if !saved.is_obj() { return .None }
+    let checksum = saved.remove("metadata_sha256")?
+    if !json.same(saved.get("request")?, key) || !text.is(checksum.str(), geom_manifest.digest(saved)) { return .None }
+    if geom_base.sha256((try files.read(png)).ok()?) != saved.text("png_sha256") { return .None }
+    .Some(saved)
+}
+
+priv fn build(step: str, output_root: str, object_id: Option<view str>, isolate: bool, mut session: inspection.report.Session, mut cache: inspection.cache.Lease) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let step = geom_step.posix(step)
+    let saved = match geom_manifest.read_manifest(step) { .Ok(v) => v, .Err(e) => fail build_value(e) }
+    if object_id is .Some(id) {
+        let _ = match geom_manifest.record(saved, id) { .Ok(v) => v, .Err(e) => fail build_value(e) }
+    }
+    if isolate && object_id.is_none() { fail build_value("--isolate requires --id so the isolated target is explicit.") }
+    let mode = if isolate { "isolated" } else if object_id.is_some() { "highlighted" } else { "overall" }
+    let manifest_id = saved.text("manifest_id").to_owned()
+    let key = json.obj([
+        ("manifest_id", .Str(manifest_id.clone())),
+        ("baseline_sha256", saved.at("baseline").at("sha256").to_owned()),
+        ("renderer", .Str(render.sheet.IMAGE_REVISION.clone())),
+        ("object_id", json.of(object_id.cloned())),
+        ("mode", .Str(mode.clone())),
+        ("size", json.arr([json.Json.Int(render.sheet.IMAGE_SIZE), .Int(render.sheet.IMAGE_SIZE)])),
+        ("views", json.arr(render.sheet.IMAGE_VIEWS.clone())),
+    ])
+    let directory = inspection.util.join(output_root, "inspection")
+    let stem = "${object_id ?? "overall"}_${mode}_${geom_manifest.digest(key)[..16]}"
+    let png = inspection.util.join(directory, "${stem}.png")
+    let metadata = inspection.util.join(directory, "${stem}.json")
+    if cached(png, metadata, key) is .Some(found) { return render.sheet.image_response(found, png, metadata) }
+    let context = session.context(step, manifest_id)?
+    let overall = context.shape()
+    let target: Option<geom_base.Shape> = match object_id {
+        .Some(id) => .Some(match context.image_shape(id) { .Ok(v) => v, .Err(e) => fail build_value(e) })
+        .None => .None
+    }
+    let frame = match target { .Some(t) if isolate => t, _ => overall }
+    let ids: Vec<str> = match object_id {
+        .Some(id) => [id.to_owned()]
+        .None => {
+            let (parts, features) = inspection.report.select_samples(saved)
+            [e.text("id").to_owned() for e in seq.joined(parts, features)]
+        }
+    }
+    let annotations: Vec<json.Json> = []
+    for id in ids {
+        let shape = match context.image_shape(id) { .Ok(v) => v, .Err(e) => fail build_value(e) }
+        annotations.push(json.obj([
+            ("id", .Str(id.clone())),
+            ("point", match render.sheet.anchor(shape.at0) { .Ok(v) => v, .Err(e) => fail build_value(e) }),
+        ]))
+    }
+    let bounds = match render.sheet.bounds(frame.at0) { .Ok(v) => v, .Err(e) => fail build_value(e) }
+    let part_scope: Option<str> = .None
+    if object_id is .Some(id) {
+        let kind = match geom_manifest.record(saved, id) { .Ok(v) => v.text("kind").to_owned(), .Err(e) => fail build_value(e) }
+        if kind == "part" { part_scope = .Some("all placed occurrences") }
+    }
+    let labelled = ids.len()
+    let inventory = geom_manifest.entities(saved).len()
+    let model = match render.sheet.bounds(overall.at0) { .Ok(v) => v, .Err(e) => fail build_value(e) }
+    let aimed = match target {
+        .Some(t) => match render.sheet.bounds(t.at0) { .Ok(v) => v, .Err(e) => fail build_value(e) }
+        .None => json.Json.Null
+    }
+    let title = match object_id {
+        .Some(id) => if part_scope.is_some() { "${id} | ALL PLACED OCCURRENCES" } else { id.to_owned() }
+        .None => "MODEL v${(saved.int_at("version") ?? 0)}"
+    }
+    let annotations = json.Json.Arr(annotations)
+    let result = json.obj([
+        ("request", key),
+        ("coordinate_frame", .Str("assembly")),
+        ("units", .Str("mm")),
+        ("model", model),
+        ("target", aimed),
+        ("frame", bounds.clone()),
+        ("annotations", annotations.clone()),
+        (
+            "labels",
+            json.obj([
+                ("returned", .Int(labelled.to_i64())),
+                ("inventory_total", .Int(inventory.to_i64())),
+                ("scope", .Str(if object_id.is_some() { "selected_target" } else { "sample" })),
+                ("complete", .Bool((object_id.is_some() || labelled == inventory))),
+            ]),
+        ),
+        (
+            "highlight_style",
+            if target.is_some() && !isolate { .Str("orange target shown through gray model") } else { json.Json.Null },
+        ),
+        ("part_scope", json.of(part_scope)),
+    ])
+    inspection.util.mkdirs(directory)?
+    let scratch = inspection.util.join(
+        directory,
+        ".render-${versioning.token_hex(8) catch { e => fail inspection.Failure.new("OSError", e.message) }}",
+    )
+    inspection.util.mkdirs(scratch)?
+    let done = (try draw_sheet(scratch, frame, annotations, bounds, title, isolate, target, mut result, step, manifest_id, mut cache, png, metadata))
+    let _ = try files.remove_all(scratch)
+    done?
+    render.sheet.image_response(result, png, metadata)
+}
+
+priv fn build_value(move why: str) -> inspection.Failure { inspection.Failure.value(why) }
+
+priv fn draw_sheet(scratch: str, frame: geom_base.Shape, annotations: json.Json, bounds: json.Json, title: str, isolate: bool, target: Option<geom_base.Shape>, mut result: json.Json, step: str, manifest_id: str, mut cache: inspection.cache.Lease, png: str, metadata: str) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let temporary = inspection.util.join(scratch, "sheet.png")
+    let empty = json.obj([])
+    let projections = match (render.sheet.render_geometry_sheet(
+        frame.at0,
+        temporary,
+        annotations,
+        bounds.get("dimensions") ?? empty,
+        title,
+        if isolate { .None } else { if target is .Some(t) { .Some(t.at0) } else { .None } },
+    )) { .Ok(v) => v, .Err(e) => fail build_value(e) }
+    result.set("projections", projections)
+    let data = files.read(temporary) catch { e => fail inspection.util.io(e, temporary) }
+    result.set("png_sha256", .Str(geom_base.sha256(data)))
+    // An input altered while rendering must not be published as the original.
+    let now = match geom_manifest.read_manifest(step) { .Ok(v) => v, .Err(e) => fail build_value(e) }
+    if now.text("manifest_id") != manifest_id {
+        fail build_value("Baseline changed during image rendering; retry with the original version.")
+    }
+    let published = result.clone()
+    published.set("metadata_sha256", .Str(geom_manifest.digest(result)))
+    cache.publish_image(temporary, png, metadata, published)?
+}

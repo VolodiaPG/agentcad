@@ -1,0 +1,485 @@
+// geometry_search_index.py: exact predicates on verified baseline geometry.
+namespace geom_search.index
+
+pub const INDEX_REVISION: str = "geometry-search-index-v1"
+
+priv const XYZ: [str; 3] = ["x", "y", "z"]
+
+priv fn float(value: json.Json) -> f64 { value.num() ?? std.f64.NAN }
+
+priv fn numbers(value: Option<view json.Json>) -> Vec<f64> { if value is .Some(v) { [float(item) for item in v.items()] } else { [] } }
+
+priv fn strings(value: Option<view json.Json>) -> Vec<str> {
+    if value is .Some(v) { [found for s in v.items() if s.str().cloned() is .Some(found)] } else { [] }
+}
+
+priv fn parallel(a: [f64], b: [f64], degrees: f64, either: bool) -> bool {
+    let dot = geom_base.sum([a[i] * b[i] for i in 0..std.num.min(a.len(), b.len())])
+    let cross: [f64; 3] = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    let length = geom_base.dist(cross, [0.0, 0.0, 0.0])
+    num.degrees(length.atan2(if either { dot.abs() } else { dot })) <= degrees + 1.0e-12
+}
+
+priv fn coaxial(left: Option<view json.Json>, right: Option<view json.Json>, tolerance: f64, angle: f64) -> bool {
+    let (left, right): (view json.Json, view json.Json) = match (left, right) {
+        (.Some(l), .Some(r)) if !l.is_null() && !r.is_null() => (seq.lent(l), seq.lent(r))
+        _ => return false
+    }
+    let d = numbers(right.get("direction"))
+    if !parallel(numbers(left.get("direction")), d, angle, true) { return false }
+    let delta = {
+        let out: Vec<f64> = []
+        let left = numbers(left.get("origin")).clone()
+        let right = numbers(right.get("origin")).clone()
+        for i in 0..std.num.min(left.len(), right.len()) { out.push(left[i] - right[i]) }
+        out
+    }
+    let along = geom_base.sum([delta[i] * d[i] for i in 0..std.num.min(delta.len(), d.len())])
+    let off: Vec<f64> = [delta[i] - along * d[i] for i in 0..std.num.min(delta.len(), d.len())]
+    geom_base.dist(off, [0.0, 0.0, 0.0]) <= tolerance
+}
+
+pub struct ExactIndex {
+    step: str,
+    saved: json.Json,
+    context: Option<geom_manifest.Baseline>,
+    shapes: Map<str, geom_base.Shape>,
+    descriptors: Map<str, json.Json>,
+    analytics: Map<str, json.Json>,
+}
+
+priv fn ExactIndex.entity(exact_index: ExactIndex, id: str) -> view json.Json fails { inspection.Failure } {
+    match (if exact_index.saved.get("entities") is .Some(e) { e.get(id) } else { Option<view json.Json>.None }) { .Some(v) => v, .None => fail inspection.Failure.new("KeyError", "'${id}'") }
+}
+
+priv fn ExactIndex.shape(mut exact_index: ExactIndex, object_id: str) -> geom_base.Shape needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    if exact_index.shapes.get_view(object_id) is .Some(shape) { return shape.to_owned() }
+    if exact_index.context.is_none() {
+        let context = match geom_manifest.Baseline.load(exact_index.step) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+        let same = text.is(exact_index.saved.str_at("manifest_id"), context.manifest_id())
+        exact_index.context = .Some(context)
+        if !same {
+            fail inspection.Failure.value("Baseline changed before search; retry with its original bytes.")
+        }
+    }
+    let context: view geom_manifest.Baseline = match exact_index.context { .Some(v) => v, .None => fail inspection.Failure.value("no baseline") }
+    let shape = match context.image_shape(object_id) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+    exact_index.shapes.insert(text.copy(object_id), shape)
+    shape
+}
+
+priv fn ExactIndex.analytic(mut exact_index: ExactIndex, object_id: str) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    if exact_index.analytics.get_view(object_id) is .Some(found) { return found.to_owned() }
+    let kind = exact_index.entity(object_id)?.text("kind").to_owned()
+    let result = json.obj([
+        ("axis", json.Json.Null),
+        ("orientation", json.Json.Null),
+        ("radius", json.Json.Null),
+        ("diameter", json.Json.Null),
+    ])
+    if kind == "face" || kind == "edge" {
+        let shape = exact_index.shape(object_id)?
+        let found = match geom_base.ask("insp_analytic", shape, [("kind", .Str(kind.clone()))]) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+        result.set(if kind == "face" { "surface_type" } else { "curve_type" }, found.at("type").to_owned())
+        for key in ["axis", "orientation", "radius"] { if found.get(key) is .Some(v) { result.set(key, v.to_owned()) } }
+    }
+    let diameter = if result.some("radius") is .Some(r) { json.Json.Float(2.0 * float(r)) } else { json.Json.Null }
+    result.set("diameter", diameter)
+    exact_index.analytics.insert(text.copy(object_id), result.clone())
+    result
+}
+
+pub fn ExactIndex.describe(mut exact_index: ExactIndex, object_id: str) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    if exact_index.descriptors.get_view(object_id) is .Some(found) { return found.to_owned() }
+    let entry = exact_index.entity(object_id)?.to_owned()
+    let kind = entry.text("kind").to_owned()
+    // Parts search their single placements; definitions are grouped after filtering.
+    let bbox = if entry.at("bbox").truthy() { entry.at("bbox").to_owned() } else {
+        let shape = exact_index.shape(object_id)?
+        let bounds = match render.sheet.bounds(shape.at0) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+        bounds.at("bbox").to_owned()
+    }
+    let occurrences: Vec<str> = if kind == "occurrence" { [text.copy(object_id)] } else {
+        let out: Vec<str> = []
+        for id in move strings(entry.get("occurrence_ids")) { if exact_index.entity(id)?.text("mapping_status") != "assembly" { out.push(id) } }
+        out
+    }
+    let parts: Set<str> = Set.new()
+    for id in occurrences { let _ = parts.insert(exact_index.entity(id)?.text("part_id").to_owned()) }
+    let parts = seq.sorted(parts)
+    let dimensions = json.obj({
+        let out: Vec<(str, json.Json)> = []
+        for a in XYZ {
+            let (low, high) = describe_limits(bbox, a)
+            out.push((a.clone(), json.Json.Float(pyfmt.round(high - low, 6))))
+        }
+        out
+    })
+    let location = json.arr({
+        let out: Vec<f64> = []
+        for a in XYZ {
+            let (low, high) = describe_limits(bbox, a)
+            out.push(pyfmt.round((low + high) / 2.0, 6))
+        }
+        out
+    })
+    let result = json.obj([
+        ("id", .Str(text.copy(object_id))),
+        ("kind", .Str(kind.clone())),
+        ("part_ids", json.arr(parts.clone())),
+        ("part_id", describe_only(parts)),
+        ("occurrence_ids", json.arr(occurrences.clone())),
+        ("occurrence_id", describe_only(occurrences)),
+        ("coordinate_frame", .Str("assembly")),
+        ("units", .Str("mm")),
+        ("bbox", bbox.clone()),
+        ("dimensions", dimensions),
+        ("location", location),
+    ])
+    for name in ["area", "length", "volume", "placement", "name", "members"] { if entry.get(name) is .Some(v) { result.set(name, v.to_owned()) } }
+    if kind == "occurrence" {
+        let definition = exact_index.entity(entry.text("part_id"))?
+        result.set("volume", definition.at("volume").to_owned())
+        result.set("placement", entry.at("placement").to_owned())
+    }
+    let pickable = kind == "face" || kind == "edge"
+    if pickable {
+        let analytic = exact_index.analytic(object_id)?
+        result.update(analytic)
+    }
+    let selector = if pickable && occurrences.len() <= 1 { json.Json.Str("geometry.pick_${kind}('${object_id}')") } else { json.Json.Null }
+    let status = if selector.truthy() { "available" } else { "native_selection_required" }
+    result.set("selector", selector)
+    result.set("selector_status", .Str(status.clone()))
+    exact_index.descriptors.insert(text.copy(object_id), result.clone())
+    result
+}
+
+priv fn describe_only(list: [str]) -> json.Json { if list.len() == 1 { .Str(list[0].clone()) } else { json.Json.Null } }
+
+priv fn describe_limits(bbox: json.Json, a: str) -> (f64, f64) {
+    let v = numbers(bbox.get(a))
+    (seq.first(v) ?? std.f64.NAN, seq.get(v, 1) ?? std.f64.NAN)
+}
+
+priv fn ExactIndex.matches(mut exact_index: ExactIndex, object_id: str, conditions: json.Json) -> bool needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    for (name, spec) in conditions.entries() {
+        let found = match name {
+            "all" => {
+                let all = true
+                for node in spec.items() {
+                    if !exact_index.matches(object_id, node)? {
+                        all = false
+                        break
+                    }
+                }
+                all
+            }
+            "any" => {
+                let any = false
+                for node in spec.items() {
+                    if exact_index.matches(object_id, node)? {
+                        any = true
+                        break
+                    }
+                }
+                any
+            }
+            "not" => !exact_index.matches(object_id, spec)?
+            "id" | "part_id" | "occurrence_id" => {
+                let entry = exact_index.entity(object_id)?.to_owned()
+                let ids: Vec<str> = if name == "id" { [text.copy(object_id)] } else {
+                    // A selected assembly occurrence includes its descendants.
+                    let own: Vec<str> = if entry.text("kind") == "occurrence" { [entry.text("id").to_owned()] } else { strings(entry.get("occurrence_ids")) }
+                    let all = exact_index.ancestors(own)?
+                    if name == "occurrence_id" { all } else {
+                        let parts: Vec<str> = []
+                        for id in all { parts.push(exact_index.entity(id)?.text("part_id").to_owned()) }
+                        parts
+                    }
+                }
+                let wanted = {
+                    let out: Set<str> = Set.new()
+                    for item in move strings(.Some(spec)) { let _ = out.insert(item) }
+                    out
+                }
+                seq.any(ids, { i => wanted.contains(i) })
+            }
+            "relation" => exact_index.relation(object_id, spec)?
+            "plane" => exact_index.plane(object_id, spec)?
+            other => {
+                let data = exact_index.describe(object_id)?
+                let slack = float(spec.at("tolerance"))
+                match other {
+                    "area" | "length" | "volume" | "radius" | "diameter" => geom_search.query.in_range(matches_number(data, other), spec)
+                    "dimensions" => seq.all(spec.entries(), { pair => geom_search.query.in_range(
+                        if data.get("dimensions") is .Some(d) && d.get(pair.0) is .Some(value) { .Some(float(value)) } else { .None },
+                        pair.1,
+                    ) })
+                    "surface_type" | "curve_type" => if data.str_at(other) is .Some(v) { seq.any(strings(.Some(spec)), { s => s == v }) } else { false }
+                    "orientation" => if data.some("orientation") is .Some(o) {
+                        parallel(
+                            numbers(.Some(o)),
+                            numbers(spec.get("direction")),
+                            float(spec.at("angle_tolerance_deg")),
+                            spec.text("sense") == "either",
+                        )
+                    } else { false }
+                    "axis" => coaxial(data.get("axis"), .Some(spec), slack, float(spec.at("angle_tolerance_deg")))
+                    "bounds" => {
+                        let contained = spec.text("relation") == "contained"
+                        let (low, high) = (numbers(spec.get("min")), numbers(spec.get("max")))
+                        {
+                            let whole = true
+                            for i in 0..XYZ.len() {
+                                let b = numbers(if data.get("bbox") is .Some(v) { v.get(XYZ[i]) } else { .None })
+                                if !(if contained { b[0] >= low[i] - slack && b[1] <= high[i] + slack } else { b[1] >= low[i] - slack && b[0] <= high[i] + slack }) {
+                                    whole = false
+                                    break
+                                }
+                            }
+                            whole
+                        }
+                    }
+                    "location" => geom_base.dist(numbers(data.get("location")), numbers(spec.get("origin"))) <= slack
+                    "placement" => match data.some("placement") {
+                        .Some(matrix) => {
+                            let rows: Vec<Vec<f64>> = [numbers(.Some(r)) for r in matrix.items()]
+                            let at: Vec<f64> = [r[3] for r in rows]
+                            geom_base.dist(at, numbers(spec.get("origin"))) <= slack && (if spec.get("rotation") is .Some(wanted) {
+                                {
+                                    let whole = true
+                                    for i in (0..3) {
+                                        if !{
+                                            let whole = true
+                                            for j in (0..3) {
+                                                if !((rows[i][j] - numbers(seq.get(wanted.items(), i))[j]).abs() <= 1.0e-9) {
+                                                    whole = false
+                                                    break
+                                                }
+                                            }
+                                            whole
+                                        } {
+                                            whole = false
+                                            break
+                                        }
+                                    }
+                                    whole
+                                }
+                            } else { true })
+                        }
+                        .None => false
+                    }
+                    _ => fail inspection.Failure.value("Unsupported filter ${other}.")
+                }
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn matches_number(data: json.Json, key: str) -> Option<f64> {
+    if data.some(key) is .Some(value) { .Some(float(value)) } else { .None }
+}
+
+priv fn ExactIndex.ancestors(exact_index: ExactIndex, ids: [str]) -> Vec<str> fails { inspection.Failure } {
+    let result = {
+        let out: Set<str> = Set.new()
+        for item in ids { let _ = out.insert(item.clone()) }
+        out
+    }
+    for id in ids {
+        let parent = exact_index.entity(id)?.str_at("parent_id").cloned()
+        let visited: Set<str> = Set.new()
+        let _ = visited.insert(id.clone())
+        while parent is .Some(current) {
+            if !visited.insert(current.clone()) { fail inspection.Failure.value("Occurrence hierarchy contains a cycle.") }
+            let _ = result.insert(current.clone())
+            parent = exact_index.entity(current)?.str_at("parent_id").cloned()
+        }
+    }
+    seq.sorted(result)
+}
+
+priv fn ExactIndex.relation(mut exact_index: ExactIndex, object_id: str, spec: json.Json) -> bool needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let target = spec.text("to").to_owned()
+    let kind = spec.text("type").to_owned()
+    if kind == "shared_axis" || kind == "coaxial" {
+        let left = exact_index.analytic(object_id)?
+        let right = exact_index.analytic(target)?
+        return coaxial(
+            left.get("axis"),
+            right.get("axis"),
+            float(spec.at("tolerance").to_owned()),
+            float(spec.at("angle_tolerance_deg").to_owned()),
+        )
+    }
+    if kind == "distance" {
+        let (a, b) = (exact_index.shape(object_id)?, exact_index.shape(target)?)
+        let answer = match kernel.call("insp_distance", json.obj([("a", .Int(a.at0)), ("b", .Int(b.at0))])) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+        if answer.str_at("failure") is .Some(why) { fail inspection.Failure.value(why.to_owned()) }
+        return geom_search.query.in_range(
+            if answer.get("value") is .Some(value) { .Some(float(value)) } else { .None },
+            spec.at("distance").to_owned(),
+        )
+    }
+    if object_id == target { return false }
+    let own = relation_level(exact_index.entity(object_id)?.text("kind"))
+    let dimension = std.num.min(own, relation_level(exact_index.entity(target)?.text("kind")))
+    let (a, b) = (exact_index.shape(object_id)?, exact_index.shape(target)?)
+    let answer = match kernel.call("insp_shares", json.obj([("a", .Int(a.at0)), ("b", .Int(b.at0)), ("dimension", .Int(dimension))])) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+    seq.is(answer.bool_at("shared"), true)
+}
+
+priv fn relation_level(kind: str) -> i64 { if kind == "edge" { 1 } else if kind == "face" { 2 } else { 3 } }
+
+priv fn ExactIndex.plane(mut exact_index: ExactIndex, object_id: str, spec: json.Json) -> bool needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let shape = exact_index.shape(object_id)?
+    let answer = match geom_base.ask("insp_plane", shape, [
+        ("origin", spec.at("origin").to_owned()),
+        ("normal", spec.at("normal").to_owned()),
+        ("coplanar", .Bool((spec.text("relation") == "coplanar"))),
+        ("tolerance", spec.at("tolerance").to_owned()),
+    ]) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+    if answer.str_at("failure") is .Some(why) { fail inspection.Failure.value(why.to_owned()) }
+    seq.is(answer.bool_at("matches"), true)
+}
+
+/// `evaluate`: (results, coverage, failures, index).
+pub fn evaluate(step: str, saved: json.Json, query: json.Json) -> (Vec<json.Json>, json.Json, Vec<json.Json>, ExactIndex) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let conditions = query.at("where").to_owned()
+    let referenced: Vec<str> = []
+    geom_search.query.referenced_ids(conditions, mut referenced)
+    for id in move referenced {
+        let _ = match geom_manifest.record(saved, id) { .Ok(v) => v, .Err(why) => fail geom_search.query.invalid(why) }
+    }
+    let kind = query.text("kind").to_owned()
+    // A part is an independently placed leaf part, named by its occurrence.
+    let eligible = {
+        let out: Vec<str> = []
+        for e in geom_manifest.entities(saved) {
+            if if kind == "part" { e.1.text("kind") == "occurrence" && e.1.text("mapping_status") != "assembly" } else { e.1.text("kind") == kind } { out.push(e.1.text("id").to_owned()) }
+        }
+        out
+    }
+    eligible.sort()
+    let index = ExactIndex {
+        step: text.copy(step),
+        saved: saved.clone(),
+        context: .None,
+        shapes: Map.new(),
+        descriptors: Map.new(),
+        analytics: Map.new(),
+    }
+    let results: Vec<json.Json> = []
+    let failures: Vec<json.Json> = []
+    for id in eligible {
+        match try index.described(id, conditions) {
+            .Ok(.Some(found)) => results.push(found)
+            .Ok(.None) => {}
+            .Err(e) => failures.push(json.obj([("id", .Str(id.clone())), ("message", .Str("${e.kind}: ${e.message}"))]))
+        }
+    }
+    let matched_occurrences = if kind == "part" || kind == "occurrence" { json.Json.Int(results.len().to_i64()) } else { json.Json.Null }
+    if query.text("result_mode") == "definitions" { results = group(saved, results)? }
+    let coverage = json.obj([
+        ("status", .Str(if failures.is_empty() { "complete" } else { "partial" })),
+        ("eligible", .Int(eligible.len().to_i64())),
+        ("evaluated", .Int((eligible.len() - failures.len()).to_i64())),
+        ("failed", .Int(failures.len().to_i64())),
+        ("pending", .Int(0)),
+        ("matched", .Int(results.len().to_i64())),
+        ("matched_occurrences", matched_occurrences),
+    ])
+    (results, coverage, failures, index)
+}
+
+priv fn group(saved: json.Json, results: [json.Json]) -> Vec<json.Json> fails { inspection.Failure } {
+    let grouped: Vec<(str, json.Json, Vec<str>)> = []
+    for entry in results {
+        let part_id = entry.text("part_id").to_owned()
+        let at = match (seq.position(grouped, { g => g.0 == part_id })) {
+            .Some(i) => i
+            .None => {
+                let definition = group_entity(saved, part_id)?
+                let bbox = definition.at("bbox").to_owned()
+                let dimensions = json.obj({
+                    let out: Vec<(str, json.Json)> = []
+                    for a in XYZ {
+                        let (low, high) = group_limits(bbox, a)
+                        out.push((a.clone(), json.Json.Float(pyfmt.round(high - low, 6))))
+                    }
+                    out
+                })
+                let location = json.arr({
+                    let out: Vec<f64> = []
+                    for a in XYZ {
+                        let (low, high) = group_limits(bbox, a)
+                        out.push(pyfmt.round((low + high) / 2.0, 6))
+                    }
+                    out
+                })
+                let row = json.obj([
+                    ("id", .Str(part_id.clone())),
+                    ("kind", .Str("part")),
+                    ("part_id", .Str(part_id.clone())),
+                    ("part_ids", json.arr([part_id.clone()])),
+                    ("occurrence_ids", .Arr([])),
+                    ("occurrence_id", json.Json.Null),
+                    ("coordinate_frame", .Str("definition_local")),
+                    ("units", .Str("mm")),
+                    ("bbox", bbox.clone()),
+                    ("dimensions", dimensions),
+                    ("location", location),
+                    ("volume", definition.at("volume").to_owned()),
+                    ("selector", json.Json.Null),
+                    ("selector_status", .Str("native_selection_required")),
+                ])
+                grouped.push((part_id.clone(), row, []))
+                grouped.len() - 1
+            }
+        }
+        grouped[at].2.push(entry.text("id").to_owned())
+    }
+    grouped.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<json.Json> = []
+    for (_, row, occurrences) in move grouped {
+        row.set("occurrence_ids", json.arr(occurrences.clone()))
+        row.set("distinct_occurrence_count", .Int(occurrences.len().to_i64()))
+        let members: [Set<str>; 3] = [std.Default.default(), std.Default.default(), std.Default.default()]
+        let pending = occurrences
+        let visited: Set<str> = Set.new()
+        while pending.try_pop() is .Some(id) {
+            if !visited.insert(id.clone()) { continue }
+            let occurrence = group_entity(saved, id)?
+            pending.append_move(strings(occurrence.get("children")))
+            for at in 0..["solid", "face", "edge"].len() {
+                let name = ["solid", "face", "edge"][at]
+                for item in move strings(if occurrence.get("members") is .Some(m) { m.get(name) } else { .None }) { let _ = members[at].insert(item) }
+            }
+        }
+        let solids = members[0]
+        let faces = members[1]
+        let edges = members[2]
+        row.set("members", json.obj([("solid", group_list(solids.clone())), ("face", group_list(faces.clone())), ("edge", group_list(edges.clone()))]))
+        out.push(row)
+    }
+    out
+}
+
+priv fn group_entity(saved: json.Json, id: str) -> view json.Json fails { inspection.Failure } {
+    match (if saved.get("entities") is .Some(e) { e.get(id) } else { Option<view json.Json>.None }) { .Some(v) => v, .None => fail inspection.Failure.new("KeyError", "'${id}'") }
+}
+
+priv fn group_limits(bbox: json.Json, a: str) -> (f64, f64) {
+    let v = numbers(bbox.get(a))
+    (seq.first(v) ?? std.f64.NAN, seq.get(v, 1) ?? std.f64.NAN)
+}
+
+priv fn group_list(move set: Set<str>) -> json.Json { json.arr(seq.sorted(set)) }
+
+/// What the search says about one object, when it meets the conditions.
+priv fn ExactIndex.described(mut index: ExactIndex, id: str, conditions: json.Json) -> Option<json.Json> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    if index.matches(id, conditions)? { .Some(index.describe(id)?) } else { .None }
+}

@@ -1,0 +1,7 @@
+// SHA-256, by the system's library.
+namespace sha256
+
+/// The digest as 64 lowercase hexadecimal digits.
+pub fn hex(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+pub fn file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { hex(std.sys.Fs.read(path)?) }

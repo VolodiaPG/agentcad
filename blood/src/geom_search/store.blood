@@ -1,0 +1,243 @@
+// geometry_search_store.py: immutable candidate manifests with age and byte bounded retention.
+namespace geom_search.store
+
+priv const UNAVAILABLE: str = "search_snapshot_unavailable"
+
+pub fn unavailable(move message: str) -> inspection.Failure { inspection.Failure.of("SearchUnavailable", message, UNAVAILABLE) }
+
+priv fn over(move message: str) -> inspection.Failure { inspection.Failure.of("SearchResourceLimit", message, "search_resource_limit") }
+
+priv fn is_id(text_: str) -> bool {
+    if text.strip_prefix(text_, "search_") is .Some(h) { inspection.util.is_hex(h, 64) } else { false }
+}
+
+priv struct Entry {
+    created: f64,
+    name: str,
+    path: str,
+    size: i64,
+    expires: f64,
+}
+
+pub struct SearchStore {
+    project_root: str,
+    build_root: str,
+    directory: str,
+    max_age: i64,
+    max_bytes: i64,
+}
+
+/// A read of one snapshot: its data, the reference that pages show and its bytes. `query` is set for an expired one.
+pub struct Loaded {
+    data: json.Json,
+    reference: json.Json,
+    raw: Vec<u8>,
+}
+
+pub struct Refused {
+    failure: inspection.Failure,
+    query: Option<json.Json>,
+}
+
+pub fn Refused.from_failure(move failure: inspection.Failure) -> Refused { Refused { failure, query: .None } }
+
+priv fn utc(value: f64) -> str fails { inspection.Failure } {
+    match inspection.util.utc(value) { .Some(v) => v, .None => fail inspection.Failure.of(
+        "SnapshotUnavailable",
+        "Snapshot max_age_seconds produces an unsupported expiry timestamp.",
+        "response_snapshot_unavailable",
+    ) }
+}
+
+pub fn SearchStore.new(layout: project.layout.Layout) -> SearchStore needs { std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let directory = layout.artifact_path(".agentcad/geometry_search") catch { e => fail inspection.Failure.from_fault(e) }
+    let config = paths.join(layout.project_root, "agentcad.toml")
+    let (max_age, max_bytes) = match inspection.limits.retention(layout.project_root, "search", 30 * 24 * 60 * 60, 64 * 1024 * 1024) { .Ok(v) => v, .Err(e) => fail new_wrap(e) }
+    if (try utc(inspection.util.now() + max_age.to_f64())).is_err() {
+        fail unavailable(
+            "Invalid [inspection.search] in ${config.clone()}: Snapshot max_age_seconds produces an unsupported expiry timestamp.",
+        )
+    }
+    SearchStore {
+        project_root: layout.project_root.clone(),
+        build_root: layout.build_root.clone(),
+        directory,
+        max_age,
+        max_bytes,
+    }
+}
+
+priv fn new_wrap(move why: str) -> inspection.Failure { unavailable(why) }
+
+priv fn SearchStore.transaction(search_store: SearchStore) -> host.Lock needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    // `resolve_project` checks the build root; the cache's own folders are checked here.
+    let lexical = paths.join(search_store.build_root, ".agentcad/geometry_search")
+    if inspection.util.is_link(lexical) || inspection.util.is_link(paths.join(search_store.build_root, ".agentcad")) { fail unavailable("Search storage cannot follow symlinks.") }
+    inspection.util.mkdirs(search_store.directory)?
+    let lock = paths.join(search_store.directory, "retention.lock")
+    if inspection.util.is_link(lock) { fail unavailable("Search retention lock cannot be a symlink.") }
+    let held = match inspection.util.locked(lock, inspection.util.LOCK_WAIT_MS)? { .Some(v) => v, .None => fail over("Search storage is busy; retry this call.") }
+    match (try search_store.sweep()) {
+        .Ok(_) => held
+        .Err(e) => {
+            host.Lock.release(move held)
+            fail e
+        }
+    }
+}
+
+/// Removes what an interrupted write left behind.
+priv fn SearchStore.sweep(search_store: SearchStore) needs { std.sys.Fs } fails { inspection.Failure } {
+    for name in move inspection.util.names(search_store.directory) {
+        if name.starts_with(".search_") && name.contains(".json.") && name.ends_with(".tmp") {
+            let path = paths.join(search_store.directory, name)
+            if inspection.util.is_link(path) { fail unavailable("Search storage cannot follow symlinks.") }
+            std.sys.Fs.remove(path) catch { e => fail inspection.util.io(e, path) }
+        }
+    }
+}
+
+/// (created, expires)
+priv fn SearchStore.timing(search_store: SearchStore, data: json.Json) -> (f64, f64) fails { inspection.Failure } {
+    match (timing_number(data, "created_at"), timing_number(data, "expires_at")) {
+        (.Some(created), .Some(expires)) if expires >= created => (created, expires.min(created + search_store.max_age.to_f64()))
+        _ => fail unavailable("Invalid search retention evidence.")
+    }
+}
+
+priv fn timing_number(data: json.Json, key: str) -> Option<f64> {
+    if data.num_at(key) is .Some(n) && n.is_finite() { .Some(n) } else { .None }
+}
+
+priv fn SearchStore.entries(search_store: SearchStore) -> Vec<Entry> needs { std.sys.Fs } fails { inspection.Failure } {
+    let out: Vec<Entry> = []
+    for name in move inspection.util.names(search_store.directory) {
+        if (!(if text.strip_suffix(name, ".json") is .Some(value) { is_id(value) } else { false })) { continue }
+        let path = paths.join(search_store.directory, name)
+        if inspection.util.is_link(path) || !files.is_file(path) { fail unavailable("Search snapshots must be regular files.") }
+        let (time, size) = inspection.util.modified(path)?
+        let data: Option<json.Json> = if size <= search_store.max_bytes {
+            if (try files.read_text(path)).ok() is .Some(t) { json.parse(t).ok() } else { .None }
+        } else { .None }
+        let (created, expires) = (time, time + search_store.max_age.to_f64())
+        if data is .Some(d) && (try search_store.timing(d)) is .Ok(t) {
+            created = t.0
+            expires = t.1
+        }
+        out.push(Entry { created, name, path, size, expires })
+    }
+    out.sort_by { a, b => seq.order(a.created, b.created).then_with { => a.name.cmp(b.name) } }
+    out
+}
+
+priv fn SearchStore.prune(search_store: SearchStore, reserve: i64, keep: Option<view str>) needs { std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let now = inspection.util.now()
+    let remaining: Vec<Entry> = []
+    for entry in move search_store.entries()? {
+        if entry.expires <= now && !prune_kept(keep, entry) { prune_remove(entry)? } else { remaining.push(entry) }
+    }
+    let size = {
+        let total: i64 = 0
+        for e in remaining { total += e.size }
+        total
+    } + reserve
+    if (reserve + {
+        let total: i64 = 0
+        for e in remaining { if prune_kept(keep, e) { total += e.size } }
+        total
+    } > search_store.max_bytes) {
+        fail over("Search snapshot exceeds inspection.search.max_bytes; increase it before retrying.")
+    }
+    for entry in remaining {
+        if size <= search_store.max_bytes { break }
+        if !prune_kept(keep, entry) {
+            prune_remove(entry)?
+            size -= entry.size
+        }
+    }
+}
+
+priv fn prune_kept(keep: Option<view str>, e: Entry) -> bool { seq.is(keep, e.path) }
+
+priv fn prune_remove(e: Entry) needs { std.sys.Fs } fails { inspection.Failure } { std.sys.Fs.remove(e.path) catch { why => fail inspection.util.io(why, e.path) } }
+
+priv fn SearchStore.load(search_store: SearchStore, id: str) -> Loaded needs { std.sys.Clock, std.sys.Fs } fails { Refused } {
+    if !is_id(id) {
+        fail Refused.from_failure(unavailable("Use the search_snapshot ID returned by an exact query."))
+    }
+    let path = paths.join(search_store.directory, "${id}.json")
+    if inspection.util.is_link(path) { fail Refused.from_failure(unavailable("Search snapshots cannot be symlinks.")) }
+    if !files.exists(path) {
+        fail Refused.from_failure(unavailable("Search snapshot is missing or evicted; rerun the original query for new evidence."))
+    }
+    if ((inspection.util.modified(path) catch { e => fail Refused.from_failure(e) }).1 > search_store.max_bytes) {
+        fail Refused.from_failure(over("Search snapshot exceeds inspection.search.max_bytes; increase it before reading."))
+    }
+    let raw = files.read(path) catch { e => fail Refused.from_failure(inspection.util.io(e, path)) }
+    let content = match usage.py.utf8(raw) { .Ok(v) => v, .Err(e) => fail load_damaged(e) }
+    let data = match json.parse(content) { .Ok(v) => v, .Err(e) => fail load_damaged(e) }
+    let checksum = match data.remove("id") { .Some(v) => v, .None => fail load_damaged("'id'") }
+    if !text.is(checksum.str(), id) || "search_${geom_manifest.digest(data)}" != id
+        || !seq.is(data.num_at("schema_version"), 1.0) || !text.is(data.str_at("project_root"), search_store.project_root) || !seq.is(data.str_at("build_root"), search_store.build_root.clone()) { fail load_damaged("identity or project binding mismatch") }
+    let (_, expires) = search_store.timing(data) catch { e => fail load_damaged(e.message) }
+    if expires <= inspection.util.now() {
+        std.sys.Fs.remove(path) catch { e => fail Refused.from_failure(inspection.util.io(e, path)) }
+        fail Refused {
+            failure: inspection.Failure.of(
+                "SearchExpired",
+                "Search snapshot expired; rerun the original query for new evidence. Old pages cannot be regenerated.",
+                "search_snapshot_expired",
+            ),
+            query: data.get("query").cloned(),
+        }
+    }
+    let reference = json.obj([
+        ("id", .Str(text.copy(id))),
+        ("sha256", .Str(geom_base.sha256(raw))),
+        (
+            "retention",
+            json.obj([
+                ("state", .Str("retained")),
+                ("expires_at", .Str(utc(expires) catch { e => fail Refused.from_failure(e) })),
+                ("may_evict_earlier", .Bool(true)),
+                ("max_bytes", .Int(search_store.max_bytes)),
+                ("max_age_seconds", .Int(search_store.max_age)),
+            ]),
+        ),
+    ])
+    Loaded { data, reference, raw }
+}
+
+priv fn load_damaged(move why: str) -> Refused { Refused.from_failure(unavailable("Search snapshot integrity check failed: ${why}")) }
+
+pub fn SearchStore.publish(search_store: SearchStore, move body: json.Json) -> Loaded needs { host.C, std.sys.Clock, std.sys.Fs } fails { Refused } {
+    let now = inspection.util.now()
+    let data = body
+    data.set("schema_version", .Int(1))
+    data.set("project_root", .Str(search_store.project_root.clone()))
+    data.set("build_root", .Str(search_store.build_root.clone()))
+    data.set("created_at", .Float(now))
+    data.set("expires_at", .Float((now + search_store.max_age.to_f64())))
+    let id = "search_${geom_manifest.digest(data)}"
+    let document = json.obj([("id", .Str(id.clone()))])
+    document.update(data)
+    let size = inspection.util.json_size(document)
+    if size > search_store.max_bytes {
+        fail Refused.from_failure(over("Search manifest needs ${size} bytes; increase inspection.search.max_bytes (currently ${search_store.max_bytes})."))
+    }
+    let _held = search_store.transaction() catch { e => fail Refused.from_failure(e) }
+    defer host.Lock.release(move _held)
+    let path = paths.join(search_store.directory, "${id}.json")
+    let there = files.exists(path)
+    search_store.prune(if there { 0 } else { size }, if there { .Some(path) } else { .None }) catch { e => fail Refused.from_failure(e) }
+    if !files.exists(path) { inspection.util.write_json(path, document) catch { e => fail Refused.from_failure(e) } }
+    search_store.load(id)?
+}
+
+pub fn SearchStore.read(search_store: SearchStore, id: str) -> Loaded needs { host.C, std.sys.Clock, std.sys.Fs } fails { Refused } {
+    let _held = search_store.transaction() catch { e => fail Refused.from_failure(e) }
+    defer host.Lock.release(move _held)
+    let loaded = search_store.load(id)?
+    search_store.prune(0, .Some(paths.join(search_store.directory, "${id}.json"))) catch { e => fail Refused.from_failure(e) }
+    loaded
+}

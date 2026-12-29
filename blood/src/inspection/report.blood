@@ -1,0 +1,683 @@
+// inspection_report.py and inspection_samples.py: a bounded summary with a retrievable sample bundle.
+namespace inspection.report
+
+pub const REPORT_REVISION: str = "inspection-report-v2"
+
+pub const DEFAULT_TEXT_BUDGET: i64 = 2000
+
+pub const MAX_IMAGES: i64 = 9
+
+/// A verified baseline that several images of one report share.
+pub struct Session {
+    context: Option<geom_manifest.Baseline>,
+    report_scope: bool,
+}
+
+pub fn Session.empty() -> Session {
+    Session { context: .None, report_scope: false }
+}
+
+pub fn Session.context(mut session: Session, step: str, manifest_id: str) -> view geom_manifest.Baseline needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    if (if session.context is .Some(c) { c.manifest_id() != manifest_id } else { true }) {
+        session.context = .Some(match geom_manifest.Baseline.load(step) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) })
+    }
+    match session.context { .Some(v) => v, .None => fail inspection.Failure.value("no baseline") }
+}
+
+priv fn quality(meta: json.Json) -> json.Json {
+    let empty = json.obj([])
+    let validation: view json.Json = if meta.get("validation") is .Some(v) && v.is_obj() { v } else { empty }
+    let metrics: view json.Json = if meta.get("metrics") is .Some(v) && v.truthy() { v } else { empty }
+    let layers: view json.Json = if validation.get("layers") is .Some(v) && v.truthy() && v.is_obj() { v } else { empty }
+    let statuses: Vec<(str, json.Json)> = [(pair.0.clone(), pair.1.at("status").to_owned()) for pair in layers.entries() if pair.1.is_obj()]
+    json.obj([
+        ("status", .Str(if validation.truthy() { "available" } else { "not_available" })),
+        ("profile", validation.at("profile").to_owned()),
+        ("is_valid", validation.at("is_valid").to_owned()),
+        ("reliable", if metrics.is_obj() { metrics.at("reliable").to_owned() } else { json.Json.Null }),
+        ("layers", .Obj(statuses)),
+    ])
+}
+
+pub fn read_meta(step: str) -> json.Json needs { std.sys.Fs } {
+    if ((if (try files.read_text(geom_manifest.sibling(step, "meta.json"))).ok() is .Some(t) { json.parse(t).ok() } else { Option<json.Json>.None })) is .Some(d) && d.is_obj() { d } else { json.obj([]) }
+}
+
+/// `analysis_inputs`
+pub fn analysis_inputs(saved: json.Json, meta: json.Json) -> json.Json {
+    let source = saved.at("source").to_owned()
+    let recorded: Option<view json.Json> = if meta.get("geometry_manifest") is .Some(v) && v.truthy() { .Some(v) } else { .None }
+    let matches = if source.text("kind") == "script" {
+        // Generated quality describes the delivered STEP, not Python bytes.
+        meta.text("command") == "run" && (if recorded is .Some(r) {
+            r.is_obj() && r.get("manifest_id") == saved.get("manifest_id")
+                && r.get("baseline_sha256") == saved.at("baseline").get("sha256")
+        } else { false })
+    } else {
+        if source.get("sha256") is .Some(s) { s.truthy() && seq.is(meta.get("sha256"), s) } else { false }
+    }
+    let same_version = meta.num_at("version") == saved.num_at("version")
+    let empty = json.obj([])
+    let meta: view json.Json = if matches && same_version { meta } else { empty }
+    json.obj([
+        ("revision", .Str(REPORT_REVISION.clone())),
+        ("manifest_id", saved.at("manifest_id").to_owned()),
+        ("quality", quality(meta)),
+    ])
+}
+
+priv fn dimensions(bbox: json.Json) -> Vec<(str, f64)> {
+    {
+        let out: Vec<(str, f64)> = []
+        for a in ["x", "y", "z"] {
+            let limits = bbox.at(a).items()
+            out.push((a.clone(), pyfmt.round(dimensions_at(limits, 1) - dimensions_at(limits, 0), 6)))
+        }
+        out
+    }
+}
+
+priv fn dimensions_at(limits: [json.Json], i: u64) -> f64 { (if seq.get(limits, i) is .Some(v) { v.num() } else { Option<f64>.None }) ?? 0.0 }
+
+priv fn dimensions_json(bbox: json.Json) -> json.Json { .Obj([(k, json.Json.Float(v)) for (k, v) in move dimensions(bbox)]) }
+
+priv fn signature(entry: json.Json) -> Vec<f64> {
+    let kind = entry.text("kind")
+    let sides = if kind == "part" || kind == "face" { [pyfmt.round(d.1, 3) for d in dimensions(entry.at("bbox"))] } else { [] }
+    sides.sort_by { a, b => seq.order(a, b) }
+    if kind == "part" { return sides }
+    if kind == "face" {
+        seq.insert(mut sides, 0, pyfmt.round((entry.num_at("area") ?? 0.0), 3))
+        return sides
+    }
+    let ends = geom_base.list(entry, "endpoints")
+    let squares: Vec<f64> = [(signature_at(ends, a, 0) - signature_at(ends, a, 1)) * (signature_at(ends, a, 0) - signature_at(ends, a, 1)) for a in ["x", "y", "z"]]
+    [pyfmt.round((entry.num_at("length") ?? 0.0), 3), pyfmt.round(geom_base.sum(squares).sqrt(), 3)]
+}
+
+priv fn signature_at(ends: [json.Json], a: str, i: u64) -> f64 { if seq.get(ends, i) is .Some(e) { (e.num_at(a) ?? 0.0) } else { 0.0 } }
+
+priv fn id_number(entry: json.Json) -> i64 {
+    (if text.last_part(entry.text("id"), "_") is .Some(n) { text.int(n) } else { Option<i64>.None }) ?? 0
+}
+
+/// The heaviest entries, with different signatures first.
+priv fn varied(entries: [view json.Json], count: i64, weight: (json.Json) -> f64) -> Vec<json.Json> {
+    let picked: Vec<json.Json> = []
+    if count <= 0 { return picked }
+    let ranked: Vec<(f64, i64, u64)> = [(-weight(entries[i]), id_number(entries[i]), i) for i in 0..entries.len()]
+    ranked.sort_by { a, b => seq.order(a.0, b.0).then(a.1.cmp(b.1)) }
+    let seen: Vec<Vec<f64>> = []
+    let chosen: Set<u64> = Set.new()
+    for (_, _, i) in ranked {
+        let sign = signature(entries[i])
+        if !seq.contains(seen, sign) {
+            picked.push(entries[i].to_owned())
+            let _ = chosen.insert(i)
+            seen.push(sign)
+        }
+        if picked.len().to_i64() == count { return picked }
+    }
+    for (_, _, i) in ranked {
+        if !chosen.contains(i) { picked.push(entries[i].to_owned()) }
+        if picked.len().to_i64() == count { break }
+    }
+    picked
+}
+
+/// `select_samples`: ({id, reason} of the parts, {id, part_repetitions, reason} of the faces and edges).
+pub fn select_samples(saved: json.Json) -> (Vec<json.Json>, Vec<json.Json>) {
+    let entities: Vec<view json.Json> = [seq.lent(e.1) for e in geom_manifest.entities(saved)]
+    let parts: Vec<view json.Json> = [seq.lent(e) for e in select_samples_of(entities, "part") if e.text("definition_kind") == "part"]
+    let faces = select_samples_of(entities, "face")
+    // Collapsed edges (sphere poles) have IDs but no visible curve.
+    let edges: Vec<view json.Json> = [seq.lent(e) for e in select_samples_of(entities, "edge") if (e.num_at("length") ?? 0.0) > 0.0]
+    let placed: Map<str, i64> = Map.new()
+    for e in geom_manifest.entities(saved) { placed.insert(e.0.clone(), geom_base.list(e.1, "occurrence_ids").len().to_i64()) }
+    let repetitions = {
+        let out: Map<str, i64> = Map.new()
+        for e in select_samples_of(entities, "occurrence") {
+            let (key, value) = (
+                e.text("id").to_owned(),
+                placed.get(e.text("part_id")) ?? 0,
+            )
+            out.insert(key, value)
+        }
+        out
+    }
+    let selected_parts = varied(
+        parts,
+        4,
+        { e => (e.num_at("volume") ?? 0.0).abs() * std.num.max(geom_base.list(e, "occurrence_ids").len(), 1).to_f64() },
+    )
+    let selected_faces = varied(faces, if edges.is_empty() { 4 } else { 2 }, { e => select_samples_priority(repetitions, e, "area") })
+    let selected_edges = varied(edges, 4 - selected_faces.len().to_i64(), { e => select_samples_priority(repetitions, e, "length") })
+    if selected_faces.len() + selected_edges.len() < 4 {
+        let taken = {
+            let out: Set<str> = Set.new()
+            for e in selected_faces { let _ = out.insert(e.text("id").to_owned()) }
+            out
+        }
+        let remaining: Vec<view json.Json> = [seq.lent(e) for e in faces if !taken.contains(e.text("id"))]
+        let more = varied(
+            remaining,
+            4 - (selected_faces.len() + selected_edges.len()).to_i64(),
+            { e => select_samples_priority(repetitions, e, "area") },
+        )
+        selected_faces.append_move(more)
+    }
+    let parts = {
+        let out: Vec<json.Json> = []
+        for e in selected_parts {
+            out.push(json.obj([
+                ("id", e.at("id").to_owned()),
+                ("reason", .Str("prominent placed volume; preference for varied measured dimensions")),
+            ]))
+        }
+        out
+    }
+    let features = {
+        let out: Vec<json.Json> = []
+        for e in move seq.joined(selected_faces, selected_edges) {
+            out.push(json.obj([
+                ("id", e.at("id").to_owned()),
+                ("part_repetitions", .Int(select_samples_repeated(repetitions, e))),
+                (
+                    "reason",
+                    .Str(if e.text("kind") == "face" { "face area weighted by part repetition; varied measured sizes" } else { "edge length weighted by part repetition; varied lengths and endpoint spans" }),
+                ),
+            ]))
+        }
+        out
+    }
+    (parts, features)
+}
+
+priv fn select_samples_of(entities: Vec<view json.Json>, kind: str) -> Vec<view json.Json> { [seq.lent(e) for e in entities if e.text("kind") == kind] }
+
+priv fn select_samples_repeated(repetitions: Map<str, i64>, entry: json.Json) -> i64 {
+    let most: Option<i64> = .None
+    for v in geom_base.list(entry, "occurrence_ids") {
+        if v.str() is .Some(id) && repetitions.get_view(id) is .Some(times) { most = .Some(std.num.max(most ?? times, times)) }
+    }
+    most ?? 1
+}
+
+priv fn select_samples_priority(repetitions: Map<str, i64>, entry: json.Json, measure: str) -> f64 {
+    (entry.num_at(measure) ?? 0.0) * (1.0 + std.num.max(select_samples_repeated(repetitions, entry), 1).to_f64().log2())
+}
+
+priv fn covers_model(saved: json.Json, part_id: str) -> bool {
+    let occurrences = {
+        let out: Set<str> = Set.new()
+        for v in if saved.get("entities") is .Some(e) && e.get(part_id) is .Some(p) { geom_base.list(p, "occurrence_ids") } else { [] } { if v.str() is .Some(found) { let _ = out.insert(found.to_owned()) } }
+        out
+    }
+    seq.all(geom_manifest.entities(saved), { pair => !(match pair.1.text("kind") { "solid" | "face" | "edge" => true, _ => false })
+        || seq.any(geom_base.list(pair.1, "occurrence_ids"), { v => (if v.str() is .Some(s) { occurrences.contains(s) } else { false }) }) })
+}
+
+priv fn analysis(step: str, output_root: str, saved: json.Json, meta: json.Json, mut session: Session, mut cache: inspection.cache.Lease) -> (json.Json, str) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let inputs = analysis_inputs(saved, meta)
+    let revision = geom_manifest.digest(inputs)
+    let path = inspection.util.join(output_root, "inspection/report_${revision[..16]}.json")
+    if ((if (try files.read_text(path)).ok() is .Some(t) { json.parse(t).ok() } else { Option<json.Json>.None })) is .Some(cached) && cached.is_obj() {
+        if cached.remove("sha256") is .Some(checksum) {
+            if cached.text("analysis_revision") == revision && text.is(checksum.str(), geom_manifest.digest(cached)) { return (cached, path) }
+        }
+    }
+    let (plan_parts, plan_features) = select_samples(saved)
+    session.context = .Some(match geom_manifest.Baseline.load(step) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) })
+    let context: view geom_manifest.Baseline = match session.context { .Some(v) => v, .None => fail inspection.Failure.value("no baseline") }
+    let parts = {
+        let out: Vec<json.Json> = []
+        for e in geom_manifest.entities(saved) {
+            if e.1.text("kind") == "part" && e.1.text("definition_kind") == "part" {
+                out.push(json.obj([
+                    ("id", e.1.at("id").to_owned()),
+                    ("name", e.1.at("name").to_owned()),
+                    ("name_status", e.1.at("name_status").to_owned()),
+                    ("definition_dimensions", dimensions_json(e.1.at("bbox"))),
+                    ("definition_frame", .Str("definition_local")),
+                    ("occurrence_count", .Int(geom_base.list(e.1, "occurrence_ids").len().to_i64())),
+                ]))
+            }
+        }
+        out
+    }
+    let reused: Option<str> = if parts.len() == 1 && covers_model(saved, parts[0].text("id")) { .Some(parts[0].text("id").to_owned()) } else { .None }
+    let entities = saved.get("entities")
+    let groups: Vec<(str, json.Json)> = []
+    let plans: Vec<(str, Vec<json.Json>)> = [("parts", plan_parts), ("features", plan_features)]
+    for (name, selected) in move plans {
+        let rows: Vec<json.Json> = []
+        for selection in move selected {
+            let id = selection.text("id").to_owned()
+            let entity = if entities is .Some(e) { e.at(id).to_owned() } else { json.Json.Null }
+            let row = selection
+            row.set("kind", entity.at("kind").to_owned())
+            let shape = match context.image_shape(id) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+            let extent: json.Json = match move render.sheet.bounds(shape.at0) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+            row.update(extent)
+            for key in ["area", "length"] { if entity.get(key) is .Some(v) { row.set(key, v.to_owned()) } }
+            row.set("coordinate_frame", .Str("assembly"))
+            row.set("units", .Str("mm"))
+            let whole = text.is(reused, id)
+            row.set("image_id", .Str((if whole { "overall" } else { id }).clone()))
+            row.set("image_mode", .Str(if whole { "overall_reuse" } else { "isolated" }))
+            rows.push(row)
+        }
+        groups.push((name, .Arr(rows)))
+    }
+    let samples = json.obj(groups)
+    let data = json.obj([
+        ("analysis_revision", .Str(revision.clone())),
+        ("revision", .Str(REPORT_REVISION.clone())),
+        ("manifest_id", saved.at("manifest_id").to_owned()),
+        ("version", saved.at("version").to_owned()),
+        (
+            "baseline_sha256",
+            if saved.get("baseline") is .Some(b) { b.at("sha256").to_owned() } else { json.Json.Null },
+        ),
+        ("status", .Str("complete")),
+        ("quality", inputs.at("quality").to_owned()),
+        ("provenance", saved.at("source").to_owned()),
+        ("units", .Str("mm")),
+        ("coordinate_frame", .Str("assembly")),
+        (
+            "model",
+            match render.sheet.bounds(context.shape().at0) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) },
+        ),
+        ("counts", saved.at("counts").to_owned()),
+        (
+            "recognition",
+            json.obj([("status", .Str("not_available")), ("recognized_feature_count", json.Json.Null)]),
+        ),
+        ("parts", .Arr(parts)),
+        ("samples", samples),
+        ("overall_reused_for", json.of(reused)),
+    ])
+    // A report is derived; creating it must not change the durable ID registry.
+    let now = match geom_manifest.read_manifest(step) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+    if now.get("manifest_id") != saved.get("manifest_id") { fail inspection.Failure.value("Baseline changed while preparing the inspection report.") }
+    let published = data.clone()
+    published.set("sha256", .Str(geom_manifest.digest(data)))
+    cache.publish_json(path, published)?
+    (data, path)
+}
+
+/// The images to prepare: (id, role, target, isolate).
+priv fn media_order(data: json.Json) -> Vec<(str, str, Option<str>)> {
+    let out: Vec<(str, str, Option<str>)> = [("overall", "overall", .None)]
+    let samples = data.at("samples").to_owned()
+    let longest = std.num.max(geom_base.list(samples, "parts").len(), geom_base.list(samples, "features").len())
+    for i in 0..longest {
+        for group in ["parts", "features"] {
+            let values = geom_base.list(samples, group)
+            let .Some(selected) = seq.get(values, i) else { continue }
+            if selected.get("id") == data.get("overall_reused_for") { continue }
+            let id = selected.text("id").to_owned()
+            out.push((id.clone(), group.clone(), .Some(id)))
+        }
+    }
+    out
+}
+
+/// `_estimated_tokens`: compact JSON with the characters themselves, in UTF-8 bytes, over 3.
+pub fn estimated_tokens(payload: json.Json) -> i64 { (utf8_size(payload) + 2) / 3 }
+
+priv fn text_size(text_: str) -> i64 {
+    2 + {
+        let total: i64 = 0
+        for c in text_.chars() {
+            total += match c {
+                '"' | '\\' | '\n' | '\r' | '\t' | 8 | 12 => 2
+                c if c < 32 => 6
+                c => text.width(c).to_i64()
+            }
+        }
+        total
+    }
+}
+
+priv fn utf8_size(value: json.Json) -> i64 {
+    match value {
+        .Str(s) => text_size(s)
+        .Arr(items) => 2 + std.num.max((items.len().to_i64() - 1), 0) + {
+            let total: i64 = 0
+            for item in items { total += utf8_size(item) }
+            total
+        }
+        .Obj(items) => 2 + std.num.max((items.len().to_i64() - 1), 0) + {
+            let total: i64 = 0
+            for (k, v) in items { total += text_size(k) + 1 + utf8_size(v) }
+            total
+        }
+        other => other.dumps().len().to_i64()
+    }
+}
+
+pub fn budget_error() -> inspection.Failure {
+    inspection.Failure.of(
+        "ReportBudgetError",
+        "Text budget is too small for required identity, status and retrieval references; increase --text-budget.",
+        "",
+    )
+}
+
+priv fn count(payload: json.Json, key: str) -> u64 { if payload.get(key) is .Some(v) { v.items().len() } else { 0 } }
+
+priv fn any_sample(payload: json.Json, key: str) -> bool {
+    if payload.get("samples") is .Some(s) { seq.any(s.entries(), { pair => seq.any(pair.1.items(), { r => r.has(key) }) }) } else { false }
+}
+
+priv fn drop_sample_key(mut payload: json.Json, key: str) {
+    payload.edit_at("samples") { mut value =>
+        value.with_entries { mut groups =>
+            for (_, rows) in mut groups { rows.with_items { mut items => for row in mut items { let _ = row.remove(key) } } }
+        }
+    }
+}
+
+priv fn set_in(mut payload: json.Json, section: str, key: str, move value: json.Json) { payload.edit_at(section) { mut s => s.set(key, value.clone()) } }
+
+/// `compact_report`: bounds a detached presentation.
+pub fn compact_report(report: json.Json) -> json.Json fails { inspection.Failure } {
+    let payload = report.clone()
+    let budget = payload.at("budget").to_owned()
+    let summary = payload.at("media_summary").to_owned()
+    let text_budget = budget.int_at("text_tokens") ?? 0
+    let reserve = (budget.int_at("transport_reserve_tokens") ?? 0)
+    let prepared = (summary.int_at("prepared") ?? 0)
+    let omitted_by_images = (summary.int_at("omitted") ?? 0) - (budget.int_at("media_omitted_by_text") ?? 0)
+    let disabled = summary.text("state") == "disabled"
+    let limit = std.i64.saturating_sub(text_budget, reserve)
+    loop {
+        let parts = count(payload, "parts")
+        let media = count(payload, "media")
+        let samples = json.Json.Obj(
+            if payload.get("samples") is .Some(s) { [(k.clone(), json.Json.Int(v.items().len().to_i64())) for (k, v) in s.entries()] } else { [] },
+        )
+        set_in(mut payload, "budget", "parts_returned", .Int(parts.to_i64()))
+        set_in(mut payload, "budget", "media_references_returned", .Int(media.to_i64()))
+        set_in(mut payload, "budget", "samples_returned", samples)
+        let omitted = omitted_by_images + prepared - media.to_i64()
+        let failed = if payload.at("media_summary").get("failed") is .Some(f) { f.truthy() } else { false }
+        set_in(mut payload, "media_summary", "returned", .Int(media.to_i64()))
+        set_in(mut payload, "media_summary", "omitted", .Int(omitted))
+        set_in(
+            mut payload,
+            "media_summary",
+            "state",
+            .Str(if failed { "partial_failure" } else if disabled { "disabled" } else if omitted != 0 { "bounded" } else { "complete" }),
+        )
+        set_in(mut payload, "budget", "media_omitted_by_text", .Int((prepared - media.to_i64())))
+        for _ in 0..2 {
+            let estimate = estimated_tokens(payload)
+            set_in(mut payload, "budget", "estimated_text_tokens", .Int(estimate))
+        }
+        if estimated_tokens(payload) <= limit { break }
+        set_in(mut payload, "budget", "truncated", .Bool(true))
+        if any_sample(payload, "reason") { drop_sample_key(mut payload, "reason") } else if any_sample(payload, "bbox") { drop_sample_key(mut payload, "bbox") } else if count(payload, "parts") > 4 { let _ = drop_last(mut payload, "parts") } else if !(drop_last_sample(mut payload, "features")
+            || drop_last_sample(mut payload, "parts") || drop_last(mut payload, "media") || drop_last(mut payload, "parts")
+            || drop_last(mut payload, "next_actions")) { fail budget_error() }
+    }
+    let estimate = estimated_tokens(payload)
+    set_in(mut payload, "budget", "estimated_text_tokens", .Int(estimate))
+    payload
+}
+
+/// The arguments of `inspection_report`.
+pub struct Options {
+    step: str,
+    output_root: str,
+    images: bool,
+    max_images: i64,
+    text_budget: i64,
+    meta: Option<json.Json>,
+    layout: project.layout.Layout,
+    /// Turns paths into the caller's form; None keeps them as they are.
+    relative: bool,
+    response_extra: json.Json,
+}
+
+priv fn Options.show(options: Options, path: str) -> str needs { std.sys.Fs } { if options.relative { options.layout.response_path(path) } else { text.copy(path) } }
+
+/// `inspection_report`: (payload, prepared). The caller holds the cache.
+pub fn inspection_report(options: Options, mut cache: inspection.cache.Lease, job: Option<view inspection.jobs.Job>) -> (json.Json, json.Json) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let (payload, prepared) = build(options, mut cache, job)?
+    let used: Vec<str> = [prepared.text("report").to_owned(), prepared.text("bundle").to_owned()]
+    for row in geom_base.list(prepared, "media") {
+        let png = row.text("png")
+        used.push(if png.starts_with("/") { png.to_owned() } else { inspection.util.join(options.output_root, "inspection/${geom_step.name(png)}") })
+    }
+    cache.use_paths(used)?
+    payload.set("retention", cache.reference()?)
+    (compact_report(payload)?, prepared)
+}
+
+priv fn build(options: Options, mut cache: inspection.cache.Lease, job: Option<view inspection.jobs.Job>) -> (json.Json, json.Json) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    if options.max_images < 0 || options.max_images > MAX_IMAGES { fail inspection.Failure.value("max_images must be between 0 and 9.") }
+    if options.text_budget < 1 { fail inspection.Failure.value("text_budget must be positive.") }
+    let step = geom_step.posix(options.step)
+    let output_root = geom_step.posix(options.output_root)
+    let saved = match geom_manifest.read_manifest(step) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+    let session = Session { context: .None, report_scope: true }
+    checkpoint(job, "analysis", "running", [])?
+    let meta = match options.meta { .Some(m) => m.clone(), .None => read_meta(step) }
+    let (data, path) = analysis(step, output_root, saved, meta, mut session, mut cache)?
+    cache.use_paths([path.clone()])?
+    checkpoint(job, "analysis", "complete", [path.clone()])?
+    let media: Vec<json.Json> = []
+    let shown: Vec<json.Json> = []
+    let omitted: Vec<json.Json> = []
+    let allowed: i64 = if options.images { options.max_images } else { 0 }
+    for (id, role, target) in move media_order(data) {
+        if media.len().to_i64() >= allowed {
+            omitted.push(json.obj([("id", .Str(id)), ("reason", .Str(if options.images { "image_cap" } else { "images_disabled" }))]))
+            continue
+        }
+        let stage = "image:${id}"
+        checkpoint(job, stage.clone(), "running", [])?
+        let isolate = target.is_some()
+        match (try inspection.image.geometry_image(step, output_root, seq.as_view(target), isolate, mut session, mut cache)) {
+            .Err(e) => if e.kind == "CacheResourceLimit" { fail e } else {
+                omitted.push(json.obj([
+                    ("id", .Str(id)),
+                    ("reason", .Str("image_failed")),
+                    (
+                        "message",
+                        .Str({
+                            let out = ""
+                            let count: u64 = 0
+                            for item in e.message.chars() {
+                                if count == 240 { break }
+                                count += 1
+                                out.push_scalar(item)
+                            }
+                            out
+                        }),
+                    ),
+                ]))
+                checkpoint(job, stage.clone(), "failed", [])?
+            }
+            .Ok(sheet) => {
+                let png = sheet.text("png").to_owned()
+                checkpoint(job, stage.clone(), "complete", [png.clone(), sheet.text("metadata").to_owned()])?
+                let row = json.obj([
+                    ("id", .Str(id)),
+                    ("role", .Str(role)),
+                    ("png", .Str(options.show(png))),
+                    ("sha256", sheet.at("png_sha256").to_owned()),
+                ])
+                let short = row.clone()
+                short.set("png", .Str(geom_step.name(png)))
+                media.push(row)
+                shown.push(short)
+            }
+        }
+    }
+    // The full catalogue is published separately, so truncation never hides what was chosen.
+    let reused = if (seq.any(media, { r => r.text("id") == "overall" })) { data.at("overall_reused_for").to_owned() } else { json.Json.Null }
+    let catalogue = json.obj([
+        ("analysis_revision", data.at("analysis_revision").to_owned()),
+        ("manifest_id", data.at("manifest_id").to_owned()),
+        ("baseline_sha256", data.at("baseline_sha256").to_owned()),
+        ("media", .Arr(media.clone())),
+        ("omitted", .Arr(omitted.clone())),
+        ("overall_reused_for", reused.clone()),
+    ])
+    let catalogue_id = geom_manifest.digest(catalogue)
+    let catalogue_path = inspection.util.join(output_root, "inspection/bundle_${catalogue_id[..16]}.json")
+    checkpoint(job, "catalogue", "running", [])?
+    cache.publish_json(catalogue_path, catalogue)?
+    checkpoint(job, "catalogue", "complete", [catalogue_path.clone()])?
+    let manifest_path = options.show(geom_manifest.sibling(step, geom_manifest.MANIFEST_NAME))
+    let report_path = options.show(path)
+    let command = "agentcad inspect ${shlex.quote(options.show(step))}"
+    if options.layout.configured() { command.push(" --build-dir ${shlex.quote(options.layout.build_root.clone())}") }
+    let provenance = data.at("provenance").to_owned()
+    let filename = if provenance.get("filename") is .Some(value) { geom_base.py_str(value) } else { "" }
+    let long = std.text.char_count(filename) > 80
+    let provenance = provenance
+    provenance.set("filename", .Str({
+        let out = ""
+        let count: u64 = 0
+        for item in filename.chars() {
+            if count == 80 { break }
+            count += 1
+            out.push_scalar(item)
+        }
+        out
+    }))
+    if long { provenance.set("filename_truncated", .Bool(true)) }
+    let all_parts = geom_base.list(data, "parts")
+    let truncated = all_parts.len() > 10 || long
+    let parts = {
+        let rows: Vec<json.Json> = []
+        for p in seq.first_n(all_parts, 10) {
+            let part = p.clone()
+            if part.str_at("name").cloned() is .Some(name) {
+                if std.text.char_count(name) > 80 {
+                    part.set("name_truncated", .Bool(true))
+                    truncated = true
+                }
+                if !name.is_empty() {
+                    part.set("name", .Str({
+                        let out = ""
+                        let count: u64 = 0
+                        for item in name.chars() {
+                            if count == 80 { break }
+                            count += 1
+                            out.push_scalar(item)
+                        }
+                        out
+                    }))
+                }
+            }
+            rows.push(part)
+        }
+        rows
+    }
+    let samples = data.at("samples").to_owned()
+    let failed: u64 = {
+        let count: u64 = 0
+        for r in omitted { if r.text("reason") == "image_failed" { count += 1 } }
+        count
+    }
+    let payload = json.obj([
+        ("command", .Str("inspect")),
+        ("status", .Str("success")),
+        ("analysis_revision", data.at("analysis_revision").to_owned()),
+        ("manifest_id", data.at("manifest_id").to_owned()),
+        ("version", data.at("version").to_owned()),
+        ("baseline_sha256", data.at("baseline_sha256").to_owned()),
+        ("quality", data.at("quality").to_owned()),
+        ("units", .Str("mm")),
+        ("coordinate_frame", .Str("assembly")),
+        ("model", data.at("model").to_owned()),
+        ("counts", data.at("counts").to_owned()),
+        ("recognition", data.at("recognition").to_owned()),
+        ("provenance", provenance),
+        (
+            "inventory",
+            json.obj([
+                ("manifest", .Str(manifest_path)),
+                ("report", .Str(report_path)),
+                ("bundle", .Str(options.show(catalogue_path))),
+                ("parts_total", .Int(all_parts.len().to_i64())),
+                ("retrieve", json.obj([("artifact", .Str("manifest"))])),
+                ("image_root", .Str(options.show(inspection.util.join(output_root, "inspection")))),
+            ]),
+        ),
+        ("parts", .Arr(parts)),
+        ("samples", samples.clone()),
+        (
+            "sample_totals",
+            json.obj([
+                ("parts", .Int(geom_base.list(samples, "parts").len().to_i64())),
+                ("features", .Int(geom_base.list(samples, "features").len().to_i64())),
+            ]),
+        ),
+        ("media", .Arr(shown)),
+        ("media_path_basis", .Str("inventory.image_root")),
+        (
+            "media_summary",
+            json.obj([
+                ("prepared", .Int(media.len().to_i64())),
+                ("returned", .Int(media.len().to_i64())),
+                ("omitted", .Int(omitted.len().to_i64())),
+                ("failed", .Int(failed.to_i64())),
+                ("reused_overall_for", reused),
+                ("state", .Str(if options.images { "complete" } else { "disabled" })),
+            ]),
+        ),
+        ("next_actions", json.arr(["${command} --id ID --image", "${command} --report --no-images"])),
+        (
+            "budget",
+            json.obj([
+                ("scope", .Str("inspection_report")),
+                ("text_tokens", .Int(options.text_budget)),
+                ("max_images", .Int(allowed)),
+                ("image_size", json.arr([json.Json.Int(1024), .Int(1024)])),
+                ("image_tokens", .Str("unknown")),
+                ("context_window", .Str("unknown")),
+                ("text_estimation", .Str("ceil(compact UTF-8 JSON bytes / 3)")),
+                ("estimated_text_tokens", .Int(0)),
+                ("transport_reserve_tokens", .Int(10)),
+                ("truncated", .Bool(truncated)),
+                ("parts_returned", .Int(0)),
+                ("media_references_returned", .Int(media.len().to_i64())),
+            ]),
+        ),
+    ])
+    payload.update(options.response_extra.clone())
+    let payload = compact_report(payload)?
+    let prepared = json.obj([
+        ("report", .Str(path)),
+        ("bundle", .Str(catalogue_path)),
+        ("media", .Arr(media)),
+        ("omitted", .Arr(omitted)),
+        ("analysis", data),
+    ])
+    (payload, prepared)
+}
+
+/// Removes the last item of a list in `value`. It gives false if there is none.
+pub fn drop_last(mut value: json.Json, key: str) -> bool {
+    let dropped = false
+    value.edit_at(key) { mut list => list.with_items { mut items => dropped = items.try_pop().is_some() } }
+    dropped
+}
+
+/// The same for one group of the samples.
+pub fn drop_last_sample(mut value: json.Json, group: str) -> bool {
+    let dropped = false
+    value.edit_at("samples") { mut samples => dropped = drop_last(mut samples, group) }
+    dropped
+}
+
+/// Records a stage of the job that this report belongs to, if there is one.
+priv fn checkpoint(job: Option<view inspection.jobs.Job>, name: str, status: str, list: [str]) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    if job is .Some(j) { j.checkpoint(name, status, list)? }
+}

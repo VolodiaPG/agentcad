@@ -1,0 +1,45 @@
+// Other programs: the detached service, the browser and the Python package.
+namespace viewer.proc
+
+/// `base64.b64decode(text, validate=True)`.
+pub fn unbase64(encoded: str) -> Option<Vec<u8>> {
+    let body = text.strip_suffix(encoded, "==") ?? text.strip_suffix(encoded, "=") ?? encoded
+    if encoded.len() % 4 != 0 || body.contains("=") { return .None }
+    (try std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient)).ok()
+}
+
+/// `base64.b64encode(data)`.
+pub fn base64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }
+
+/// The words that run `code` with the Python package.
+pub fn python(code: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let words: Vec<str> = match python.interpreter() { .Some(program) => [program], .None => ["/usr/bin/env", "python3"] }
+    words.append_move(python.arguments(code))
+    words
+}
+
+/// `webbrowser.open`: the BROWSER commands first, then the desktop's opener. True if one took the address.
+pub fn open_browser(url: str) -> bool needs { host.C, std.sys.Env } {
+    let commands: Vec<Vec<str>> = []
+    if std.sys.Env.var("BROWSER") is .Some(list) {
+        for entry in std.text.split_views(list, ":") {
+            let words: Vec<str> = [text.trim_matches_by(word, { c => c == '"' || c == '\'' }).to_owned() for word in std.text.words_views(entry)]
+            if words.is_empty() { continue }
+            commands.push(addressed(words, url))
+        }
+    }
+    commands.push(["/usr/bin/open", text.copy(url)])
+    for words in commands {
+        // The browser's own output must not end up in the command's JSON.
+        if host.capture(words, []) is .Ok((status, _)) && status == 0 { return true }
+    }
+    false
+}
+
+/// A `BROWSER` command with the address in place of `%s`, or at its end.
+pub fn addressed(words: [str], url: str) -> Vec<str> {
+    if seq.any(words, { word => word.contains("%s") }) { return [word.replace("%s", url) for word in words] }
+    let out = words.to_vec()
+    out.push(text.copy(url))
+    out
+}

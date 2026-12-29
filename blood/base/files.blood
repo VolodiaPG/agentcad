@@ -1,0 +1,110 @@
+namespace files
+
+/// Metadata of what a path leads to, through links.
+pub fn stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { (try stat(path)).is_ok() }
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { if (try stat(path)) is .Ok(found) { found.kind == .File } else { false } }
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { if (try stat(path)) is .Ok(found) { found.kind == .Dir } else { false } }
+pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(found) { found.kind == .Symlink } else { false } }
+
+/// The bytes of a file.
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+/// The whole text of a file. Bytes that aren't UTF-8 are an error of kind `Invalid`.
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    match text.utf8(data) {
+        .Some(found) => found,
+        .None => fail std.sys.io(.Invalid, text.copy(path)),
+    }
+}
+
+/// Makes or replaces a file. A reader can see it half written: `paths.write_atomic` prevents that.
+pub fn write(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { write_with(path, data, .Truncate, 0o666, false)? }
+
+/// Makes a file that isn't there yet.
+pub fn create_new(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } { write_with(path, data, .CreateNew, mode, true)? }
+
+/// Adds to the end of a file, which it makes if there is none.
+pub fn append(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { write_with(path, data, .Append, 0o666, false)? }
+
+pub fn write_with(path: str, data: [u8], how: std.sys.OpenHow, mode: u32, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+    if sync { std.sys.Fs.sync(fd, .Stable)? }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, 0o777)? }
+
+/// Removes an empty folder.
+pub fn remove_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind != .Dir { fail std.sys.io(.NotDir, text.copy(path)) }
+    std.sys.Fs.remove(path)?
+}
+
+/// Removes a folder and all that is in it.
+pub fn remove_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind != .Dir { fail std.sys.io(.NotDir, text.copy(path)) }
+    std.sys.Fs.remove_tree(path)?
+}
+
+/// Copies a file, or the file that a symbolic link leads to.
+pub fn copy(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.copy_file(std.sys.Fs.resolve(from)?, to)? }
+
+pub fn link(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+}
+
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(folder) if !folder.is_empty() => folder,
+        _ => "/tmp",
+    }
+}
+
+/// The system's number for a failure.
+pub fn code(e: std.sys.IoError) -> Option<i32> {
+    match e.kind {
+        .NotFound => .Some(std.os.ENOENT),
+        .Denied => .Some(std.os.EACCES),
+        .Exists => .Some(std.os.EEXIST),
+        .NotDir => .Some(std.os.ENOTDIR),
+        .IsDir => .Some(std.os.EISDIR),
+        .Other { code } => .Some(code),
+        .NotEmpty => .Some(std.os.ENOTEMPTY),
+        .BrokenPipe => .Some(std.os.EPIPE),
+        .WouldBlock => .Some(std.os.EAGAIN),
+        .NotPermitted => .Some(std.os.EPERM),
+        .TimedOut => .Some(std.os.ETIMEDOUT),
+        .Invalid | .UnexpectedEof => .None,
+    }
+}
+
+/// What a failure says to the user.
+pub fn reason(e: std.sys.IoError) -> str {
+    match code(e) {
+        .Some(number) => "${message(number)} (os error $number)",
+        .None if e.kind == .Invalid => "stream did not contain valid UTF-8",
+        .None => "failed to fill whole buffer",
+    }
+}
+
+/// `strerror`.
+pub fn message(number: i32) -> str { std.os.Errno { code: number }.message() }
+
+/// The first bytes of a file.
+pub fn read_head(path: str, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    while head.len() < count {
+        let at = head.len()
+        if std.sys.Fs.read_at(fd, at, count - at, mut head)? == 0 { break }
+    }
+    head.into_vec()
+}
+
+/// A failure that a C helper reported by its number.
+pub fn failure(number: i32, path: str) -> std.sys.IoError { std.sys.IoError { kind: .Other { code: number }, path: text.copy(path) } }

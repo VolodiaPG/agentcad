@@ -1,0 +1,223 @@
+// The MCP server over standard input and output (mcp/server.py and the parts of the `mcp` package that a client
+// can see). Local tools run one at a time, in the order of their requests. Cloud tools run beside them.
+namespace mcp
+
+priv const CLOSED_LOCAL: [str; 22] = ["render", "deliver_image", "import_cad", "inspect", "run", "run_status", "promote", "changes_list",
+    "changes_show", "changes_compare", "changes_restore", "changes_repair", "viewer", "view", "review_list", "review_show",
+    "review_comment", "review_reply", "review_mark_addressed", "review_resolve", "review_reopen", "feedback"]
+
+/// Writes a message. `output` keeps two messages from mixing, and it holds the requests of cloud tools that have no
+/// response yet.
+priv fn send(output: std.sync.Mutex<Vec<str>>, message: json.Json) needs { std.sys.Stdio } {
+    let line = mcp.wire.line(message)
+    output.with({ mut _running => host.print(line) })
+}
+
+/// Takes a request off the list. False if it was canceled.
+priv fn finish(output: std.sync.Mutex<Vec<str>>, key: str) -> bool {
+    output.with({ mut running => match seq.position(running, { k => k == key }) {
+        .Some(at) => {
+            let _ = running.try_remove(at)
+            true
+        }
+        .None => false
+    } })
+}
+
+priv fn response(id: json.Json, move result: json.Json) -> json.Json { json.obj([("jsonrpc", .Str("2.0")), ("id", id.clone()), ("result", result)]) }
+
+priv fn failure(id: json.Json, code: i64, message: str) -> json.Json { json.obj([("jsonrpc", .Str("2.0")), ("id", id.clone()), ("error", json.obj([("code", .Int(code)), ("message", .Str(text.copy(message)))]))]) }
+
+priv fn invalid(id: json.Json) -> json.Json {
+    json.obj([("jsonrpc", .Str("2.0")), ("id", id.clone()), ("error", json.obj([("code", .Int(-32602)), ("message", .Str("Invalid request parameters")), ("data", .Str(""))]))])
+}
+
+/// What the server logs when a line is not a message.
+priv fn complaint() -> json.Json {
+    let params = json.obj([("level", .Str("error")), ("logger", .Str("mcp.server.exception_handler")), ("data", .Str("Internal Server Error"))])
+    json.obj([("method", .Str("notifications/message")), ("params", params), ("jsonrpc", .Str("2.0"))])
+}
+
+priv fn is_text(value: json.Json) -> bool { value.str().is_some() }
+
+priv fn is_url(value: json.Json) -> bool {
+    let .Some((scheme, _)) = text.split_once(value.str() ?? "", ":") else { return false }
+    text.starts_char(scheme, text.is_ascii_alpha) && !text.any_char(scheme, { c => !(text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.') })
+}
+
+/// Whether the request is one of the protocol's, with parameters of the right shape.
+priv fn known(method: str, params: json.Json) -> bool {
+    let object = params.is_obj()
+    match method {
+        "ping" => true
+        "tools/list" | "resources/list" | "prompts/list" | "resources/templates/list" | "tasks/list" => params.at("cursor").is_null() || is_text(params.at("cursor"))
+        "initialize" => (is_text(params.at("protocolVersion")) || params.int_at("protocolVersion").is_some()) && params.at("capabilities").is_obj()
+            && is_text(params.at("clientInfo").at("name")) && is_text(params.at("clientInfo").at("version"))
+        "tools/call" | "prompts/get" => is_text(params.at("name")) && (params.at("arguments").is_null() || params.at("arguments").is_obj())
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => is_url(params.at("uri"))
+        "logging/setLevel" => text.among(params.text("level"), ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"])
+        "completion/complete" => object && params.at("ref").is_obj() && params.at("argument").is_obj()
+        "tasks/get" | "tasks/result" | "tasks/cancel" => is_text(params.at("taskId"))
+        _ => false
+    }
+}
+
+priv struct Server {
+    data: json.Json,
+    ready: bool,
+    /// Whether the client says that it can show the image viewer.
+    viewer: bool,
+    /// Whether the daemon was started.
+    warmed: bool,
+}
+
+/// A cloud tool to run beside the server: the request's id, the tool and its arguments.
+priv struct Errand {
+    id: json.Json,
+    tool: str,
+    arguments: json.Json,
+}
+
+priv fn Server.call(mut server: Server, id: json.Json, params: json.Json) -> Result<json.Json, Errand> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let name = params.text("name")
+    let given = if params.at("arguments").is_obj() { params.at("arguments").to_owned() } else { json.obj([]) }
+    for key in ["experimental_geometry_search", "experimental_inspect", "experimental_changes"] {
+        if given.get(key) is .Some(v) && v.bool().is_none() { return .Ok(refused(id, "Invalid $name arguments: $key must be a boolean.")) }
+    }
+    let .Some(tool) = seq.find(server.data.at("tools").items(), { t => t.text("name") == name }) else { return .Ok(refused(id, "Unknown tool: $name")) }
+    let cloud_tool = name.starts_with("cloud_")
+    if cloud_tool || text.among(name, CLOSED_LOCAL) {
+        let schema = tool.at("inputSchema").to_owned()
+        schema.set("additionalProperties", .Bool(false))
+        if !mcp.validate.conforms(given, schema) {
+            return .Ok(refused(id, if cloud_tool { "Invalid cloud arguments. Use the tool's declared parameters; local-only options are unavailable." } else { "Invalid $name arguments. Use the tool's declared parameters." }))
+        }
+    }
+    let arguments = match mcp.validate.arguments(name, server.data.at("args").at(name), given) {
+        .Ok(found) => found
+        .Err(message) => return .Ok(refused(id, "Error executing tool ${name}: $message"))
+    }
+    if cloud_tool { return .Err(Errand { id: id.clone(), tool: name.to_owned(), arguments }) }
+    match mcp.tools.call(name, arguments, server.viewer, mut server.warmed) {
+        .Ok(result) => .Ok(response(id, result))
+        .Err(message) => .Ok(refused(id, "Error executing tool ${name}: $message"))
+    }
+}
+
+priv fn refused(id: json.Json, message: str) -> json.Json { response(id, mcp.tools.text_result(message, true)) }
+
+priv fn Server.initialize(mut server: Server, id: json.Json, params: json.Json) -> json.Json {
+    let result = server.data.at("initialize").to_owned()
+    let asked = params.text("protocolVersion")
+    if text.among(asked, ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]) { result.set("protocolVersion", .Str(asked.to_owned())) }
+    let capabilities = params.at("capabilities")
+    let key = "io.modelcontextprotocol/ui"
+    let extension = capabilities.at("extensions").at(key)
+    let ui = if extension.is_null() { capabilities.at("experimental").at(key) } else { extension }
+    let mime = server.data.at("viewer").at("mimeType")
+    server.viewer = seq.any(ui.at("mimeTypes").items(), { m => m == mime })
+    server.ready = true
+    response(id, result)
+}
+
+priv fn Server.resource(server: Server, id: json.Json, params: json.Json) -> json.Json {
+    let uri = params.text("uri").to_owned()
+    // A web address without a path gets one when it is parsed.
+    if text.split_once(uri, "://") is .Some((scheme, rest)) && (scheme == "http" || scheme == "https") && !rest.contains("/") { uri.push("/") }
+    if server.data.at("viewer").text("uri") != uri { return failure(id, 0, "Unknown resource: $uri") }
+    let resource = server.data.at("resources").items()[0]
+    let content = json.obj([("uri", .Str(uri)), ("mimeType", resource.at("mimeType").to_owned()), ("_meta", resource.at("_meta").to_owned()), ("text", .Str(mcp.texts.IMAGE_VIEWER_HTML))])
+    listed(id, "contents", .Arr([content]))
+}
+
+priv fn listed(id: json.Json, key: str, move value: json.Json) -> json.Json { response(id, .Obj([(text.copy(key), value)])) }
+
+/// The answer to a request, or the cloud call that will give it.
+priv fn Server.request(mut server: Server, id: json.Json, method: str, params: json.Json) -> Result<json.Json, Errand> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !known(method, params) { return .Ok(invalid(id)) }
+    if method == "initialize" { return .Ok(server.initialize(id, params)) }
+    if method == "ping" { return .Ok(response(id, json.obj([]))) }
+    if !server.ready { return .Ok(invalid(id)) }
+    if method == "tools/call" { return server.call(id, params) }
+    .Ok(match method {
+        "tools/list" => listed(id, "tools", server.data.at("tools").to_owned())
+        "resources/list" => listed(id, "resources", server.data.at("resources").to_owned())
+        "resources/templates/list" => listed(id, "resourceTemplates", .Arr([]))
+        "prompts/list" => listed(id, "prompts", .Arr([]))
+        "prompts/get" => failure(id, 0, "Unknown prompt: ${params.text("name")}")
+        "resources/read" => server.resource(id, params)
+        _ => failure(id, -32601, "Method not found")
+    })
+}
+
+/// Reads one message. None if it needs no answer.
+priv fn Server.line(mut server: Server, output: std.sync.Mutex<Vec<str>>, line: str) -> Option<Result<json.Json, Errand>> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Ok(message) = json.parse(line) else { return .Some(.Ok(complaint())) }
+    if message.text("jsonrpc") != "2.0" { return .Some(.Ok(complaint())) }
+    let params = message.at("params")
+    let .Some(method) = message.str_at("method") else { return .Some(.Ok(complaint())) }
+    if !params.is_null() && !params.is_obj() { return .Some(.Ok(complaint())) }
+    let id = message.at("id")
+    if id.int().is_some() || id.str().is_some() { return .Some(server.request(id, method, params)) }
+    // Without a usable id, the message is a notification.
+    if method == "notifications/cancelled" && params.some("requestId") is .Some(target) && finish(output, target.dumps()) { return .Some(.Ok(failure(target, 0, "Request cancelled"))) }
+    .None
+}
+
+/// How many cloud tools run at a time.
+priv const ERRANDS: u64 = 16
+
+/// Runs cloud tools, and answers those that were not canceled.
+priv fn do_errands(output: std.sync.Mutex<Vec<str>>, queue: std.sync.Channel<Errand>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let .Some(errand) = (try queue.recv()).ok() else { return }
+        let result = mcp.tools.cloud_call(errand.tool, errand.arguments)
+        if finish(output, errand.id.dumps()) { send(output, response(errand.id, result)) }
+    }
+}
+
+/// Reads requests until standard input ends, and then ends the process.
+pub fn serve() needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let server = Server { data: json.parse(mcp.texts.SERVER_JSON).unwrap_or(.Null), ready: false, viewer: false, warmed: false }
+    let output: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    defer drop_output(move output)
+    let queue: std.sync.Channel<Errand> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move queue)
+    let buffer = std.bytes.Bytes.new()
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..ERRANDS { workers.push_linear(fork { do_errands(output, queue) }) }
+        loop {
+            let .Some(line) = next_line(mut buffer) else { break }
+            match move server.line(output, line) {
+                .None => {}
+                .Some(.Ok(message)) => send(output, message)
+                .Some(.Err(errand)) => {
+                    let key = errand.id.dumps()
+                    output.with({ mut running => running.push(key) })
+                    let _ = queue.send(errand)
+                }
+            }
+        }
+        // Cloud calls that still run are dropped, as in Python.
+        host.leave<()>(0)
+        queue.close()
+        for worker in move workers { std.tasks.Task.join_ok(move worker) }
+    }
+}
+
+priv fn drop_output(move output: std.sync.Mutex<Vec<str>>) { let _ = std.sync.Mutex.into_inner(move output) }
+
+/// The next line of standard input without its end, or None at the end.
+priv fn next_line(mut buffer: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    let seen: u64 = 0
+    loop {
+        while seen < buffer.len() && buffer.byte(seen) != '\n' { seen += 1 }
+        let ended = seen == buffer.len() && ((try std.sys.Stdio.read_in(mut buffer)).ok() ?? 0) == 0
+        if ended && seen == 0 { return .None }
+        if !ended && buffer.byte(seen) != '\n' { continue }
+        let line = text.lossy(buffer.view_range(0, seen))
+        buffer.consume(if ended { seen } else { seen + 1 })
+        return .Some(text.trim_end_matches(line, "\r").to_owned())
+    }
+}

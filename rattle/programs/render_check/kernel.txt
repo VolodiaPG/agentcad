@@ -1,6 +1,0 @@
-kernel.cpp
-step_cache.cpp
-view_image.cpp
-view_text.cpp
-view_scene.cpp
-view_geometry.cpp

@@ -1,0 +1,441 @@
+// server.py's tools: the command line of each, and what is done with the command's response.
+namespace mcp.tools
+
+priv fn field(value: json.Json, key: str, null: json.Json = .Null) -> view json.Json from { value, null } { value.at(key, null) }
+priv fn truthy(value: json.Json, key: str) -> bool { value.at(key).truthy() }
+priv fn off(value: json.Json, key: str) -> bool { seq.is(value.bool_at(key), false) }
+priv fn given(value: json.Json, key: str) -> bool { !value.at(key).is_null() }
+priv fn word(value: json.Json, key: str) -> str { value.str_at(key).cloned() ?? "" }
+
+priv fn own_path() -> Option<str> needs { std.sys.Fs, std.sys.Process } { if (try std.sys.Process.self_path()) is .Ok(here) { .Some(paths.resolve(here)) } else { .None } }
+
+/// The native agentcad that runs the commands: AGENTCAD_CLI, the one beside this program, or the build folder's.
+priv fn program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if cloud.python.env_set("AGENTCAD_CLI") is .Some(path) { return path }
+    let .Some(here) = own_path() else { return "agentcad" }
+    let beside = paths.beside(here, "agentcad")
+    if files.exists(beside) { beside } else { paths.join(paths.parent(paths.parent(here) ?? "") ?? "", "agentcad/agentcad") }
+}
+
+/// `os.chdir(cwd)` would fail: the message of its OSError.
+priv fn entered(cwd: str) -> Result<(), str> needs { std.sys.Fs } {
+    let number = match (try files.stat(cwd)) {
+        .Ok(found) => {
+            if found.kind == .Dir { return .Ok(()) }
+            20
+        }
+        .Err(e) => files.code(e) ?? 2
+    }
+    let number: i32 = if number == 20 || number == 13 || number == 62 || number == 63 { number } else { 2 }
+    .Err("[Errno $number] ${files.message(number)}: ${cloud.python.repr_str(cwd)}")
+}
+
+/// A program with its arguments.
+priv fn started(move program: Vec<str>, arguments: [str]) -> Vec<str> {
+    seq.append(mut program, arguments)
+    program
+}
+
+/// Starts the daemon once, so that the CAD library is loaded by the time a script has to run. One that runs already
+/// is kept. Like the daemon that `agentcad run` starts, it stays until `agentcad daemon stop`. This doesn't go through
+/// `agentcad daemon start`, which would leave a line in the project's log.
+priv fn warm_up(mut warmed: bool) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if warmed || cloud.python.env_set("AGENTCAD_DAEMON").is_some() { return }
+    warmed = true
+    let .Some(interpreter) = python.interpreter() else { return }
+    // Without it, a script only takes longer.
+    let _ = host.spawn_detached(started([interpreter], python.arguments("from agentcad.daemon import start_daemon; start_daemon()")), "/", "/dev/null")
+}
+
+priv fn execute(words: [str], cwd: str, input: str) -> Result<(i64, str, str), str> needs { host.C } {
+    if seq.any(words, { w => w.contains("\0") }) { return .Err("embedded null byte") }
+    match host.run(words, cwd, text.bytes(input)) {
+        .Ok(ran) => .Ok((ran.status.to_i64(), text.lossy(ran.out), text.lossy(ran.errors)))
+        .Err(number) => .Err("cannot start ${words[0]}: ${files.message(number)}")
+    }
+}
+
+/// `_invoke`: runs one command and reads its response.
+priv fn invoke(a: json.Json, move words: Vec<str>, input: str, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cwd = word(a, "cwd")
+    if !cwd.is_empty() { entered(cwd)? }
+    // Reading the documentation says nothing about a script to come.
+    if words[0] != "docs" { warm_up(mut warmed) }
+    let (status, out, errors) = execute(started([program()], words), cwd, input)?
+    if json.parse(out) is .Ok(result) && result.is_obj() {
+        let result = result
+        // Scripts run in the CLI's warm process. Python's server is such a process itself, and doesn't mention one.
+        let _ = result.remove("via")
+        result.set("_exit_code", .Int(status))
+        return .Ok(result)
+    }
+    let message = out.trim_view().to_owned()
+    if message.is_empty() { message = errors.trim_view().to_owned() }
+    if message.is_empty() { message = "No output" }
+    .Ok(json.obj([("status", .Str("error")), ("message", .Str(message)), ("exit_code", .Int(status)), ("_exit_code", .Int(status))]))
+}
+
+/// The answer of a tool: the protocol's `CallToolResult`.
+pub fn text_result(shown: str, is_error: bool) -> json.Json {
+    json.obj([("content", .Arr([json.obj([("type", .Str("text")), ("text", .Str(text.copy(shown)))])])), ("isError", .Bool(is_error))])
+}
+
+priv fn plain(result: json.Json) -> json.Json { text_result(mcp.wire.pretty(result), false) }
+
+priv fn helper(tool: str, a: json.Json, result: json.Json, ui: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let request = json.obj([("tool", .Str(text.copy(tool))), ("arguments", a.clone()), ("result", result.clone()), ("ui", .Bool(ui))])
+    let (_, out, errors) = execute(started([python.interpreter() ?? "python3"], python.arguments(mcp.texts.HELPER_PY)), "", request.dumps())?
+    match json.parse(last_line(out)) {
+        .Ok(value) => .Ok(value)
+        .Err(_) => .Err("The Python helper failed: ${last_line(errors)}")
+    }
+}
+
+priv fn last_line(shown: str) -> str { (text.last_part(shown.trim_view(), "\n") ?? "").to_owned() }
+
+/// `image_reference`, for the views that `render` writes. Anything unusual is left to Python.
+priv fn image_reference(source: str) -> Option<json.Json> needs { std.sys.Fs } {
+    if !source.lower().ends_with(".png") || text.is(paths.name(paths.parent(source) ?? ""), "inspection") { return .None }
+    let info = (try std.sys.Fs.stat(source)).ok()?
+    if info.kind != .File || info.len < 8 || info.len > 128 * 1024 * 1024 { return .None }
+    let data = (try files.read(source)).ok()?
+    if !seq.starts_with(data, inspection.png.PNG_START) { return .None }
+    .Some(json.obj([("source_path", .Str(text.copy(source))), ("sha256", .Str(sha256.hex(data))), ("mime_type", .Str("image/png")), ("total_bytes", .Int(data.len().to_i64()))]))
+}
+
+/// `str(Path(os.path.abspath(Path(cwd) / file)))`.
+priv fn absolute_under(cwd: str, file: str) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    for part in std.text.split(paths.join(paths.join(paths.cwd(), cwd), file), "/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = try parts.pop() } else { parts.push(part.clone()) }
+    }
+    "/${text.join(parts, "/")}"
+}
+
+/// Whether `_with_images` has work beyond putting the response in a text block.
+priv fn needs_python(result: json.Json, media: json.Json) -> bool {
+    let delivery = field(result, "delivery")
+    media.truthy() || text.is(delivery.str_at("scope"), "complete_response") || text.among(delivery.str_at("status") ?? "", ["snapshot_unavailable", "resource_limit"])
+}
+
+/// A command line in the making. An option takes its name from the argument that it carries: `wait_timeout` gives
+/// `--wait-timeout`.
+priv struct Line { words: Vec<str> }
+
+priv fn dashed(key: str) -> str { "--${key.replace("_", "-")}" }
+
+/// Each of `keys` that is true, as a flag.
+priv fn Line.flags(mut line: Line, a: json.Json, keys: [str]) { for key in keys { if truthy(a, key) { line.words.push(dashed(key)) } } }
+
+/// Each of `keys` that is false, as `--no-...`.
+priv fn Line.without(mut line: Line, a: json.Json, keys: [str]) { for key in keys { if off(a, key) { line.words.push("--no-${key.replace("_", "-")}") } } }
+
+/// `if value is not None: args.extend([name, str(value)])`.
+priv fn Line.option(mut line: Line, name: str, value: json.Json) {
+    if value.is_null() { return }
+    line.words.push(text.copy(name))
+    line.words.push(cloud.python.str_of(value))
+}
+priv fn Line.options(mut line: Line, a: json.Json, keys: [str]) { for key in keys { line.option(dashed(key), field(a, key)) } }
+
+/// `if value: ...`.
+priv fn Line.filled(mut line: Line, a: json.Json, keys: [str]) { for key in keys { if truthy(a, key) { line.option(dashed(key), field(a, key)) } } }
+
+/// The option, unless it has its usual value.
+priv fn Line.unusual(mut line: Line, a: json.Json, key: str, usual: i64) { if !seq.is(a.int_at(key), usual) { line.option(dashed(key), field(a, key)) } }
+
+priv fn Line.json(mut line: Line, name: str, value: json.Json) { if !value.is_null() { seq.append(mut line.words, [text.copy(name), value.dumps()]) } }
+
+/// An argument without a name, if it is there.
+priv fn Line.operand(mut line: Line, a: json.Json, key: str) { if given(a, key) { line.words.push(word(a, key)) } }
+
+priv fn Line.delivery(mut line: Line, a: json.Json) {
+    line.options(a, ["context_window", "response_budget", "response_text_budget", "image_budget"])
+    let profile = field(a, "vision_profile")
+    if profile.is_obj() { line.json("--vision-profile", profile) } else { line.option("--vision-profile", profile) }
+}
+
+priv fn refusal(command: str, code: i64, reason: str, message: str) -> json.Json {
+    let result = json.obj([("command", .Str(text.copy(command))), ("status", .Str("error"))])
+    result.set("_exit_code", .Int(code))
+    if !reason.is_empty() { result.set("reason", .Str(text.copy(reason))) }
+    result.set("message", .Str(text.copy(message)))
+    result
+}
+
+/// `_build_args` appends the build root at the end.
+priv fn run(a: json.Json, move line: Line, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    line.options(a, ["build_dir"])
+    invoke(a, line.words, "", mut warmed)
+}
+
+/// Runs one local tool with validated arguments `a`. An Err is the message of the exception that Python raises.
+pub fn call(tool: str, a: json.Json, ui: bool, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match tool {
+        "deliver_image" => return helper(tool, a, .Null, ui)
+        "feedback" => return feedback(a, mut warmed)
+        "import_cad" => return import_cad(a, ui, mut warmed)
+        "render" => return render(a, ui, mut warmed)
+        "inspect" => return inspect(a, ui, mut warmed)
+        _ => {}
+    }
+    if text.strip_prefix(tool, "review_").cloned() is .Some(action) { return review(action, a, mut warmed) }
+    let line = Line { words: command(tool, a) }
+    match tool {
+        "run" => {
+            line.flags(a, ["experimental_changes", "experimental_inspect"])
+            line.option("--label", field(a, "output"))
+            line.filled(a, ["render", "export"])
+            for key in ["preview", "diff", "view"] { if !truthy(a, key) { line.words.push("--no-$key") } }
+            line.filled(a, ["params"])
+            line.flags(a, ["dry_run"])
+            if truthy(a, "checks_file") { line.option("--checks", field(a, "checks_file")) }
+            line.flags(a, ["defer_checks", "stage"])
+            line.options(a, ["idempotency_key"])
+        }
+        "run_status" => line.flags(a, ["experimental_changes", "experimental_inspect"])
+        "measure" => {
+            line.flags(a, ["features", "cylinders_only"])
+            line.options(a, ["diameter"])
+            if !seq.is(a.num_at("tolerance"), 0.5) { line.options(a, ["tolerance"]) }
+            line.filled(a, ["axis"])
+            line.options(a, ["limit"])
+            line.flags(a, ["no_limit"])
+        }
+        "check_spec" => {
+            line.flags(a, ["experimental_changes"])
+            line.operand(a, "spec_file")
+            line.flags(a, ["complete"])
+        }
+        "promote" => {
+            line.flags(a, ["experimental_changes"])
+            line.operand(a, "revision")
+            line.options(a, ["idempotency_key", "target"])
+            line.flags(a, ["status"])
+        }
+        "changes_list" => {
+            line.options(a, ["limit"])
+            line.flags(a, ["experimental_changes"])
+            line.options(a, ["before"])
+        }
+        "changes_restore" | "changes_repair" => {
+            let repair = tool == "changes_repair"
+            line.flags(a, ["experimental_changes"])
+            line.operand(a, "revision")
+            if repair { line.operand(a, "source") }
+            line.options(a, ["idempotency_key", "label"])
+            if repair { line.options(a, ["params"]) }
+            line.flags(a, ["status"])
+        }
+        "docs" => {
+            if truthy(a, "section") { line.operand(a, "section") }
+            line.filled(a, ["runtime"])
+        }
+        "context" | "changes_show" | "changes_compare" => line.flags(a, ["experimental_changes"])
+        "recover" => line.flags(a, ["experimental_changes", "make_current"])
+        "viewer" => {
+            line.flags(a, ["experimental_changes"])
+            line.options(a, ["revision"])
+            line.json("--config-json", field(a, "config"))
+            line.flags(a, ["reset_config"])
+            if !truthy(a, "open_browser") { line.words.push("--no-open") }
+        }
+        "view" => {
+            line.flags(a, ["experimental_changes"])
+            line.operand(a, "file_b")
+            line.flags(a, ["overlay", "measure"])
+            line.option("--spec", field(a, "spec_file"))
+            line.flags(a, ["validation"])
+            line.json("--config-json", field(a, "config"))
+            if !truthy(a, "open_browser") { line.words.push("--no-open") }
+        }
+        "export" | "diff" => {}
+        _ => return .Err("Unknown tool: ${text.copy(tool)}")
+    }
+    .Ok(plain(run(a, line, mut warmed)?))
+}
+
+/// The command of a tool and the arguments that it always has.
+priv fn command(tool: str, a: json.Json) -> Vec<str> {
+    match tool {
+        "run" => ["run", word(a, "script")]
+        "run_status" => ["run", "--idempotency-key", word(a, "idempotency_key"), "--status"]
+        "export" => ["export", word(a, "step_file"), "--format", word(a, "formats")]
+        "measure" | "view" => [text.copy(tool), word(a, "file")]
+        "check_spec" => ["check-spec", word(a, "file")]
+        "changes_list" => ["changes", "list"]
+        "changes_show" => ["changes", "show", word(a, "revision")]
+        "changes_compare" => ["changes", "compare", word(a, "baseline"), word(a, "revision")]
+        "changes_restore" => ["changes", "restore"]
+        "changes_repair" => ["changes", "repair"]
+        "recover" => ["recover", word(a, "version_dir")]
+        "diff" => ["diff", word(a, "ref1"), word(a, "ref2")]
+        "viewer" => ["viewer", word(a, "action")]
+        _ => [text.copy(tool)]
+    }
+}
+
+priv fn feedback(a: json.Json, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let reviewed = given(a, "reviewed_payload")
+    if reviewed && (given(a, "message") || given(a, "report")) { return .Ok(plain(refusal("feedback", 2, "", "Supply reviewed_payload alone with send=True."))) }
+    let line = Line { words: ["feedback"] }
+    line.options(a, ["max_entries"])
+    line.flags(a, ["local_only", "send", "diagnostics"])
+    line.options(a, ["build_dir"])
+    let input = ""
+    if reviewed {
+        seq.append(mut line.words, ["--send-diagnostics", "-"])
+        input = field(a, "reviewed_payload").dumps()
+    }
+    if given(a, "report") {
+        seq.append(mut line.words, ["--file", "-"])
+        input = word(a, "report")
+    }
+    if given(a, "message") { seq.append(mut line.words, ["--", word(a, "message")]) }
+    .Ok(plain(invoke(a, line.words, input, mut warmed)?))
+}
+
+priv fn import_cad(a: json.Json, ui: bool, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let line = Line { words: ["import", word(a, "file")] }
+    line.flags(a, ["experimental_changes", "experimental_inspect"])
+    if seq.is(a.bool_at("report"), true) { line.words.push("--report") }
+    if seq.is(a.bool_at("report_images"), true) { line.words.push("--inspection-image") }
+    line.flags(a, ["full_response"])
+    line.options(a, ["idempotency_key", "label"])
+    if truthy(a, "initialize") { line.words.push("--init") }
+    line.options(a, ["runtime", "validation_profile"])
+    line.without(a, ["view", "diff", "report"])
+    if off(a, "report_images") { line.words.push("--no-inspection-image") }
+    line.unusual(a, "max_images", 9)
+    line.unusual(a, "text_budget", 2000)
+    line.option("--checks", field(a, "checks_file"))
+    line.flags(a, ["defer_checks", "stage", "inspection_background"])
+    line.options(a, ["inspection_wait_timeout"])
+    line.delivery(a)
+    let result = run(a, line, mut warmed)?
+    if needs_python(result, field(result, "inspection").at("media")) { helper("import_cad", a, result, ui) } else { .Ok(plain(result)) }
+}
+
+priv fn render(a: json.Json, ui: bool, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let line = Line { words: ["render", word(a, "step_file"), "--view", word(a, "view")] }
+    line.options(a, ["highlight", "section"])
+    line.flags(a, ["section_flip"])
+    line.options(a, ["zoom"])
+    line.filled(a, ["name", "focus"])
+    line.flags(a, ["no_fit"])
+    let result = run(a, line, mut warmed)?
+    let drawn = text.is(result.str_at("status"), "success") && truthy(result, "renders")
+    if ui || (drawn && given(a, "delivery_dir")) { return helper("render", a, result, ui) }
+    if drawn {
+        let references: Vec<json.Json> = []
+        for (name, path) in field(result, "renders").entries() {
+            let .Some(reference) = image_reference(absolute_under(word(a, "cwd"), path.str() ?? "")) else { return helper("render", a, result, ui) }
+            reference.set("view", .Str(name.clone()))
+            references.push(reference)
+        }
+        result.set("image_artifacts", .Arr(references))
+    }
+    .Ok(plain(result))
+}
+
+priv fn inspect(a: json.Json, ui: bool, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let report = truthy(a, "report")
+    if given(a, "delivery_dir") && (!truthy(a, "image") || report || given(a, "artifact") || given(a, "job_id") || truthy(a, "background") || given(a, "response_snapshot")) {
+        let message = "delivery_dir requires a direct image=True request. Deliver saved report/job/artifact PNGs with deliver_image and their SHA-256."
+        return .Ok(plain(refusal("inspect", 1, "invalid_workspace_delivery_mode", message)))
+    }
+    let line = Line { words: ["inspect", word(a, "file")] }
+    line.flags(a, ["experimental_geometry_search"])
+    line.json("--query", field(a, "query"))
+    line.options(a, ["search_snapshot", "cursor", "search_id"])
+    line.unusual(a, "page_size", 10)
+    line.unusual(a, "search_images", 10)
+    line.flags(a, ["experimental_inspect"])
+    line.options(a, ["artifact"])
+    line.filled(a, ["artifact_offset"])
+    line.unusual(a, "artifact_bytes", 3072)
+    line.options(a, ["artifact_sha256", "artifact_expires_at"])
+    line.flags(a, ["full_response", "report", "background"])
+    line.options(a, ["wait_timeout"])
+    line.option("--job", field(a, "job_id"))
+    line.options(a, ["job_action", "response_snapshot"])
+    if !truthy(a, "report_images") { line.words.push("--no-images") }
+    if report { line.options(a, ["max_images", "text_budget"]) } else {
+        line.unusual(a, "max_images", 9)
+        line.unusual(a, "text_budget", 2000)
+    }
+    line.option("--id", field(a, "entity_id"))
+    line.flags(a, ["image", "isolate", "ids", "summary", "cavity"])
+    line.options(a, ["limit"])
+    line.flags(a, ["no_limit"])
+    line.delivery(a)
+    let result = run(a, line, mut warmed)?
+    let image_made = text.is(field(result, "image").str_at("status"), "success")
+    let media = if text.is(result.str_at("operation"), "geometry_search") { field(result, "media").to_owned() } else if !report { json.Json.Null }
+        else if result.get("inspection") is .Some(found) { field(found, "media").to_owned() } else { field(result, "media").to_owned() }
+    let mapped = result.has("region_map")
+    if ui || needs_python(result, media) || (image_made && (truthy(a, "image") || mapped)) { return helper("inspect", a, result, ui) }
+    if !mapped && text.is(field(result, "delivery").str_at("scope"), "geometry_search") {
+        let answer = text_result(result.dumps(), false)
+        let flagged = answer.remove("isError") ?? json.Json.Bool(false)
+        answer.set("structuredContent", mcp.wire.without_nulls(result))
+        answer.set("isError", flagged)
+        return .Ok(answer)
+    }
+    .Ok(plain(result))
+}
+
+/// A point as the command line takes it, or None if the list isn't three numbers.
+priv fn point(value: json.Json) -> Option<str> {
+    if value is .Str(shown) { return .Some(shown.clone()) }
+    if value.items().len() != 3 || !seq.all(value.items(), { v => v.num().is_some() }) { return .None }
+    .Some(text.join([cloud.python.repr(v) for v in value.items()], ","))
+}
+
+priv fn review(action: str, a: json.Json, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let line = Line { words: ["review"] }
+    if given(a, "build_dir") { seq.append(mut line.words, ["--build-dir", word(a, "build_dir")]) }
+    line.words.push(action.replace("_", "-"))
+    if action != "list" && action != "comment" { line.words.push(word(a, "comment_id")) }
+    match action {
+        "list" => line.options(a, ["status"])
+        "show" => {}
+        "comment" => {
+            seq.append(mut line.words, ["--message", word(a, "message"), "--part", word(a, "part_id"), "--scope", word(a, "scope"), "--version", word(a, "version")])
+            if given(a, "point_mm") {
+                let .Some(at) = point(field(a, "point_mm")) else {
+                    let message = "point_mm must be a [x, y, z] list of 3 finite numbers or an 'X,Y,Z' string."
+                    return .Ok(plain(json.obj([("command", .Str("review")), ("status", .Str("error")), ("message", .Str(message)), ("_exit_code", .Int(1))])))
+                }
+                line.words.push("--point-mm=$at")
+            }
+        }
+        "reply" => {
+            seq.append(mut line.words, ["--message", word(a, "message")])
+            line.options(a, ["version"])
+        }
+        "mark_addressed" => {
+            seq.append(mut line.words, ["--version", word(a, "version")])
+            line.options(a, ["message"])
+        }
+        "resolve" => line.options(a, ["message", "version"])
+        "reopen" => line.options(a, ["message"])
+        _ => return .Err("Unknown tool: review_${text.copy(action)}")
+    }
+    .Ok(plain(invoke(a, line.words, "", mut warmed)?))
+}
+
+/// The cloud tools run in the server's own process, through the same client as the CLI.
+pub fn cloud_call(tool: str, a: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let operation = if tool == "cloud_import" { "import_step" } else { (text.strip_prefix(tool, "cloud_") ?? tool).to_owned() }
+    let args = a.clone()
+    if text.among(operation, ["run", "import_step", "check_spec", "download", "stage", "change_download"]) {
+        let given = word(a, "cwd")
+        args.set("cwd", .Str(paths.resolve(if given.is_empty() { paths.cwd() } else { cloud.account.expand(given) })))
+    }
+    let result = cloud.client.cloud_call(operation, "local_mcp", args)
+    let failed = text.among(result.str_at("status") ?? "", ["error", "failed"])
+    result.set("_exit_code", .Int(if failed { 1 } else { 0 }))
+    plain(result)
+}

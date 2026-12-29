@@ -1,0 +1,276 @@
+// `approximate_compare_solid_volumes`: occupied volumes sampled on a common voxel grid.
+namespace compare.voxels
+
+priv const AXIS_CELLS: f64 = 96.0
+
+priv const MAX_CELLS: i64 = 250000
+
+priv const NEIGHBOURS: [[i64; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]]
+
+pub fn unavailable(code: str, message: str) -> compare.Comparison {
+    compare.Comparison {
+        data: json.obj([
+            ("method", .Str("approximate_voxel_volume")),
+            ("status", .Str("unavailable")),
+            ("reason", json.obj([("code", .Str(text.copy(code))), ("message", .Str(text.copy(message)))])),
+        ]),
+        shared: .None,
+        reference_only: .None,
+        candidate_only: .None,
+    }
+}
+
+priv struct Grid {
+    origin: [f64; 3],
+    cells: [i64; 3],
+    resolution: f64,
+}
+
+priv fn Grid.index(grid: Grid, at: [i64; 3]) -> u64 { ((at[2] * grid.cells[1] + at[1]) * grid.cells[0] + at[0]).to_u64() }
+
+priv fn Grid.at(grid: Grid, index: u64) -> [i64; 3] {
+    let i = index.to_i64()
+    [i % grid.cells[0], i / grid.cells[0] % grid.cells[1], i / (grid.cells[0] * grid.cells[1])]
+}
+
+priv fn Grid.holds(grid: Grid, cells: [u8], area: voxels.Region, at: [i64; 3]) -> bool {
+    {
+        let whole = true
+        for i in (0..3) {
+            if !(at[i] >= 0 && at[i] < grid.cells[i]) {
+                whole = false
+                break
+            }
+        }
+        whole
+    } && area.has(cells[grid.index(at)])
+}
+
+/// `_voxel_grid`
+priv fn grid(reference: geom_base.Shape, candidate: geom_base.Shape, resolution: Option<f64>) -> Result<Grid, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = kernel.call("compare_box", json.obj([("shapes", json.arr([reference.at0, candidate.at0]))]))?
+    let bounds: Vec<f64> = [found for v in geom_base.list(answer, "bounds") if v.num() is .Some(found)]
+    if bounds.len() != 6 { return .Err("The comparison inputs have no finite bounding box.") }
+    if (!seq.all(bounds, { v => v.is_finite() })) { return .Err("The comparison inputs have a non-finite bounding box.") }
+    let spans: [f64; 3] = [bounds[3] - bounds[0], bounds[4] - bounds[1], bounds[5] - bounds[2]]
+    let longest = spans[0].max(spans[1]).max(spans[2])
+    if longest <= 0.0 { return .Err("The comparison inputs have no positive spatial extent.") }
+    let resolution = resolution ?? longest / AXIS_CELLS
+    if !resolution.is_finite() || resolution <= 0.0 { return .Err("Approximate resolution must be a positive finite number.") }
+    loop {
+        let size: [f64; 3] = [0.0; 3]
+        for i in 0..3 { size[i] = (spans[i] / resolution).ceil().max(1.0) }
+        let total = size[0] * size[1] * size[2]
+        if total <= MAX_CELLS.to_f64() {
+            return .Ok(Grid {
+                origin: [bounds[0], bounds[1], bounds[2]],
+                cells: [size[0].to_i64(), size[1].to_i64(), size[2].to_i64()],
+                resolution,
+            })
+        }
+        resolution *= (total / MAX_CELLS.to_f64()).pow(1.0 / 3.0).max(1.001)
+    }
+}
+
+/// `_merge_grid_cells`: unit cells into rectangles (u_min, v_min, u_max, v_max). The cells are (v, u), in order.
+priv fn merge(cells: [(i64, i64)]) -> Vec<[i64; 4]> {
+    let left: Set<(i64, i64)> = Set.new()
+    for cell in cells { left.insert(cell) }
+    let rectangles: Vec<[i64; 4]> = []
+    for (v, u) in cells {
+        if !left.contains((v, u)) { continue }
+        let right = u + 1
+        while left.contains((v, right)) { right += 1 }
+        let top = v + 1
+        while has_row(left, top, u, right) { top += 1 }
+        for y in v..top { for x in u..right { let _ = left.remove((y, x)) } }
+        rectangles.push([u, v, right, top])
+    }
+    rectangles
+}
+
+/// `_rectangle_corners`, in cell units.
+priv fn corners(face: u64, plane: i64, rectangle: [i64; 4]) -> [[i64; 3]; 4] {
+    let (u0, v0, u1, v1) = (rectangle[0], rectangle[1], rectangle[2], rectangle[3])
+    match face {
+        0 => [[plane, u0, v0], [plane, u0, v1], [plane, u1, v1], [plane, u1, v0]]
+        1 => [[plane, u0, v0], [plane, u1, v0], [plane, u1, v1], [plane, u0, v1]]
+        2 => [[u0, plane, v0], [u1, plane, v0], [u1, plane, v1], [u0, plane, v1]]
+        3 => [[u0, plane, v0], [u0, plane, v1], [u1, plane, v1], [u1, plane, v0]]
+        4 => [[u0, v0, plane], [u0, v1, plane], [u1, v1, plane], [u1, v0, plane]]
+        _ => [[u0, v0, plane], [u1, v0, plane], [u1, v1, plane], [u0, v1, plane]]
+    }
+}
+
+/// `_voxel_surface_shape`
+priv fn surface(grid: Grid, cells: [u8], area: voxels.Region) -> Result<Option<geom_base.Shape>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // Each side and plane with its open cells. The loop below finds them in their order.
+    let exposed: Map<(u64, i64), Vec<(i64, i64)>> = Map.new()
+    for index in 0..cells.len() {
+        if !area.has(cells[index]) { continue }
+        let at = grid.at(index)
+        for face in 0..NEIGHBOURS.len() {
+            if grid.holds(cells, area, [at[0] + NEIGHBOURS[face][0], at[1] + NEIGHBOURS[face][1], at[2] + NEIGHBOURS[face][2]]) { continue }
+            let axis = face / 2
+            let plane = at[axis] + (face % 2).to_i64()
+            let (u, v) = match axis { 0 => (at[1], at[2]), 1 => (at[0], at[2]), _ => (at[0], at[1]) }
+            exposed.push_entry((face, plane), (v, u))
+        }
+    }
+    if exposed.is_empty() { return .Ok(.None) }
+    let quads: Vec<json.Json> = []
+    let planes = exposed.into_entries()
+    planes.sort_by { a, b => a.0.0.cmp(b.0.0).then(a.0.1.cmp(b.0.1)) }
+    for open in planes {
+        for rectangle in merge(open.1) {
+            for corner in corners(open.0.0, open.0.1, rectangle) {
+                for i in 0..3 { quads.push(.Float(grid.origin[i] + corner[i].to_f64() * grid.resolution)) }
+            }
+        }
+    }
+    let answer = kernel.call("compare_faces", json.obj([("quads", .Arr(quads))]))?
+    .Ok(.Some(geom_base.Shape { at0: (answer.int_at("shape") ?? 0) }))
+}
+
+priv fn solid_count(shape: geom_base.Shape) -> Result<u64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok(geom_base.list(geom_base.ask("compare_solids", shape, [])?, "solids").len()) }
+
+priv fn sample(reference: geom_base.Shape, candidate: geom_base.Shape, resolution: Option<f64>) -> Result<(Grid, Vec<u8>, bool), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let grid = grid(reference, candidate, resolution)?
+    let (a, b) = (solid_count(reference)?, solid_count(candidate)?)
+    if a == 0 || b == 0 { return .Err("Both inputs must contain at least one closed solid.") }
+    let answer = kernel.call("compare_voxels", json.obj([
+        ("reference", .Int(reference.at0)),
+        ("candidate", .Int(candidate.at0)),
+        ("origin", json.arr(grid.origin)),
+        ("dimensions", json.arr(grid.cells)),
+        ("resolution", .Float(grid.resolution)),
+    ]))?
+    let cells: Vec<u8> = [b - '0' for b in text.bytes(answer.str_at("cells") ?? "")]
+    .Ok((grid, cells, a > 1 || b > 1))
+}
+
+priv fn failed(why: str) -> compare.Comparison {
+    let found = unavailable("approximate_comparison_failed", "Could not sample approximate 3D occupancy: ${why}")
+    found.data = json.obj([
+        ("method", .Str("approximate_voxel_volume")),
+        ("alignment", json.obj([("mode", .Str("source_frame")), ("transform_applied", .Bool(false))])),
+        ("units", json.obj([("length", .Str("mm")), ("volume", .Str("mm^3"))])),
+        ("tolerance", json.obj([("linear", .Float(1.0e-7)), ("unit", .Str("mm"))])),
+        ("status", .Str("unavailable")),
+        ("reason", found.data.at("reason").to_owned()),
+    ])
+    found
+}
+
+pub fn compare(reference: geom_base.Shape, candidate: geom_base.Shape, resolution: Option<f64>) -> Result<compare.Comparison, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (grid, cells, compound) = match sample(reference, candidate, resolution) {
+        .Ok(found) => found
+        .Err(why) => return .Ok(failed(why))
+    }
+    let .Some(occupied) = voxels.Grid.new(cells.clone(), grid.cells[0].to_u64(), grid.cells[1].to_u64(), grid.cells[2].to_u64()) else { return .Ok(failed("The kernel returned no classification.")) }
+    let regions: [(str, voxels.Region); 6] = [
+        ("reference", voxels.Region.Reference),
+        ("candidate", voxels.Region.Candidate),
+        ("shared", voxels.Region.Shared),
+        ("reference_only", voxels.Region.ReferenceOnly),
+        ("candidate_only", voxels.Region.CandidateOnly),
+        ("union", voxels.Region.Union),
+    ]
+    let counts: Vec<u64> = [occupied.count(row.1) for row in regions]
+    let missing: Vec<str> = [regions[i].0.clone() for i in 0..2 if counts[i] == 0]
+    let rounded_resolution = pyfmt.round(grid.resolution, 6)
+    if !missing.is_empty() {
+        let found = unavailable(
+            "approximate_resolution_insufficient",
+            "The voxel grid sampled no occupied cells for the ${text.join(missing, " and ")} input.",
+        )
+        found.data.set("resolution_mm", .Float(rounded_resolution))
+        found.data.set("suggestion", .Str("Retry the saved-model diff with a smaller AGENTCAD_APPROX_RESOLUTION_MM value."))
+        return .Ok(found)
+    }
+    let cell = grid.resolution.pow(3.0)
+    let volume: Vec<f64> = [count.to_f64() * cell for count in counts]
+    let boundary: Vec<f64> = [occupied.surface(row.1).to_f64() * cell for row in regions]
+    let (reference_volume, candidate_volume, shared, union) = (volume[0], volume[1], volume[2], volume[5])
+    let classification = if shared == 0.0 { "no_shared_volume" } else if volume[3] == 0.0 && volume[4] == 0.0 { "same_occupied_volume" } else { "partial_shared_volume" }
+    let semantics = json.obj([("measurement", .Str("sampled_voxel_occupancy"))])
+    if compound { semantics.set("compound_members", .Str("Overlapping members are counted once.")) }
+    let data = json.obj([
+        ("method", .Str("approximate_voxel_volume")),
+        ("accuracy", .Str("approximate")),
+        ("status", .Str("success")),
+        ("classification", .Str(classification.clone())),
+        ("alignment", json.obj([("mode", .Str("source_frame")), ("transform_applied", .Bool(false))])),
+        ("units", json.obj([("length", .Str("mm")), ("volume", .Str("mm^3"))])),
+        ("resolution_mm", .Float(rounded_resolution)),
+        (
+            "grid",
+            json.obj([
+                ("dimensions", json.arr(grid.cells)),
+                ("sampled_cells", .Int(cells.len().to_i64())),
+                ("max_sampled_cells", .Int(MAX_CELLS)),
+                ("sampling", .Str("voxel_center_occupancy")),
+                ("surface_tessellation_mm", .Float(pyfmt.round(grid.resolution / 4.0, 6))),
+            ]),
+        ),
+        (
+            "error_estimate",
+            json.obj([
+                ("method", .Str("boundary_voxel_count")),
+                ("unit", .Str("mm^3")),
+                ("absolute_volume", compare_named(regions, [3, 4, 2, 0, 1, 5], boundary)),
+                ("is_strict_bound", .Bool(false)),
+                (
+                    "interpretation",
+                    .Str("These are heuristic absolute errors for the named volume measurements, not additional measured volumes. Zero for an empty sampled region is not proof that sub-resolution features are absent."),
+                ),
+            ]),
+        ),
+        ("volume_semantics", semantics),
+        ("volumes", compare_named(regions, [0, 1, 2, 3, 4, 5], volume)),
+        (
+            "ratios",
+            json.obj([
+                ("volume_iou", compare_ratio(shared, union)),
+                ("reference_coverage", compare_ratio(shared, reference_volume)),
+                ("candidate_coverage", compare_ratio(shared, candidate_volume)),
+            ]),
+        ),
+        (
+            "meaning",
+            json.obj([
+                ("shared", .Str("Approximate volume occupied by both models.")),
+                ("reference_only", .Str("Approximate volume occupied only by the reference.")),
+                ("candidate_only", .Str("Approximate volume occupied only by the candidate.")),
+            ]),
+        ),
+        (
+            "limitations",
+            json.arr([
+                "Volumes come from voxel-center samples, not exact CAD Booleans.",
+                "Input surfaces are tessellated at the reported grid surface tolerance before occupancy classification.",
+                "The error estimate counts boundary voxels and is not a strict bound.",
+                "Features thinner than the reported resolution may be missed.",
+                "Requested resolution is coarsened when needed to keep the grid bounded.",
+                "Models were compared at the positions stored in their files; no alignment was applied.",
+            ]),
+        ),
+    ])
+    .Ok(compare.Comparison {
+        data,
+        shared: surface(grid, cells, voxels.Region.Shared)?,
+        reference_only: surface(grid, cells, voxels.Region.ReferenceOnly)?,
+        candidate_only: surface(grid, cells, voxels.Region.CandidateOnly)?,
+    })
+}
+
+priv fn compare_named(regions: [(str, voxels.Region)], order: [u64], values: [f64]) -> json.Json {
+    .Obj([(regions[i].0.clone(), json.Json.Float(compare.exact.round4(values[i]))) for i in order])
+}
+
+priv fn compare_ratio(part: f64, whole: f64) -> json.Json { .Float(compare.exact.round4(if whole != 0.0 { part / whole } else { 0.0 })) }
+
+priv fn has_row(cells: Set<(i64, i64)>, v: i64, from: i64, to: i64) -> bool {
+    for u in from..to { if !cells.contains((v, u)) { return false } }
+    true
+}

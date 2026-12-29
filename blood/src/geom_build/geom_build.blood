@@ -1,0 +1,234 @@
+// core_build.py: validated metrics and delivery readiness.
+namespace geom_build
+
+/// `delivery_readiness`: every gating layer has to pass, whatever the profile.
+pub fn delivery_readiness(report: json.Json, artifact_sha256: Option<view str>) -> json.Json {
+    let layers = report.get("layers")
+    let required: Vec<str> = [l.0.clone() for l in geom_validation.LAYERS if l.1]
+    if ((if delivery_readiness_layer(layers, "structure") is .Some(s) && s.get("gates") is .Some(g) { g.truthy() } else { false })
+        || text.is(report.str_at("first_failure"), "structure")) { required.push("structure") }
+    let reasons: Vec<str> = []
+    for name in move required {
+        let status: view str = (if delivery_readiness_layer(layers, name) is .Some(l) && l.get("status") is .Some(s) { s.str() } else { Option<view str>.None }) ?? "skipped"
+        if status != "pass" {
+            let suffix: view str = match status { "skipped" => "not_checked", "fail" => "failed", other => other }
+            reasons.push("${name}_${suffix}")
+        }
+    }
+    if reasons.is_empty() && !seq.is(report.bool_at("is_valid"), true) { reasons.push("validation_not_passed") }
+    let result = json.obj([
+        ("ready", .Bool(reasons.is_empty())),
+        ("profile", report.at("profile").to_owned()),
+        ("blocking_reasons", json.arr(reasons)),
+    ])
+    if artifact_sha256 is .Some(sha) { result.set("artifact_sha256", .Str(sha.to_owned())) }
+    result
+}
+
+priv fn delivery_readiness_layer(layers: Option<view json.Json>, name: str) -> Option<view json.Json> { if layers is .Some(l) { l.get(name) } else { .None } }
+
+/// `readiness_message`.
+pub fn readiness_message(readiness: json.Json) -> str {
+    if (if readiness.get("ready") is .Some(r) { r.truthy() } else { false }) {
+        return "The STEP passed every required geometry check. Verify task requirements and review the model before delivery; geometry readiness is not task acceptance."
+    }
+    let labels: Vec<str> = [reason_words(found.to_owned()) for r in geom_base.list(readiness, "blocking_reasons") if r.str() is .Some(found)]
+    "Intermediate artifact; not ready for delivery. Blocking geometry checks: ${text.join(labels, ", ")}. Complete deliverable validation before delivery. Intentional surfaces may remain intermediate; command success does not waive these checks."
+}
+
+priv fn reason_words(reason: str) -> str {
+    for suffix in ["not_checked", "failed", "timeout", "error", "blocked"] {
+        if text.strip_suffix(reason, suffix) is .Some(h) && text.strip_suffix(h, "_") is .Some(head) {
+            let (first, second) = (head.to_owned(), suffix.clone())
+            return "${first.replace("_", " ")} (${second.replace("_", " ")})"
+        }
+    }
+    reason.replace("_", " ")
+}
+
+/// `file_sha256`. The error is `str(OSError)` as far as it matters.
+pub fn file_sha256(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    (try files.read(path)).map { move data => geom_base.sha256(data) }.map_err { move e => "${path}: ${files.reason(e)}" }
+}
+
+/// `file_delivery_readiness`: the report bound to the bytes that were checked.
+pub fn file_delivery_readiness(report: json.Json, path: str) -> Result<json.Json, str> needs { std.sys.Fs } {
+    let sha = file_sha256(path)?
+    .Ok(delivery_readiness(report, .Some(sha)))
+}
+
+/// `apply_validation`: `is_valid`, `validity_errors` and `reliable` from the report.
+pub fn apply_validation(mut metrics: json.Json, report: json.Json) {
+    let layers = report.get("layers")
+    metrics.set("is_valid", report.at("is_valid").to_owned())
+    match (if ((if apply_validation_layer(layers, "brep_check") is .Some(l) { l.get("errors") } else { Option<view json.Json>.None })) is .Some(e) && e.truthy() { Option<view json.Json>.Some(e) } else { Option<view json.Json>.None }) {
+        .Some(errors) => metrics.set("validity_errors", errors.to_owned())
+        .None => {
+            let _ = metrics.remove("validity_errors")
+        }
+    }
+    let solids = (if apply_validation_layer(layers, "structure") is .Some(l) && l.get("solid_count") is .Some(v) { v.int() } else { Option<i64>.None }) ?? 0
+    let open = text.is(if apply_validation_layer(layers, "shell_closure") is .Some(l) { l.str_at("status") } else { .None }, "fail")
+    let fallback = text.is(if metrics.get("volume_measurement") is .Some(m) { m.str_at("status") } else { .None }, "fallback")
+    metrics.set("reliable", .Bool((solids >= 1 && !open && !fallback)))
+}
+
+priv fn apply_validation_layer(layers: Option<view json.Json>, name: str) -> Option<view json.Json> { if layers is .Some(l) { l.get(name) } else { .None } }
+
+/// `validated_metrics`: (metrics, validation report). With `source_path` the file is validated under the worker budget.
+pub fn validated_metrics(shape: geom_base.Shape, profile: str, source_path: Option<view str>) -> Result<(json.Json, json.Json), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let metrics = geom_metrics.compute(shape, false)?
+    let report = match source_path {
+        .Some(path) => {
+            let report = geom_validation.bounded_validate_file(
+                path,
+                profile,
+                .None,
+                geom_validation.EVIDENCE_LIMIT,
+            )?
+            let _ = report.remove("timings")
+            report
+        }
+        .None => {
+            let options = geom_validation.Options.new(profile)
+            options.shape_metrics = .Some(metrics.clone())
+            geom_validation.validate_shape(shape, options)?
+        }
+    }
+    apply_validation(mut metrics, report)
+    .Ok((metrics, report))
+}
+
+/// `validate_delivered_step`: the verdict on the written STEP, with `reload_ms` and `delivered_validation_ms` in `timings`.
+pub fn validate_delivered_step(step_path: str, profile: str, mut timings: json.Json) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let started = std.sys.Clock.now()
+    let report = geom_validation.bounded_validate_file(step_path, profile, .None, geom_validation.EVIDENCE_LIMIT)?
+    let total = pyfmt.round((std.sys.Clock.now() - started).to_f64() / 1.0e9 * 1000.0, 0).to_i64()
+    let worker_ = report.remove("timings") ?? json.obj([])
+    let reload = worker_.get("reload_ms").cloned()
+    if reload is .Some(v) { timings.set("reload_ms", v.clone()) }
+    let loaded = !(match report.str_at("first_failure") { .Some("file_parse") | .Some("kernel_load") => true, _ => false })
+    if worker_.get("delivered_validation_ms") is .Some(v) { timings.set("delivered_validation_ms", v.to_owned()) } else if reload is .Some(v) && loaded is true { timings.set("delivered_validation_ms", .Int(std.num.max((total - (v.int() ?? 0)), 0))) } else if text.is(report.str_at("worker"), "subprocess") { timings.set("delivered_validation_ms", .Int(total)) }
+    .Ok(report)
+}
+
+/// `annotate_input_provenance`: whether a failed result got its failure from a file that the script loaded.
+pub fn annotate_input_provenance(move report: json.Json, loaded_files: [str], profile: str, cwd: Option<view str>) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !seq.is(report.bool_at("is_valid"), false) || loaded_files.is_empty() { return .Ok(report) }
+    let failing = report.str_at("first_failure").cloned()
+    let base_ = if cwd is .Some(c) { c.to_owned() } else { paths.cwd() }
+    let checked: Vec<json.Json> = []
+    let seen: Vec<str> = []
+    for raw in loaded_files {
+        let resolved = paths.resolve(paths.join(base_, raw))
+        let shown = resolved.clone()
+        if text.among(shown, seen) { continue }
+        seen.push(shown.clone())
+        if !files.is_file(resolved) { continue }
+        let input = geom_validation.bounded_validate_file(
+            shown,
+            profile,
+            .None,
+            geom_validation.EVIDENCE_LIMIT,
+        )?
+        checked.push(json.obj([
+            ("path", .Str(raw.clone())),
+            ("is_valid", input.at("is_valid").to_owned()),
+            ("first_failure", input.at("first_failure").to_owned()),
+        ]))
+    }
+    if checked.is_empty() { return .Ok(report) }
+    let inherited = seq.find(checked, { c =>
+        failing.is_some()
+            && c.str_at("first_failure") == (seq.as_view(failing))
+    }).cloned()
+    let layer_text = (failing.clone() ?? "validation").replace("_", " ")
+    report.set("inputs_checked", .Arr(checked.clone()))
+    let message = (report.str_at("message") ?? "").to_owned()
+    match move inherited {
+        .Some(input) => {
+            let path = (input.str_at("path") ?? "").to_owned()
+            let argument = shlex.quote(path)
+            report.set("inherited_from_input", input.clone())
+            report.set("message", .Str("${message} The loaded input ${path} already fails ${layer_text}; this run did not introduce the failure.".trim_view().to_owned()))
+            report.set("suggestion", .Str("Repair or replace the input file rather than the edit: run `agentcad inspect ${argument} --ids` to see its defect. The deliverable gate will keep failing until the input itself passes."))
+            report.set("repairs", json.arr([
+                json.obj([
+                    ("kind", .Str("repair_or_replace_input")),
+                    ("changes_intent", .Bool(false)),
+                    (
+                        "why",
+                        .Str("The input file already fails ${layer_text} before this script runs, so no change to the script's operations can make the result pass."),
+                    ),
+                    (
+                        "how",
+                        .Str("Inspect the input (`agentcad inspect ${argument} --ids`), repair it in its source tool or request a corrected export, then rerun the script against the repaired file."),
+                    ),
+                    (
+                        "precondition",
+                        .Str("The failing layer and entities are the input's own, as inputs_checked shows."),
+                    ),
+                    ("applicability", .Str("diagnosed")),
+                    ("evidence", json.obj([("layer", json.of(failing)), ("input", input)])),
+                ]),
+            ]))
+        }
+        .None => {
+            report.set("inherited_from_input", .Bool(false))
+            let passing: Vec<str> = [found.to_owned() for c in checked if c.str_at("path") is .Some(found)]
+            report.set("message", .Str("${message} The loaded input (${text.join(passing, ", ")}) passes ${layer_text}; this run introduced the failure.".trim_view().to_owned()))
+        }
+    }
+    .Ok(report)
+}
+
+/// `reliability_warning`.
+pub fn reliability_warning(metrics: json.Json) -> Option<str> {
+    if (if metrics.get("reliable") is .Some(r) { r.truthy() } else { true }) { return .None }
+    if (text.is(if metrics.get("volume_measurement") is .Some(m) { m.str_at("status") } else { .None }, "fallback")) {
+        return .Some("Occupied-volume measurement failed. volume and center_of_mass are estimates from the original members and may double-count overlapping material (reliable: false). surface_area remains the sum of the original members' surface areas. Geometry validity is reported separately in validation.")
+    }
+    .Some("volume, surface_area, and center_of_mass are not physical quantities here: the shape has no closed solid (reliable: false).")
+}
+
+/// `validation_warning`: a line for a verdict that could not be reached.
+pub fn validation_warning(report: json.Json) -> Option<str> {
+    if (!(if report.get("is_valid") is .Some(v) { v.is_null() } else { true })) { return .None }
+    let layer: str = if report.str_at("undetermined_layer") is .Some(l) && !l.is_empty() { l.to_owned() } else { "a validation layer" }
+    let budget = if report.num_at("budget_s") is .Some(b) && b != 0.0 { " within its ${pyfmt.general(b)}s budget" } else { "" }
+    .Some("Validation could not finish: ${layer.replace("_", " ")} did not complete${budget}, so is_valid is null. The version was saved; rerun with a larger AGENTCAD_VALIDATION_TIMEOUT_S (or AGENTCAD_MESH_VALIDATION_TIMEOUT_S for the mesh layer alone) or inspect the file to get a verdict.")
+}
+
+/// `invalid_geometry_payload`: the response for a shape that is definitely invalid.
+pub fn invalid_geometry_payload(command: str, metrics: json.Json, report: Option<view json.Json>) -> Option<json.Json> {
+    if !seq.is(metrics.bool_at("is_valid"), false) { return .None }
+    let (message, suggestion): (str, str) = match report {
+        .Some(report) => (
+            "The final CAD geometry is not deliverable and was not saved as a successful version. ${report.str_at("message") ?? ""}".trim_view().to_owned(),
+            (if report.str_at("suggestion") is .Some(s) && !s.is_empty() { s.to_owned() } else { "Repair the source so it produces a closed, valid solid before retrying." }),
+        )
+        .None => {
+            let errors: Vec<str> = [found.to_owned() for e in geom_base.list(metrics, "validity_errors") if e.str() is .Some(found)]
+            let detail = if errors.is_empty() { "" } else { " Checks: ${text.join(errors, ", ")}." }
+            (
+                "The final CAD geometry is invalid and was not saved as a successful version.${detail}",
+                if errors.is_empty() { "Repair the source so it produces a closed, valid solid before retrying." } else { "Repair the reported validity errors in the source geometry before retrying." },
+            )
+        }
+    }
+    let payload = json.obj([
+        ("command", .Str(text.copy(command))),
+        ("status", .Str("invalid_geometry")),
+        ("message", .Str(message)),
+        ("suggestion", .Str(suggestion)),
+        ("metrics", metrics.clone()),
+        ("version_recorded", .Bool(false)),
+        ("current_advanced", .Bool(false)),
+    ])
+    if report is .Some(report) {
+        payload.set("validation", report.to_owned())
+        payload.set("first_failure", report.at("first_failure").to_owned())
+        payload.set("validation_profile", report.at("profile").to_owned())
+    }
+    .Some(payload)
+}

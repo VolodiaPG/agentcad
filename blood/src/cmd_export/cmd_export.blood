@@ -1,0 +1,224 @@
+// `agentcad export` (commands/export_cmd.py).
+namespace cmd_export
+
+pub const NO_FORMATS_MESSAGE: str = "No export formats specified. Supported: stl, glb, obj"
+
+/// `parse_export_formats`: trimmed, non-empty entries.
+pub fn parse_formats(formats: str) -> Vec<str> {
+    {
+        let out: Vec<str> = []
+        for f in std.text.split_views(formats, ",") {
+            let f = f.trim_view().to_owned()
+            if !f.is_empty() { out.push(f.trim_view().to_owned()) }
+        }
+        out
+    }
+}
+
+/// `unsupported_export_formats`.
+pub fn unsupported_formats(formats: str) -> Vec<str> { [f for f in move parse_formats(formats) if !text.among(f, ["stl", "glb", "obj"])] }
+
+/// The STEP that the current successful version recorded.
+priv fn current_step(layout: project.layout.Layout) -> Option<str> needs { std.sys.Fs } {
+    let manifest = (try layout.read_manifest(false)).ok()?
+    let current = manifest.some("current")?.clone()
+    let entry = seq.find(seq.reversed([seq.lent(item) for item in manifest.get("versions")?.items()]), { v => seq.is(v.get("label"), current) && text.is(v.str_at("status"), "success") })?
+    let folder = (try layout.version_dir(entry)).ok()?
+    let meta = project.read_json(paths.join(folder, "meta.json")).ok()?
+    if !text.is(meta.str_at("status"), "success") { return .None }
+    let recorded = meta.get("outputs")?.get("step")?.str()?
+    if recorded.is_empty() { return .None }
+    let step = (try layout.artifact_path(recorded)).ok()?
+    if paths.is_relative_to(step, folder) && files.is_file(step) { .Some(step) } else { .None }
+}
+
+/// `missing_step_payload` (commands/_input_recovery.py). `options` are (flag, value): null and false are left out.
+pub fn missing_step_payload(layout: project.layout.Layout, command: str, step_file: str, options: [(str, json.Json)]) -> json.Json needs { std.sys.Fs } {
+    let message = "STEP file '${step_file}' not found or is not a file. "
+    let action = match current_step(layout) {
+        .Some(step) => {
+            message.push("To use the current successful version's recorded outputs.step, run the corrected command in next_actions.")
+            let argv: Vec<str> = ["agentcad", text.copy(command), step.clone()]
+            for (option, value) in options {
+                match value {
+                    .Null | .Bool(false) => {}
+                    .Bool(true) => argv.push(option.clone())
+                    other => argv.push("${option}=${geom_base.py_str(other)}")
+                }
+            }
+            if layout.configured() {
+                argv.push("--build-dir")
+                argv.push(layout.build_root.clone())
+            }
+            shlex.join(argv)
+        }
+        .None => {
+            message.push("No existing outputs.step is recorded for the current successful version in the selected build directory. Supply an existing STEP path or create a successful build first.")
+            "agentcad docs artifacts"
+        }
+    }
+    json.obj([
+        ("command", .Str(text.copy(command))),
+        ("status", .Str("error")),
+        ("message", .Str(message)),
+        ("next_actions", json.arr([action])),
+    ])
+}
+
+/// `derived_dir`: beside the input, or inside the configured build folder.
+pub fn derived_dir(layout: project.layout.Layout, command: str, input: str) -> str needs { std.sys.Fs } fails { project.Stop } {
+    let parent = match text.rfind(input, "/") { .Some(0) => "/", .Some(at) => input[..at].clone(), .None => "." }
+    if !layout.configured() { return parent }
+    let first = paths.resolve(input)
+    if paths.is_relative_to(first, layout.build_root) {
+        let folder = if paths.parent(first) is .Some(value) { value.to_owned() } else { "" }
+        return (layout.artifact_path(folder) catch { e => fail project.Stop.from_fault(e) }).clone()
+    }
+    let digest = sha256.hex(text.bytes(first.clone()))[..16].clone()
+    let stem = {
+        let out = ""
+        let count: u64 = 0
+        for c in stem_of(first.clone()).chars() {
+            if count == 64 { break }
+            count += 1
+            out.push_scalar(if text.is_alnum(c) || c == '_' || c == '.' || c == '-' { c } else { '_' })
+        }
+        out
+    }
+    let result = layout.artifact_path("derived/${command}/${stem}-${digest}") catch { e => fail project.Stop.from_fault(e) }
+    if (try std.sys.Fs.make_dir_all(result)) is .Err(e) {
+        fail project.Stop.from_fault(project.layout.Fault.new(
+            "build_root_unwritable",
+            "Cannot create derived directory ${result.clone()}: ${files.reason(e)}",
+            "Choose a writable directory with --build-dir or fix its permissions.",
+        ))
+    }
+    result.clone()
+}
+
+priv fn stem_of(path: str) -> str {
+    let name = geom_step.name(path)
+    let suffix = geom_step.suffix(path)
+    name[..name.len() - suffix.len()].clone()
+}
+
+priv fn version_name(name: str) -> bool {
+    let .Some(rest) = text.strip_prefix(name, "v") else { return false }
+    let digits = {
+        let count: u64 = 0
+        for c in rest.chars() {
+            if !text.is_digit(c) { break }
+            count += 1
+        }
+        count
+    }
+    if digits == 0 { return false }
+    if (if text.strip_prefix(rest[digits..], "_") is .Some(r) {
+        {
+            let found: Option<u32> = .None
+            for item in r.chars() {
+                found = .Some(item)
+                break
+            }
+            found
+        }
+    } else { Option<u32>.None }) is .Some(c) { text.is_alnum(c) || c == '_' } else { false }
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let step_file = (args.str("step_file") ?? "").to_owned()
+    let formats = (args.str("formats") ?? "").to_owned()
+    let requested = parse_formats(formats)
+    if requested.is_empty() { return run_refuse(mut ctx, NO_FORMATS_MESSAGE.clone().clone())? }
+    let invalid = unsupported_formats(formats)
+    if !invalid.is_empty() {
+        return run_refuse(mut ctx, "Unsupported format(s): ${text.join(invalid, ", ")}. Supported: stl, glb, obj. The input is already STEP; a successful run returns it in outputs.step. Export is only for mesh formats.")?
+    }
+    let step = geom_step.posix(step_file)
+    if step_file.is_empty() || !files.is_file(step) {
+        let payload = missing_step_payload(
+            ctx.layout,
+            "export",
+            step_file,
+            [("--format", .Str(formats.clone())), ("--no-daemon", .Bool(args.flag("no_daemon")))],
+        )
+        fail ctx.fail_(payload)
+    }
+    let shape = match geom_step.load(step, .None) {
+        .Ok(s) => s
+        .Err(why) => fail ctx.fail_(json.obj([
+            ("command", .Str("export")),
+            ("status", .Str("malformed")),
+            ("message", .Str(why)),
+            ("suggestion", .Str("Re-export from your CAD tool; the file may be incomplete or corrupted.")),
+        ]))
+    }
+    let report = match geom_validation.validate_shape(shape, geom_validation.Options.new("deliverable")) {
+        .Ok(r) => r
+        .Err(why) => return run_refuse(mut ctx, why)?
+    }
+    let valid = report.at("is_valid").to_owned()
+    let parent = derived_dir(ctx.layout, "export", step)?
+    let stem = stem_of(step)
+    let outputs = json.obj([])
+    let checks = json.obj([])
+    for format in requested {
+        let file_name = "${stem}.${format}"
+        let out = if parent == "." { file_name.clone() } else { "${text.trim_end_matches(parent, "/")}/${file_name}" }
+        if ctx.layout.configured() {
+            out = (ctx.layout.artifact_path(out) catch { e => fail project.Stop.from_fault(e) }).clone()
+        }
+        if geom_export.export(shape, format, out) is .Err(why) {
+            let warnings = geom_export.mesh_warnings(checks)
+            fail ctx.fail_(json.obj([
+                ("command", .Str("export")),
+                ("status", .Str("error")),
+                ("failed_format", .Str(format.clone())),
+                ("message", .Str("Could not write ${format.upper()}: ${why}")),
+                ("outputs", outputs),
+                ("mesh_validation", checks),
+                ("is_valid", valid),
+                ("validation", report),
+                ("warnings", json.arr(warnings)),
+            ]))
+        }
+        outputs.set(format, .Str(out.clone()))
+        let check = geom_export.written.validate_written_mesh(out, .None)
+        checks.set(format, check.clone())
+        // Keep earlier outputs and checks if a later format fails.
+        let folder_name = geom_step.name(parent)
+        let meta_path = paths.join(parent, "meta.json")
+        if version_name(folder_name) && files.exists(meta_path) {
+            let updated: Result<(), str> = match project.read_json(meta_path) {
+                .Ok(meta) => {
+                    for (key, value) in [("outputs", json.Json.Str("${folder_name}/${file_name}")), ("mesh_validation", check)] {
+                        if !meta.has(key) { meta.set(key, json.obj([])) }
+                        meta.edit_at(key) { mut map => map.set(format, value.clone()) }
+                    }
+                    (try files.write(meta_path, "${meta.dumps_indent(2)}\n")).map_err { move e => files.reason(e) }
+                }
+                .Err(e) => .Err(e)
+            }
+            if updated is .Err(why) { return run_refuse(mut ctx, "Cannot update ${meta_path.clone()}: ${why}")? }
+        }
+    }
+    let warnings = geom_export.mesh_warnings(checks)
+    ctx.emit(json.obj([
+        ("command", .Str("export")),
+        ("status", .Str("success")),
+        ("outputs", outputs),
+        ("is_valid", valid),
+        ("validation", report),
+        ("mesh_validation", checks),
+        ("warnings", json.arr(warnings)),
+    ]))
+}
+
+priv fn run_refuse(mut ctx: project.Ctx, move message: str) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    fail ctx.fail_(json.obj([
+        ("command", .Str("export")),
+        ("status", .Str("error")),
+        ("message", .Str(message)),
+        ("next_actions", json.arr(["agentcad export --help"])),
+    ]))
+}

@@ -1,0 +1,298 @@
+// topo_ids.py: feature IDs are 1-based positions in OpenCascade's indexed maps.
+namespace geom_topo
+
+priv fn limit_field(limit: Option<i64>) -> json.Json { json.of(limit) }
+
+priv fn axes(low_high: [json.Json]) -> json.Json {
+    json.obj([
+        ("x", json.arr([axes_at(low_high, 0), axes_at(low_high, 3)])),
+        ("y", json.arr([axes_at(low_high, 1), axes_at(low_high, 4)])),
+        ("z", json.arr([axes_at(low_high, 2), axes_at(low_high, 5)])),
+    ])
+}
+
+priv fn axes_at(low_high: [json.Json], i: u64) -> f64 {
+    geom_base.round4((if seq.get(low_high, i) is .Some(v) { v.num() } else { Option<f64>.None }) ?? std.f64.NAN)
+}
+
+/// `solid_entries`: id, volume, bbox.
+pub fn solid_entries(shape: geom_base.Shape, limit: Option<i64>) -> Result<Vec<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_solids", shape, [("limit", limit_field(limit))])?
+    .Ok({
+        let out: Vec<json.Json> = []
+        let i: u64 = 0
+        for item in geom_base.list(answer, "rows") {
+            out.push(json.obj([
+                ("id", .Int((i + 1).to_i64())),
+                ("volume", .Float(geom_base.round4(geom_base.num(item, "volume")))),
+                ("bbox", axes(geom_base.list(item, "box"))),
+            ]))
+            i += 1
+        }
+        out
+    })
+}
+
+priv fn normal(value: Option<view json.Json>) -> json.Json {
+    match value { .Some(.Arr(_)) => geom_base.xyz4(geom_base.point(value)), _ => json.Json.Null }
+}
+
+/// `face_entries`: id, area, centroid, normal, bbox. `legacy_normals` leaves out the face's placement.
+pub fn face_entries(shape: geom_base.Shape, limit: Option<i64>, legacy_normals: bool) -> Result<Vec<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_faces", shape, [("limit", limit_field(limit)), ("placed", .Bool((!legacy_normals)))])?
+    .Ok({
+        let out: Vec<json.Json> = []
+        let i: u64 = 0
+        for item in geom_base.list(answer, "rows") {
+            out.push(json.obj([
+                ("id", .Int((i + 1).to_i64())),
+                ("area", .Float(geom_base.round4(geom_base.num(item, "area")))),
+                ("centroid", geom_base.xyz4(geom_base.point(item.get("centroid")))),
+                ("normal", normal(item.get("normal"))),
+                ("bbox", axes(geom_base.list(item, "box"))),
+            ]))
+            i += 1
+        }
+        out
+    })
+}
+
+/// `edge_entries`: id, length, endpoints.
+pub fn edge_entries(shape: geom_base.Shape, limit: Option<i64>) -> Result<Vec<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_edges", shape, [("limit", limit_field(limit))])?
+    .Ok({
+        let out: Vec<json.Json> = []
+        let i: u64 = 0
+        for item in geom_base.list(answer, "rows") {
+            out.push(json.obj([
+                ("id", .Int((i + 1).to_i64())),
+                ("length", .Float(geom_base.round4(geom_base.num(item, "length")))),
+                (
+                    "endpoints",
+                    json.arr([geom_base.xyz4(geom_base.point(item.get("first"))), geom_base.xyz4(geom_base.point(item.get("last")))]),
+                ),
+            ]))
+            i += 1
+        }
+        out
+    })
+}
+
+/// `vertex_entries`: id, location.
+pub fn vertex_entries(shape: geom_base.Shape, limit: Option<i64>) -> Result<Vec<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_vertices", shape, [("limit", limit_field(limit))])?
+    .Ok({
+        let out: Vec<json.Json> = []
+        let i: u64 = 0
+        for item in geom_base.list(answer, "rows") {
+            out.push(json.obj([("id", .Int((i + 1).to_i64())), ("location", geom_base.xyz4(geom_base.point(.Some(item))))]))
+            i += 1
+        }
+        out
+    })
+}
+
+/// `topology_counts`: solids, faces, edges.
+pub fn topology_counts(shape: geom_base.Shape) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { geom_base.ask("geom_counts", shape, []) }
+
+/// `pick_face_topods`'s range check; the ID itself names the face in the kernel.
+pub fn check_face_id(shape: geom_base.Shape, id: i64) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { check_id(shape, id, "faces", "face") }
+
+/// `pick_edge_topods`'s range check.
+pub fn check_edge_id(shape: geom_base.Shape, id: i64) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { check_id(shape, id, "edges", "edge") }
+
+priv fn check_id(shape: geom_base.Shape, id: i64, key: str, kind: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let total = (topology_counts(shape)?.int_at(key) ?? 0)
+    if id >= 1 && id <= total { return .Ok(()) }
+    .Err("${kind} id ${id} out of range (shape has ${total} ${key}; IDs are 1-indexed). Run `agentcad inspect <file> --ids` to see current ${kind} IDs.")
+}
+
+priv const SURFACES: [str; 11] = [
+    "Plane",
+    "Cylinder",
+    "Cone",
+    "Sphere",
+    "Torus",
+    "BezierSurface",
+    "BSplineSurface",
+    "SurfaceOfRevolution",
+    "SurfaceOfExtrusion",
+    "OffsetSurface",
+    "OtherSurface",
+]
+
+priv const CURVES: [str; 9] = [
+    "Line",
+    "Circle",
+    "Ellipse",
+    "Hyperbola",
+    "Parabola",
+    "BezierCurve",
+    "BSplineCurve",
+    "OffsetCurve",
+    "OtherCurve",
+]
+
+/// The coordinate axis within about 8 degrees of a direction, else `other`.
+pub fn classify_axis(v: Option<[f64; 3]>) -> str {
+    let .Some(v) = v else { return "other" }
+    let axes: [(str, [f64; 3]); 6] = [
+        ("+x", [1.0, 0.0, 0.0]),
+        ("-x", [-1.0, 0.0, 0.0]),
+        ("+y", [0.0, 1.0, 0.0]),
+        ("-y", [0.0, -1.0, 0.0]),
+        ("+z", [0.0, 0.0, 1.0]),
+        ("-z", [0.0, 0.0, -1.0]),
+    ]
+    for (name, axis) in move axes {
+        // Python's `sum` starts from the integer 0, which turns a -0.0 product into 0.0.
+        if 0.0 + v[0] * axis[0] + v[1] * axis[1] + v[2] * axis[2] > 0.99 { return name }
+    }
+    "other"
+}
+
+priv struct Cluster {
+    kind: str,
+    key: str,
+    radius: Option<f64>,
+    ids: Vec<i64>,
+    values: Vec<f64>,
+}
+
+priv fn put(mut clusters: Vec<Cluster>, kind: str, key: str, radius: Option<f64>, id: i64, value: Option<f64>) {
+    let at = match (seq.position(clusters, { c => c.kind == kind && c.key == key && c.radius == radius })) {
+        .Some(i) => i
+        .None => {
+            clusters.push(Cluster { kind: text.copy(kind), key: text.copy(key), radius, ids: [], values: [] })
+            clusters.len() - 1
+        }
+    }
+    clusters[at].ids.push(id)
+    if value is .Some(v) { clusters[at].values.push(v) }
+}
+
+priv fn mean(values: [f64]) -> f64 { geom_base.sum(values) / values.len().to_f64() }
+
+priv fn finish(move clusters: Vec<Cluster>, id_limit: Option<i64>, path: str, mut fields: Vec<json.Json>) -> (Vec<json.Json>, i64) {
+    // Most members first; Python's sort keeps the order of equal ones.
+    clusters.sort_by { a, b => b.ids.len().cmp(a.ids.len()) }
+    let total: i64 = 0
+    let truncated = 0i64
+    let omitted = 0i64
+    let rows = {
+        let out: Vec<json.Json> = []
+        for c in move clusters {
+            let count = c.ids.len().to_i64()
+            total += count
+            let keep: Option<i64> = match id_limit { .Some(l) if count > l => .Some(l), _ => .None }
+            let shown = match keep { .Some(l) => c.ids[..l.to_u64()].to_vec(), .None => c.ids.clone() }
+            let diameter = json.of(if c.radius is .Some(r) { .Some(geom_base.round4(r * 2.0)) } else { .None })
+            let row = match c.kind {
+                "planar" | "line" => json.obj([("kind", .Str(c.kind.clone())), ("axis", .Str(c.key.clone())), ("ids", json.arr(shown))])
+                "cylindrical" | "circle" => json.obj([
+                    ("kind", .Str(c.kind.clone())),
+                    ("axis", .Str(c.key.clone())),
+                    ("radius", json.of(c.radius)),
+                    ("diameter", diameter),
+                    ("ids", json.arr(shown)),
+                ])
+                "surface" => json.obj([("kind", .Str("other")), ("surface_type", .Str(c.key.clone())), ("ids", json.arr(shown))])
+                _ => json.obj([("kind", .Str("other")), ("curve_type", .Str(c.key.clone())), ("ids", json.arr(shown))])
+            }
+            row.set("count", .Int(count))
+            if c.kind == "planar" {
+                let low = c.values[0]
+                let high = c.values[0]
+                for v in c.values {
+                    if v < low { low = v }
+                    if v > high { high = v }
+                }
+                row.set("area_mean", .Float(geom_base.round4(mean(c.values))))
+                row.set("area_min", .Float(geom_base.round4(low)))
+                row.set("area_max", .Float(geom_base.round4(high)))
+            }
+            if c.kind == "line" { row.set("length_mean", .Float(geom_base.round4(mean(c.values)))) }
+            if keep is .Some(l) {
+                row.set("ids_total", .Int(count))
+                row.set("ids_omitted", .Int((count - l)))
+                row.set("ids_truncated", .Bool(true))
+                truncated += 1
+                omitted += count - l
+            }
+            out.push(row)
+        }
+        out
+    }
+    if truncated > 0 {
+        fields.push(json.obj([
+            ("path", .Str(text.copy(path))),
+            ("limit_per_cluster", json.of(id_limit)),
+            ("truncated_clusters", .Int(truncated)),
+            ("omitted_ids", .Int(omitted)),
+        ]))
+    }
+    (rows, total)
+}
+
+/// `summary_entries`: faces and edges grouped by kind, axis and radius.
+pub fn summary_entries(shape: geom_base.Shape, id_limit: Option<i64>) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_summary", shape, [])?
+    let faces: Vec<Cluster> = []
+    let i: u64 = 0
+    for row in geom_base.list(answer, "faces") {
+        let id = i.to_i64() + 1
+        let kind = (row.int_at("type") ?? 0).to_u64()
+        let area = geom_base.num(row, "area")
+        if kind == 0 {
+            let shown = normal(row.get("normal"))
+            let v: Option<[f64; 3]> = match shown {
+                .Obj(_) => .Some([geom_base.num(shown, "x"), geom_base.num(shown, "y"), geom_base.num(shown, "z")])
+                _ => .None
+            }
+            put(mut faces, "planar", classify_axis(v), .None, id, .Some(area))
+        } else if kind == 1 {
+            let (axis, radius) = axis_radius(row)
+            put(mut faces, "cylindrical", axis, radius, id, .None)
+        } else {
+            let name = seq.get(SURFACES, kind).cloned() ?? "unknown_${kind}"
+            put(mut faces, "surface", name, .None, id, .None)
+        }
+        i += 1
+    }
+    let edges: Vec<Cluster> = []
+    let i: u64 = 0
+    for row in geom_base.list(answer, "edges") {
+        let id = i.to_i64() + 1
+        let kind = (row.int_at("type") ?? 0).to_u64()
+        if kind == 0 {
+            let axis = if row.has("direction") { classify_axis(.Some(geom_base.point(row.get("direction")))) } else { "other" }
+            put(mut edges, "line", axis, .None, id, .Some(geom_base.num(row, "length")))
+        } else if kind == 1 {
+            let (axis, radius) = axis_radius(row)
+            put(mut edges, "circle", axis, radius, id, .None)
+        } else {
+            let name = seq.get(CURVES, kind).cloned() ?? "unknown_${kind}"
+            put(mut edges, "curve", name, .None, id, .None)
+        }
+        i += 1
+    }
+    let fields: Vec<json.Json> = []
+    let (face_rows, face_count) = finish(faces, id_limit, "face_clusters", mut fields)
+    let (edge_rows, edge_count) = finish(edges, id_limit, "edge_clusters", mut fields)
+    let out = json.obj([
+        ("face_count", .Int(face_count)),
+        ("edge_count", .Int(edge_count)),
+        ("face_clusters", .Arr(face_rows)),
+        ("edge_clusters", .Arr(edge_rows)),
+    ])
+    if !fields.is_empty() { out.set("id_truncation", json.obj([("limited", .Bool(true)), ("fields", .Arr(fields))])) }
+    .Ok(out)
+}
+
+priv fn axis_radius(row: json.Json) -> (str, Option<f64>) {
+    if !row.has("direction") { return ("other", .None) }
+    (
+        classify_axis(.Some(geom_base.point(row.get("direction")))),
+        .Some(pyfmt.round(geom_base.num(row, "radius"), 2)),
+    )
+}

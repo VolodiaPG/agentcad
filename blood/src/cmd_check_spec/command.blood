@@ -1,0 +1,666 @@
+// `agentcad check-spec` (commands/check_spec.py).
+namespace cmd_check_spec
+
+/// `_is_number`: finite, and not a bool.
+priv fn is_number(value: Option<view json.Json>) -> bool {
+    if value is .Some(v) && v.num() is .Some(v) { v.is_finite() } else { false }
+}
+
+priv fn number(value: Option<view json.Json>) -> f64 { (if value is .Some(v) { v.num() } else { Option<f64>.None }) ?? std.f64.NAN }
+
+priv fn count(value: Option<view json.Json>) -> Option<i64> { if value is .Some(v) { v.int() } else { .None } }
+
+/// A number that must be present and at least zero.
+priv fn not_negative(value: Option<view json.Json>) -> bool { is_number(value) && number(value) >= 0.0 }
+
+priv fn spec_id_ok(value: json.Json) -> bool {
+    match value.str() {
+        .Some(s) => {
+            let bytes = text.bytes(s)
+            !bytes.is_empty() && bytes.len() <= 128 && std.text.is_ascii_alnum(bytes[0])
+                && seq.all(bytes, { b => std.text.is_ascii_alnum(b) || seq.contains(text.bytes("_.:-"), b) })
+        }
+        .None => false
+    }
+}
+
+/// `_validate_spec`.
+pub fn validate_spec(data: json.Json) -> Vec<str> {
+    let errors: Vec<str> = []
+    if !data.is_obj() { return ["spec must be a JSON object"] }
+    if data.get("spec_id") is .Some(id) {
+        if !spec_id_ok(id) {
+            errors.push("spec_id must be 1-128 letters, digits, '.', '_', ':' or '-', starting with a letter or digit")
+        }
+    }
+    for key in ["expect_solids", "expect_shells"] {
+        if data.get(key) is .Some(v) {
+            if (!(if v.int() is .Some(n) { n >= 0 } else { false })) { errors.push("${key} must be a non-negative integer") }
+        }
+    }
+    for key in ["diameter_tolerance_mm", "position_tolerance_mm", "keepout_max_volume_mm3"] {
+        if data.has(key) && !not_negative(data.get(key)) { errors.push("${key} must be a non-negative number") }
+    }
+    let structured = data.has("expect_solids") || data.has("expect_shells")
+    if !data.at("features").is_arr() && (data.has("features") || !structured) {
+        errors.push("features must be an array")
+        return errors
+    }
+    let none: Vec<json.Json> = []
+    let features = data.at("features").items(none)
+    if features.is_empty() && !structured {
+        errors.push("features must contain at least one feature")
+        return errors
+    }
+    for i in 0..features.len() {
+        let prefix = "features[${i}]"
+        if !features[i].is_obj() {
+            errors.push("${prefix} must be an object")
+            continue
+        }
+        if (!(if features[i].str_at("name") is .Some(n) { !n.trim_view().is_empty() } else { false })) { errors.push("${prefix}.name must be a non-empty string") }
+        let kind: view str = features[i].str_at("type") ?? ""
+        if !text.among(kind, ["cylinder", "positioned_cylinders", "keepout", "material"]) {
+            errors.push("${prefix}.type must be one of cylinder, positioned_cylinders, keepout, material")
+            continue
+        }
+        // The feature's own value, else the file's, else the default.
+        let diameter_tolerance = validate_spec_inherited(features[i], data, "diameter_tolerance_mm", "diameter_tolerance_mm", .Float(0.1))
+        if kind == "cylinder" {
+            if !validate_spec_positive(features[i]) { errors.push("${prefix}.diameter_mm must be a positive number") }
+            if (!(if count(features[i].get("count")) is .Some(n) { n >= 0 } else { false })) { errors.push("${prefix}.count must be a non-negative integer") }
+            if features[i].some("axis") is .Some(axis) {
+                if (!(if axis.str() is .Some(a) { text.among(a, ["+x", "+y", "+z", "other"]) } else { false })) { errors.push("${prefix}.axis must be one of +x, +y, +z, other") }
+            }
+            if !not_negative(.Some(diameter_tolerance)) { errors.push("${prefix}.diameter_tolerance_mm must be a non-negative number") }
+            if (!(if validate_spec_inherited(features[i], data, "count_tolerance", "count_tolerance", .Int(0)).int() is .Some(n) { n >= 0 } else { false })) { errors.push("${prefix}.count_tolerance must be a non-negative integer") }
+        } else if kind == "positioned_cylinders" {
+            if (!(if features[i].str_at("axis") is .Some(a) { text.among(a, ["x", "y", "z", "+x", "+y", "+z"]) } else { false })) { errors.push("${prefix}.axis must be one of x, y, z") }
+            if !validate_spec_positive(features[i]) { errors.push("${prefix}.diameter_mm must be a positive number") }
+            if geom_features.validate_positions(features[i].get("positions_mm"), "${prefix}.positions_mm") is .Err(why) { errors.push(why) }
+            if !not_negative(.Some(diameter_tolerance)) { errors.push("${prefix}.diameter_tolerance_mm must be a non-negative number") }
+            if !not_negative(
+                .Some(validate_spec_inherited(features[i], data, "position_tolerance_mm", "position_tolerance_mm", .Float(0.1))),
+            ) { errors.push("${prefix}.position_tolerance_mm must be a non-negative number") }
+        } else {
+            if geom_features.normalize_box(features[i].get("box_mm"), "box_mm") is .Err(why) { errors.push("${prefix}.box_mm is invalid: ${why}") }
+            if kind == "keepout" {
+                if !not_negative(
+                    .Some(validate_spec_inherited(features[i], data, "max_volume_mm3", "keepout_max_volume_mm3", .Float(0.0))),
+                ) { errors.push("${prefix}.max_volume_mm3 must be a non-negative number") }
+            } else if !(is_number(features[i].get("min_volume_mm3")) && number(features[i].get("min_volume_mm3")) > 0.0) { errors.push("${prefix}.min_volume_mm3 must be a positive number") }
+        }
+    }
+    errors
+}
+
+priv fn validate_spec_inherited(feature: json.Json, data: json.Json, key: str, shared: str, move default: json.Json) -> json.Json {
+    (if feature.get(key) is .Some(first) { Option<view json.Json>.Some(first) } else { data.get(shared) }).cloned() ?? default
+}
+
+priv fn validate_spec_positive(feature: json.Json) -> bool { is_number(feature.get("diameter_mm")) && number(feature.get("diameter_mm")) > 0.0 }
+
+/// `_unchecked_requirements`: keys of the spec that nothing checks.
+pub fn unchecked_requirements(spec: json.Json) -> Vec<json.Json> {
+    let top: [str; 8] = [
+        "spec_id",
+        "features",
+        "expect_solids",
+        "expect_shells",
+        "diameter_tolerance_mm",
+        "count_tolerance",
+        "position_tolerance_mm",
+        "keepout_max_volume_mm3",
+    ]
+    let result = {
+        let out: Vec<json.Json> = []
+        for pair in spec.entries() {
+            if !text.among(pair.0, top) {
+                out.push(json.obj([("path", .Str(pair.0.clone())), ("reason", .Str("Unsupported requirement was not checked"))]))
+            }
+        }
+        out
+    }
+    let i: u64 = 0
+    for feature in geom_base.list(spec, "features") {
+        let known: Vec<str> = match feature.str_at("type") {
+            .Some("cylinder") => ["name", "type", "diameter_mm", "count", "axis", "diameter_tolerance_mm", "count_tolerance"]
+            .Some("positioned_cylinders") => [
+                "name",
+                "type",
+                "axis",
+                "diameter_mm",
+                "positions_mm",
+                "diameter_tolerance_mm",
+                "position_tolerance_mm",
+            ]
+            .Some("keepout") => ["name", "type", "box_mm", "max_volume_mm3"]
+            .Some("material") => ["name", "type", "box_mm", "min_volume_mm3"]
+            _ => []
+        }
+        for (key, _) in feature.entries() {
+            if !text.among(key, known) {
+                result.push(json.obj([("path", .Str("features[${i}].${key}")), ("reason", .Str("Unsupported constraint was not checked"))]))
+            }
+        }
+        i += 1
+    }
+    result
+}
+
+priv fn round6(v: f64) -> f64 { pyfmt.round(v, 6) }
+
+/// `check_measurement_against_spec`. Structure expectations also change the measurement's verdict.
+pub fn check_measurement(mut measurement: json.Json, spec: json.Json) -> json.Json {
+    let report = (if measurement.get("validation") is .Some(v) && v.truthy() { Option<view json.Json>.Some(v) } else { Option<view json.Json>.None }).cloned()
+    let empty = json.obj([])
+    let structure: view json.Json = (if report is .Some(r) && r.get("layers") is .Some(l) { l.get("structure") } else { Option<view json.Json>.None }) ?? empty
+    let checks = geom_validation.guidance.structure_checks(structure, spec, .None)
+    if !checks.is_empty() {
+        if report is .Some(before) {
+            let changed = geom_validation.guidance.with_structure_checks(before, checks)
+            measurement.set("validation", changed.clone())
+            measurement.edit_at("metrics") { mut metrics => geom_build.apply_validation(mut metrics, changed) }
+            report = .Some(changed)
+        }
+    }
+    let cylinders = geom_base.list(measurement, "cylindrical_features").to_vec()
+    let matched: Vec<json.Json> = []
+    let missing: Vec<json.Json> = []
+    let total_error = 0i64
+    for feature in geom_base.list(spec, "features") {
+        let kind: view str = feature.str_at("type") ?? ""
+        let name = feature.at("name").to_owned()
+        match kind {
+            "cylinder" => {
+                let diameter = number(feature.get("diameter_mm"))
+                let wanted = count(feature.get("count")) ?? 0
+                let axis = feature.at("axis").to_owned()
+                let tolerance = check_measurement_shared(feature, spec, "diameter_tolerance_mm", 0.1)
+                let count_tolerance = (if (if feature.get("count_tolerance") is .Some(first) { Option<view json.Json>.Some(first) } else { spec.get("count_tolerance") }) is .Some(v) { v.int() } else { Option<i64>.None }) ?? 0
+                let target = json.obj([
+                    ("name", name.clone()),
+                    ("diameter_mm", .Float(diameter)),
+                    ("count", .Int(wanted)),
+                    ("axis", axis.clone()),
+                    ("diameter_tolerance_mm", .Float(tolerance)),
+                    ("count_tolerance", .Int(count_tolerance)),
+                ])
+                // The closest diameter wins, then the closest count.
+                let best: Option<(f64, i64, view json.Json)> = .None
+                for c in cylinders {
+                    let error = (geom_base.num(c, "diameter_mm") - diameter).abs()
+                    if error > tolerance { continue }
+                    if !axis.is_null() && c.at("axis").to_owned() != axis { continue }
+                    let count_error = ((c.int_at("count") ?? 0) - wanted).abs()
+                    if (if best is .Some((d, n, _)) { error < d || (error == d && count_error < n) } else { true }) { best = .Some((error, count_error, seq.lent(c))) }
+                }
+                let found: view json.Json = match best {
+                    .Some((_, _, c)) => c
+                    .None => {
+                        missing.push(check_measurement_absent(name, feature, target, "no_matching_cylinder_bucket"))
+                        total_error += wanted
+                        continue
+                    }
+                }
+                let count_error = (found.int_at("count") ?? 0) - wanted
+                matched.push(json.obj([
+                    ("name", name.clone()),
+                    ("type", .Str("cylinder")),
+                    ("target", target),
+                    (
+                        "measured",
+                        json.obj([
+                            ("diameter_mm", found.at("diameter_mm").to_owned()),
+                            ("count", found.at("count").to_owned()),
+                            ("axis", found.at("axis").to_owned()),
+                        ]),
+                    ),
+                    ("diameter_error_mm", .Float(round6(geom_base.num(found, "diameter_mm") - diameter))),
+                    ("count_error", .Int(count_error)),
+                    ("passed", .Bool((count_error.abs() <= count_tolerance))),
+                ]))
+                total_error += count_error.abs()
+            }
+            "positioned_cylinders" => {
+                let axis = (feature.str_at("axis") ?? "").to_owned()
+                let diameter = number(feature.get("diameter_mm"))
+                let positions = geom_features.validate_positions(feature.get("positions_mm"), "positions_mm").unwrap_or([])
+                let tolerance = check_measurement_shared(feature, spec, "diameter_tolerance_mm", 0.1)
+                let position_tolerance = check_measurement_shared(feature, spec, "position_tolerance_mm", 0.1)
+                let target = json.obj([
+                    ("name", name.clone()),
+                    ("axis", .Str(axis.clone())),
+                    ("diameter_mm", .Float(diameter)),
+                    ("positions_mm", .Arr([json.arr(p) for p in positions])),
+                    ("diameter_tolerance_mm", .Float(tolerance)),
+                    ("position_tolerance_mm", .Float(position_tolerance)),
+                ])
+                let .Some(precise) = measurement.some("precise_cylinders") else {
+                    missing.push(check_measurement_absent(name, feature, target, "precise_cylinder_evidence_missing"))
+                    total_error += positions.len().to_i64()
+                    continue
+                }
+                let (passed, observed) = match geom_features.check_positioned_cylinders(precise.items(), axis, diameter, tolerance, positions, position_tolerance) {
+                    .Ok(x) => x
+                    .Err(why) => {
+                        missing.push(check_measurement_absent(name, feature, target, why))
+                        total_error += positions.len().to_i64()
+                        continue
+                    }
+                }
+                let count_error = (observed.int_at("measured_count") ?? 0) - (observed.int_at("expected_count") ?? 0)
+                total_error += count_error.abs()
+                let worst = observed.at("max_position_error_mm").to_owned()
+                matched.push(json.obj([
+                    ("name", name.clone()),
+                    ("type", .Str("positioned_cylinders")),
+                    ("target", target),
+                    ("measured", observed),
+                    ("count_error", .Int(count_error)),
+                    ("max_position_error_mm", worst),
+                    ("passed", .Bool(passed)),
+                ]))
+            }
+            "keepout" | "material" => {
+                let box_mm = geom_features.normalize_box(feature.get("box_mm"), "box_mm").map { move b => json.arr(b) }.unwrap_or(json.Json.Null)
+                let keepout = kind == "keepout"
+                let threshold = if keepout {
+                    number(
+                        .Some((if feature.get("max_volume_mm3") is .Some(first) { Option<view json.Json>.Some(first) } else { spec.get("keepout_max_volume_mm3") }).cloned() ?? .Float(0.0)),
+                    )
+                } else { number(feature.get("min_volume_mm3")) }
+                let target = json.obj([("name", name.clone()), ("kind", .Str(kind.to_owned())), ("box_mm", box_mm.clone())])
+                target.set(if keepout { "max_volume_mm3" } else { "min_volume_mm3" }, .Float(threshold))
+                let .Some(rows) = measurement.some("material_volumes") else {
+                    missing.push(check_measurement_absent(name, feature, target, "material_probe_evidence_missing"))
+                    continue
+                }
+                let (passed, observed): (bool, json.Json) = match geom_features.check_probe(rows.items(), kind, .Some(box_mm), threshold) {
+                    .Ok(x) => x
+                    .Err(why) => {
+                        missing.push(check_measurement_absent(name, feature, target, why))
+                        continue
+                    }
+                }
+                let volume = geom_base.num(observed, "volume_mm3")
+                matched.push(json.obj([
+                    ("name", name.clone()),
+                    ("type", .Str(kind.to_owned())),
+                    ("target", target),
+                    ("measured", observed),
+                    ("volume_margin_mm3", .Float(round6(if keepout { threshold - volume } else { volume - threshold }))),
+                    ("passed", .Bool(passed)),
+                ]))
+            }
+            _ => missing.push(check_measurement_absent(name, feature, json.Json.Null, "unsupported_feature_type"))
+        }
+    }
+    let passed = missing.is_empty() && seq.all(matched, { m => if m.get("passed") is .Some(p) { p.truthy() } else { false } })
+        && seq.all(checks, { c => seq.is(c.bool_at("passed"), true) })
+    let result = json.obj([("passed", .Bool(passed))])
+    if !checks.is_empty() { result.set("structure_checks", .Arr(checks)) }
+    if report is .Some(report) {
+        let valid = report.at("is_valid").to_owned()
+        result.set("validation", report)
+        result.set("is_valid", valid)
+    }
+    result.set("matched_features", .Arr(matched))
+    result.set("missing_features", .Arr(missing))
+    result.set("total_abs_count_error", .Int(total_error))
+    result
+}
+
+priv fn check_measurement_absent(name: json.Json, feature: json.Json, move target: json.Json, reason: str) -> json.Json {
+    json.obj([
+        ("name", name.clone()),
+        ("type", feature.at("type").to_owned()),
+        ("target", target),
+        ("measured", json.Json.Null),
+        ("reason", .Str(text.copy(reason))),
+    ])
+}
+
+priv fn check_measurement_shared(feature: json.Json, spec: json.Json, key: str, default: f64) -> f64 {
+    number(
+        .Some((if feature.get(key) is .Some(first) { Option<view json.Json>.Some(first) } else { spec.get(key) }).cloned() ?? .Float(default)),
+    )
+}
+
+priv fn error(mut ctx: project.Ctx, status: str, move message: str, suggestion: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    fail_(mut ctx, json.obj([
+        ("command", .Str("check-spec")),
+        ("status", .Str(text.copy(status))),
+        ("message", .Str(message)),
+        ("suggestion", .Str(text.copy(suggestion))),
+    ]))
+}
+
+/// `_load_spec`: the parsed spec and its bytes, or the error response.
+priv fn load_spec(mut ctx: project.Ctx, shown: str) -> (json.Json, Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let path = shown
+    let hint = "Pass a JSON file with a top-level features array."
+    if !files.exists(path) { fail error(mut ctx, "error", "Spec file '${shown}' not found.", hint) }
+    if !files.is_file(path) { fail error(mut ctx, "error", "Spec path '${shown}' is not a regular file.", hint) }
+    // Python also reads UTF-16 and UTF-32, and words its own errors for files it can't read.
+    let raw = files.read(path) catch { _ => fail project.Stop.Defer }
+    let body: view [u8] = if raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { raw[3..] } else { raw[..] }
+    if seq.contains(body, 0) { fail project.Stop.Defer }
+    let source = match text.utf8(body) { .Some(v) => v, .None => fail project.Stop.Defer }
+    let data = match json.parse(source) {
+        .Ok(d) => d
+        .Err(why) => {
+            let message = if text.rfind(why, ": line ") is .Some(at) { why[..at].clone() } else { why }
+            fail error(mut ctx, "invalid_spec", "Spec file '${shown}' is not valid JSON: ${message}.", "Fix the JSON syntax and retry.")
+        }
+    }
+    let errors = validate_spec(data)
+    if !errors.is_empty() {
+        fail fail_(mut ctx, json.obj([
+            ("command", .Str("check-spec")),
+            ("status", .Str("invalid_spec")),
+            ("message", .Str("Spec file does not match the supported check-spec schema.")),
+            ("errors", json.arr(errors)),
+            (
+                "suggestion",
+                .Str("Use features like {\"name\":\"bolt_holes\",\"type\":\"cylinder\",\"diameter_mm\":12,\"count\":6}, {\"name\":\"mounts\",\"type\":\"positioned_cylinders\",\"axis\":\"z\",\"diameter_mm\":3,\"positions_mm\":[[3,3],[25.17,3]]}, or {\"name\":\"usb_keepout\",\"type\":\"keepout\",\"box_mm\":[10.275,-2.3,0,17.895,-0.3,4.65]}."),
+            ),
+        ]))
+    }
+    (data, raw)
+}
+
+/// `uuid.uuid4().hex`.
+priv fn uuid4_hex() -> Result<str, str> needs { host.C } {
+    let b = host.random(16)
+    if b.len() != 16 { return .Err("The system gave no random bytes.") }
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    let out = ""
+    for byte in b { out.push(text.hex(byte.to_u64(), 2).clone()) }
+    .Ok(out)
+}
+
+/// `ctx.fail`, for a call that may have opted in to the experimental changes.
+priv fn fail_(mut ctx: project.Ctx, move payload: json.Json) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    let on = seq.any(ctx.argv, { a => a == changes_core.experimental.FLAG })
+    changes_core.experimental.emit(mut ctx, payload, on)
+    .Exit(1)
+}
+
+priv fn usage_error() -> json.Json {
+    json.obj([
+        ("command", .Str("check-spec")),
+        ("status", .Str("error")),
+        ("message", .Str("Use FILE SPEC_FILE, or a retained REVISION_ID with optional --complete.")),
+    ])
+}
+
+/// The receipt of a retained revision, completed first with `--complete`.
+priv fn revision(mut ctx: project.Ctx, file: str, has_spec: bool, complete: bool) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    if has_spec {
+        return revision_refuse(mut ctx, json.obj([
+            ("command", .Str("check-spec")),
+            ("status", .Str("error")),
+            (
+                "message",
+                .Str("A retained revision uses its pinned requirements; create a successor to change them."),
+            ),
+        ]))?
+    }
+    match (try receipt(mut ctx, file, complete)) {
+        .Ok(out) => changes_core.experimental.emit(mut ctx, out, true)
+        .Err(e) => if e.kind == versioning.Kind.Unported { fail project.Stop.Defer } else {
+            revision_refuse(mut ctx, json.obj([
+                ("command", .Str("check-spec")),
+                ("status", .Str("error")),
+                ("message", .Str(e.message)),
+                ("revision_id", .Str(text.copy(file))),
+                (
+                    "suggestion",
+                    .Str("Use a returned revision ID and its selected build directory. Retry --complete to recover checks or an interrupted automatic acceptance; it never executes CAD again."),
+                ),
+            ]))?
+        }
+    }
+}
+
+priv fn revision_refuse(mut ctx: project.Ctx, move payload: json.Json) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    changes_core.experimental.emit(mut ctx, payload, true)
+    fail .Exit(1)
+}
+
+priv fn receipt(mut ctx: project.Ctx, file: str, complete: bool) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
+    let store = changes_core.store.ChangeStore.new(ctx.layout.build_root)
+    let started_ns = clock.now_ns()
+    // Read the operation first: a committed acceptance then has completed evidence.
+    let automatic = if complete { json.Json.Null } else { changes_core.promotion.PromotionStore.new(store.root).automatic_fields(file, false)? }
+    let checked = if complete { store.complete_checks(file)? } else {
+        let read = store.read_checks(file)?
+        read.update(automatic)
+        read
+    }
+    let saved = store.read(file)?
+    let receipt = checked.at("receipt").to_owned()
+    let geometry: Option<str> = if (seq.find(saved.at("candidate").at("inputs").items(), { a => text.is(a.at("role").str(), "geometry") })) is .Some(a) { .Some(paths.join(store.root, a.at("path").str() ?? "").clone()) } else { .None }
+    let readiness: Vec<(str, json.Json)> = []
+    if geometry is .Some(geometry) {
+        let core_path = if paths.parent(geometry) is .Some(p) && paths.parent(p) is .Some(p) { paths.join(p, "core.json") } else { "" }
+        let core = versioning.need(versioning.read_json(core_path)?, "response")?.to_owned()
+        changes_core.intent.project_intent(mut core, geometry)?
+        for key in ["geometry_readiness", "intent_validation", "delivery_readiness", "message"] { if core.get(key) is .Some(value) { readiness.push((key.clone(), value.to_owned())) } }
+    }
+    let warnings: Vec<str> = []
+    let home = viewer.live.Home.for_layout(ctx.layout) catch { f => fail versioning.Error.from_fault(f) }
+    if complete {
+        if change_geometry.prepare(home, store.root, file, false) is .Err(e) { warnings.push("Checks saved, but candidate view could not update: ${e}") }
+    }
+    let advanced = checked.at("current_advanced").truthy()
+    if advanced {
+        let accepted = checked.at("accepted_version_after")
+        let label = "v${versioning.py_str(accepted.at("version"))} · ${versioning.py_str(accepted.at("label"))}"
+        if viewer.live.record_failure(home, store.root, label, "accepted_without_viewer", started_ns) is .Err(e) { warnings.push("Accepted, but live viewer status could not update: ${e}") }
+    }
+    let root_option = if ctx.layout.configured() { " --build-dir ${shlex.quote(store.root.clone())}" } else { "" }
+    let notes: Vec<str> = [
+        "Check results and the promotion decision are separate: passing checks accept only a still-active normal-run intent. Staged or superseded work stays unaccepted. Reads never change current.",
+    ]
+    let actions: Vec<str> = []
+    if advanced {
+        let step = versioning.need_str(versioning.need(checked, "outputs")?, "step")?
+        actions.push("agentcad view ${shlex.quote(ctx.layout.response_path(paths.join(store.root, step)))}${root_option} — inspect the accepted model")
+    } else if text.is(checked.at("promotion").at("outcome").str(), "not_promoted") {
+        notes.push("The final promotion receipt preserves evidence at refusal time, which may differ from the latest check receipt. Repeating --complete cannot reopen that decision; reconcile the selected revisions before a new attempt.")
+        actions.push("agentcad context${root_option} — inspect the working and accepted revisions before a new attempt")
+    }
+    let out = json.obj([("command", .Str("check-spec")), ("status", .Str("success"))])
+    out.update(checked)
+    for (key, value) in move readiness { out.set(key, value) }
+    let state: json.Json = if receipt.truthy() { versioning.need(receipt, "validation_state")?.to_owned() } else { json.Json.Str("pending") }
+    let passed: json.Json = if receipt.truthy() { versioning.need(receipt, "promotion_ready")?.to_owned() } else { json.Json.Bool(false) }
+    out.set("validation_state", state)
+    out.set("passed", passed)
+    out.set("current_advanced", .Bool(advanced))
+    out.set("geometry", json.of(geometry))
+    out.set("notes", json.arr(notes))
+    if !warnings.is_empty() { out.set("warnings", json.arr(warnings)) }
+    if !actions.is_empty() { out.set("next_actions", json.arr(actions)) }
+    out.set("more_at", .Str("agentcad docs check-spec"))
+    out
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let file = (args.str("file") ?? "").to_owned()
+    let on = args.flag("experimental_changes")
+    let complete = args.flag("complete")
+    let retained = file.starts_with("r_") && !files.exists(file)
+    if complete || retained {
+        if !on {
+            fail changes_core.experimental.stop(
+                mut ctx,
+                changes_core.experimental.required(changes_core.experimental.DEFAULT_REQUIRED),
+                false,
+            )
+        }
+        if complete {
+            if (try ctx.layout.preflight()) is .Err(f) { fail changes_core.experimental.fault(mut ctx, f, on) }
+        }
+    }
+    // Python leaves no session log line for a read of a retained revision.
+    if retained && !complete { ctx.quiet = true }
+    if retained { return revision(mut ctx, file, args.str("spec_file").is_some(), complete)? }
+    if complete { fail fail_(mut ctx, usage_error()) }
+    let spec_file = match args.str("spec_file") {
+        .Some(s) => s.to_owned()
+        .None => fail fail_(mut ctx, usage_error())
+    }
+    let spec_path = geom_step.posix(spec_file)
+    let (spec, spec_bytes) = load_spec(mut ctx, spec_path)?
+    let detection = geom_step.detect.detect(file)
+    let category = (detection.str_at("category") ?? "").to_owned()
+    let size = detection.at("size_bytes").to_owned()
+    match category {
+        "missing" => return run_simple(mut ctx, "error", json.Json.Null, [
+            ("message", .Str("File '${file}' not found.")),
+            ("suggestion", .Str("Check the path and pass a STEP/STP/BREP file.")),
+        ])?
+        "not_a_file" => {
+            let reason = (detection.str_at("reason") ?? "not_a_regular_file").to_owned()
+            return run_simple(mut ctx, "error", json.Json.Null, [
+                ("message", .Str("Path '${file}' is not a regular file (${reason}).")),
+                ("suggestion", .Str("Pass a path to a STEP/STP/BREP file.")),
+            ])?
+        }
+        "empty" => return run_simple(mut ctx, "empty", detection.at("format").to_owned(), [
+            ("extension", detection.at("extension").to_owned()),
+            ("size_bytes", .Int(0)),
+            ("message", .Str("File '${file}' is empty.")),
+            ("suggestion", .Str("Re-export from your CAD tool; the file may be a failed write.")),
+        ])?
+        "malformed" => fail fail_(mut ctx, cmd_measure.malformed("check-spec", detection))
+        "tier0_brep" => {}
+        _ => return run_simple(mut ctx, "unsupported_format", detection.at("format").to_owned(), [
+            ("extension", detection.at("extension").to_owned()),
+            ("size_bytes", size),
+            ("message", .Str("check-spec currently supports STEP/STP/BREP source geometry only.")),
+            ("suggestion", .Str("Convert to STEP/STP/BREP first, then run `agentcad check-spec`.")),
+        ])?
+    }
+    let file_path = geom_step.posix(file)
+    let spec_sha = sha256.hex(spec_bytes)
+    let resolved = paths.resolve(file_path).clone()
+    let resolved_spec = paths.resolve(spec_path).clone()
+    // The declaration goes out first, so that a check that dies can't leave the file looking checked.
+    let declaration: Result<str, str> = match uuid4_hex() { .Ok(value) => declare_pending(file_path, spec_sha, spec, spec_path, value), .Err(e) => .Err(e) }
+    let declaration = match move declaration {
+        .Ok(id) => id
+        .Err(why) => fail error(mut ctx, "error", why, "Make the folder of the file writable and retry.")
+    }
+    let options = cmd_measure.Options.new()
+    options.precise_cylinders = seq.any(geom_base.list(spec, "features"), { f => text.is(f.str_at("type"), "positioned_cylinders") })
+    options.probe_boxes = {
+        let out: Vec<json.Json> = []
+        for f in geom_base.list(spec, "features") {
+            if match f.str_at("type") { .Some("keepout") | .Some("material") => true, _ => false } { out.push(f.at("box_mm").to_owned()) }
+        }
+        out
+    }
+    let measurement = match cmd_measure.payload(resolved, detection, options) {
+        .Ok(m) => m
+        .Err(why) => fail fail_(mut ctx, cmd_measure.unparsed("check-spec", detection, why))
+    }
+    // Intent expectations must not overwrite the structural geometry verdict, so the check works on a copy.
+    let copy = measurement.clone()
+    let result = check_measurement(mut copy, spec)
+    let unsupported = unchecked_requirements(spec)
+    if !unsupported.is_empty() {
+        let passed = result.at("passed").to_owned()
+        result.set("supported_passed", passed.clone())
+        result.set("passed", if seq.is(passed.bool(), false) { .Bool(false) } else { json.Json.Null })
+        result.set("unsupported_requirements", .Arr(unsupported))
+    }
+    let geometry = (if measurement.get("geometry_readiness") is .Some(g) && g.truthy() { Option<view json.Json>.Some(g) } else { Option<view json.Json>.None }).cloned() ?? measurement.at("delivery_readiness").to_owned()
+    let checked = changes_core.intent.make_check(geometry.str_at("artifact_sha256") ?? "", spec_sha, spec, spec_path, result, declaration)
+    let checks = changes_core.intent.save_check(file_path, checked, .Some(geometry), false) catch { why => fail error(mut ctx, "error", why.message, "Make the folder of the file writable and retry.") }
+    let metrics = measurement.at("metrics").to_owned()
+    let report = measurement.at("validation").to_owned()
+    let passed = result.at("passed").to_owned().truthy()
+    let next = if passed {
+        [
+            "record this check-spec result with the completed model",
+            "agentcad measure ${file_path} — inspect the measured inventory if you need details",
+        ]
+    } else {
+        [
+            "revise the CAD so each missing or failed feature matches the spec",
+            "agentcad check-spec ${file_path} ${spec_path} — rerun after revision",
+        ]
+    }
+    result.update(json.obj([
+        ("command", .Str("check-spec")),
+        ("status", .Str("success")),
+        ("file", .Str(resolved.clone())),
+        ("spec_file", .Str(resolved_spec)),
+        ("format_detected", detection.at("format").to_owned()),
+        ("extension", detection.at("extension").to_owned()),
+        ("size_bytes", detection.at("size_bytes").to_owned()),
+        ("validity", cmd_measure.validity_from_metrics(metrics, .Some(report))),
+        ("metrics", metrics),
+        ("validation", report.clone()),
+        ("is_valid", report.at("is_valid").to_owned()),
+        ("delivery_readiness", geometry.clone()),
+        ("next_actions", json.arr(next)),
+        ("more_at", .Str("agentcad docs check-spec")),
+    ]))
+    if (try changes_core.intent.project_checks(mut result, file_path, checks)) is .Err(why) { fail error(mut ctx, "error", why.message, "Restore the file and retry.") }
+    let current = seq.find(checks, { c => c.get("identity") == checked.get("identity") })
+    if (if current is .Some(c) { c.get("declaration_id") != checked.get("declaration_id") } else { true }) {
+        result.set("superseded", .Bool(true))
+        let owned = if current is .Some(c) && c.get("declaration_id") is .Some(d) { d.truthy() } else { false }
+        let lead = if owned { "This check was superseded by a newer declaration of the same policy. " } else { "Saved declaration ownership is unavailable; this check cannot settle the policy. " }
+        let message = "${lead}${changes_core.intent.intent_message(result.at("intent_validation").to_owned())}"
+        result.set("message", .Str(message))
+    }
+    if (!(if result.at("delivery_readiness").get("ready") is .Some(r) { r.truthy() } else { false })) {
+        let intent = result.at("intent_validation").to_owned()
+        let blockers: Vec<view json.Json> = [seq.lent(c) for c in geom_base.list(intent, "checks") if !text.is(c.str_at("status"), "pass")]
+        let actions: Vec<str> = if blockers.is_empty() {
+            ["agentcad measure ${shlex.quote(file_path)} --no-daemon — inspect the geometry delivery blockers"]
+        } else {
+            let target: Option<view str> = {
+                let answer: Option<view str> = .None
+                for c in blockers {
+                    if c.str_at("spec_file") is .Some(found) {
+                        if !found.is_empty() {
+                            answer = .Some(found)
+                            break
+                        }
+                    }
+                }
+                answer
+            }
+            [
+                "resolve the current declared specification blockers before delivery",
+                match target {
+                    .Some(t) => "agentcad check-spec ${shlex.quote(file_path)} ${shlex.quote(t)} --no-daemon — recheck the current specification after repair"
+                    .None => "agentcad docs check-spec — restore the saved evidence and recheck affected specifications"
+                },
+            ]
+        }
+        result.set("next_actions", json.arr(actions))
+    }
+    changes_core.experimental.emit(mut ctx, result, on)
+}
+
+priv fn run_simple(mut ctx: project.Ctx, status: str, move format: json.Json, move rest: Vec<(str, json.Json)>) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let items: Vec<(str, json.Json)> = [("command", json.Json.Str("check-spec")), ("status", .Str(text.copy(status))), ("format_detected", format)]
+    for item in move rest { items.push(item) }
+    fail fail_(mut ctx, json.obj(items))
+}
+
+priv fn declare_pending(file_path: str, spec_sha: str, spec: json.Json, spec_path: str, move id: str) -> Result<str, str> needs { host.C, std.sys.Clock, std.sys.Fs } {
+    let sha = geom_build.file_sha256(file_path)?
+    let pending = changes_core.intent.make_check(sha, spec_sha, spec, spec_path, json.obj([]), id)
+    let _ = match (try changes_core.intent.save_check(file_path, pending, .None, true)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    .Ok(id)
+}

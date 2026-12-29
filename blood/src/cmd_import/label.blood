@@ -1,0 +1,21 @@
+// `_safe_label`. `alnum.txt` holds the non-ASCII ranges for which Python's `str.isalnum` is true.
+namespace cmd_import.label
+
+priv fn alnum(c: u32) -> bool {
+    if c < 128 { return text.is_ascii_alnum(c) }
+    for line in std.text.lines_views(cmd_import.label.texts.ALNUM_TXT) {
+        let ends = std.text.split_views(line, " ")
+        if ends.len() == 2 && (text.u32_radix(ends[0], 16) ?? 1) <= c && c <= (text.u32_radix(ends[1], 16) ?? 0) { return true }
+    }
+    false
+}
+
+/// A label that can name a folder.
+pub fn safe(text_: str) -> str {
+    let found = {
+        let out = ""
+        for c in text_.chars() { out.push_scalar(if alnum(c) || c == '-' || c == '_' { c } else { '_' }) }
+        out
+    }
+    if found.is_empty() { "import" } else { found }
+}

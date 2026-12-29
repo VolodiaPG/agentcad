@@ -1,0 +1,40 @@
+// The commands that show models: `view`, `viewer` and `parts view`.
+namespace cmd_viewer
+
+pub fn text(args: cmdline.Args, name: str) -> Option<str> { args.str(name).cloned() }
+
+pub fn tri(args: cmdline.Args, name: str) -> Option<bool> { args.get(name).bool() }
+
+/// The ViewerConfig options that `view` and `viewer` share.
+pub fn flags(args: cmdline.Args) -> viewer.config.Flags {
+    viewer.config.Flags {
+        config_json: text(args, "config_json"),
+        mode: text(args, "viewer_mode"),
+        camera_preset: text(args, "camera_preset"),
+        isolate_ids: args.list("isolate_ids"),
+        hide_ids: args.list("hide_ids"),
+        focus_id: text(args, "focus_id"),
+        isolate_group_ids: args.list("isolate_group_ids"),
+        hide_group_ids: args.list("hide_group_ids"),
+        focus_group_id: text(args, "focus_group_id"),
+        ghost_rest: tri(args, "ghost_rest"),
+        comments_open: tri(args, "comments_open"),
+        spec_open: tri(args, "spec_open"),
+        section_spec: text(args, "section_spec"),
+        section_flip: tri(args, "section_flip"),
+        label: text(args, "handoff_label"),
+        note: text(args, "handoff_note"),
+        entity_ids: args.list("entity_ids"),
+    }
+}
+
+pub fn selected_entities(config: Option<json.Json>) -> Vec<str> {
+    if config is .Some(c) && c.get("handoff") is .Some(h) && h.get("selected_entity_ids") is .Some(v) { [found for s in v.items() if s.str().cloned() is .Some(found)] } else { [] }
+}
+
+/// The error response of a command, with exit status 1.
+pub fn refuse(mut ctx: project.Ctx, command: str, move message: str, move extra: Vec<(str, json.Json)>) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    let payload = json.obj([("command", .Str(text.copy(command))), ("status", .Str("error")), ("message", .Str(message))])
+    payload.update(json.obj(extra))
+    ctx.fail_(payload)
+}

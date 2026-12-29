@@ -1,0 +1,438 @@
+// geometry_query.py: strict validation and normalization of exact queries.
+namespace geom_search.query
+
+pub fn invalid(message: str) -> inspection.Failure { inspection.Failure.of("InvalidQuery", text.copy(message), "invalid_geometry_query") }
+
+/// What Python's `ValueError` or `TypeError` inside `parse_query` turns into.
+priv fn wrapped(why: str) -> inspection.Failure { invalid("Invalid query JSON: ${why}") }
+
+priv const KINDS: [str; 5] = ["edge", "face", "occurrence", "part", "solid"]
+
+priv const SURFACES: [str; 11] = [
+    "bezier",
+    "bspline",
+    "cone",
+    "cylinder",
+    "extrusion",
+    "offset",
+    "other",
+    "plane",
+    "revolution",
+    "sphere",
+    "torus",
+]
+
+priv const CURVES: [str; 10] = [
+    "bezier",
+    "bspline",
+    "circle",
+    "degenerate",
+    "ellipse",
+    "hyperbola",
+    "line",
+    "offset",
+    "other",
+    "parabola",
+]
+
+priv const COMMON: [str; 7] = ["id", "part_id", "occurrence_id", "dimensions", "bounds", "location", "plane"]
+
+priv fn allowed(kind: str) -> Vec<str> {
+    let out = COMMON.to_vec()
+    out.push("relation")
+    let own: Vec<str> = match kind {
+        "face" => ["surface_type", "area", "radius", "diameter", "orientation", "axis"]
+        "edge" => ["curve_type", "length", "radius", "diameter", "orientation", "axis"]
+        "solid" => ["volume"]
+        _ => ["volume", "placement"]
+    }
+    seq.append(mut out, own)
+    out
+}
+
+/// A test of membership in a set, which an unhashable value fails with a `TypeError`.
+priv fn one_of(value: json.Json, choices: [str]) -> bool fails { inspection.Failure } {
+    match value {
+        .Arr(_) => fail wrapped("unhashable type: 'list'")
+        .Obj(_) => fail wrapped("unhashable type: 'dict'")
+        .Str(s) => seq.any(choices, { c => c == s })
+        _ => false
+    }
+}
+
+priv fn object(value: json.Json, allowed: [str], required: [str]) fails { inspection.Failure } {
+    let fits = value.is_obj() && seq.all(value.entries(), { pair => seq.any(allowed, { a => a == pair.0 }) })
+        && seq.all(required, { r => value.has(r) })
+    if fits { return }
+    fail invalid(
+        "Expected an object with ${object_list(allowed)}; required: ${if required.is_empty() { "none" } else { object_list(required) }}.",
+    )
+}
+
+priv fn object_list(items: [str]) -> str {
+    let out = items.to_vec()
+    out.sort()
+    text.join(out, ", ")
+}
+
+priv const NUMERIC: str = "Use finite numeric values with nonnegative tolerances and measurements."
+
+priv fn number(value: json.Json, nonnegative: bool) -> json.Json fails { inspection.Failure } {
+    match value {
+        .Int(v) if !nonnegative || v >= 0 => value.clone()
+        .Float(v) if v.is_finite() && (!nonnegative || v >= 0.0) => value.clone()
+        _ => fail invalid(NUMERIC)
+    }
+}
+
+priv fn float(value: json.Json) -> f64 { value.num() ?? 0.0 }
+
+priv fn vector(value: json.Json, direction: bool) -> Vec<json.Json> fails { inspection.Failure } {
+    let items: view Vec<json.Json> = match value {
+        .Arr(v) if v.len() == 3 => v
+        _ => fail invalid("Use a three-number [x, y, z] vector.")
+    }
+    let out: Vec<json.Json> = []
+    for item in items { out.push(number(item, false)?) }
+    if direction {
+        let magnitude = {
+            let best = 0.0f64
+            for v in out { best = best.max(float(v).abs()) }
+            best
+        }
+        if magnitude == 0.0 { fail invalid("A direction or plane normal must be nonzero.") }
+        let reduced: Vec<f64> = [float(v) / magnitude for v in out]
+        let norm = geom_base.dist(reduced, [0.0, 0.0, 0.0])
+        out = [json.Json.Float(v / norm) for v in reduced]
+    }
+    out
+}
+
+/// The factor of a unit: millimetres per unit, which stays an integer where Python's does.
+priv fn scale(units: json.Json, power: u32) -> json.Json fails { inspection.Failure } {
+    let suffix = if power == 1 { "" } else { "${power}" }
+    let factors: [(str, json.Json); 4] = [("mm", .Int(1)), ("cm", .Int(10)), ("m", .Int(1000)), ("in", .Float(25.4))]
+    for (name, factor) in factors {
+        if text.is(units.str(), "${name}${suffix}") {
+            return match factor {
+                .Int(v) => .Int(if power == 3 { v * v * v } else { if power == 2 { v * v } else { v } })
+                other => .Float(num.powi(float(other), power.to_i32()))
+            }
+        }
+    }
+    let names: Vec<str> = ["${f.0}${suffix}" for f in factors]
+    fail invalid("Use explicit units: ${text.join(names, ", ")}.")
+}
+
+priv fn times(value: json.Json, factor: json.Json) -> json.Json fails { inspection.Failure } {
+    let product = match (value, factor) {
+        (.Int(a), .Int(b)) => match try a.checked_mul(b) {
+            .Ok(v) => json.Json.Int(v)
+            .Err(_) => json.Json.Float(a.to_f64() * b.to_f64())
+        }
+        _ => json.Json.Float(float(value) * float(factor))
+    }
+    number(product, false)?
+}
+
+priv fn measurement(value: json.Json, power: u32) -> json.Json fails { inspection.Failure } {
+    object(value, ["min", "max", "value", "tolerance", "units"], ["units"])?
+    if !(measurement_has(value, "min") || measurement_has(value, "max") || measurement_has(value, "value"))
+        || (measurement_has(value, "value") && (measurement_has(value, "min") || measurement_has(value, "max"))) {
+        fail invalid("A measurement needs min/max or value, with explicit units and optional tolerance.")
+    }
+    let factor = scale(value.at("units"), power)?
+    let result = json.obj([])
+    for (key, item) in value.entries() {
+        if key == "units" { continue }
+        let scaled = times(number(item, true)?, factor)?
+        result.set(key, number(scaled, true)?)
+    }
+    if !result.has("tolerance") { result.set("tolerance", .Int(0)) }
+    let low = if result.get("min") is .Some(value) { float(value) } else { 0.0 }
+    let high = if result.get("max") is .Some(value) { float(value) } else { std.f64.INFINITY }
+    if low > high { fail invalid("Measurement min must be <= max.") }
+    result.set("units", .Str(if power == 1 { "mm" } else { "mm${power}" }))
+    result
+}
+
+priv fn measurement_has(value: json.Json, k: str) -> bool { value.has(k) }
+
+/// `(part|occurrence|solid|face|edge)_v[1-9][0-9]*_[1-9][0-9]*`: its kind.
+priv fn id_kind(value: json.Json) -> Option<str> {
+    if value.str() is .Some(id) && geom_manifest.parse_id(id) is .Some(p) { .Some(p.0.clone()) } else { .None }
+}
+
+priv fn identifiers(value: json.Json, kind: Option<view str>) -> json.Json fails { inspection.Failure } {
+    let values: Vec<json.Json> = match value { .Arr(v) => v.clone(), other => [other.clone()] }
+    if values.is_empty() || values.len() > 1000 { fail invalid("ID filters need 1..1000 typed IDs.") }
+    let out: Vec<str> = []
+    for item in values {
+        match id_kind(item) {
+            .Some(found) if if kind is .Some(k) { k == found } else { true } => out.push((item.str() ?? "").to_owned())
+            _ => fail invalid("Use typed ${kind ?? "geometry"} IDs returned by this baseline.")
+        }
+    }
+    out.sort()
+    out.dedup()
+    json.arr(out)
+}
+
+priv fn angle(value: json.Json) -> json.Json fails { inspection.Failure } {
+    let angle = match value.get("angle_tolerance_deg") {
+        .Some(v) => number(v, true)?
+        .None => json.Json.Float(1.0e-6)
+    }
+    if float(angle) > 90.0 { fail invalid("angle_tolerance_deg must be <=90.") }
+    angle
+}
+
+priv fn scaled_vector(value: json.Json, factor: json.Json) -> json.Json fails { inspection.Failure } {
+    let out: Vec<json.Json> = []
+    for v in move vector(value, false)? { out.push(times(v, factor)?) }
+    .Arr(out)
+}
+
+priv fn tolerance(value: json.Json, factor: json.Json) -> json.Json fails { inspection.Failure } { times(number(value, true)?, factor)? }
+
+priv fn direction(value: json.Json, axis: bool) -> json.Json fails { inspection.Failure } {
+    let fields: Vec<str> = ["direction", "angle_tolerance_deg"]
+    let required: Vec<str> = ["direction"]
+    if axis {
+        seq.append(mut fields, ["origin", "units", "tolerance"])
+        seq.append(mut required, ["origin", "units", "tolerance"])
+    } else { fields.push("sense") }
+    object(value, fields, required)?
+    let toward = vector(value.at("direction"), true)?
+    let result = json.obj([("direction", .Arr(toward)), ("angle_tolerance_deg", angle(value)?)])
+    if axis {
+        let factor = scale(value.at("units"), 1)?
+        result.set("origin", scaled_vector(value.at("origin"), factor)?)
+        result.set("units", .Str("mm"))
+        result.set("tolerance", tolerance(value.at("tolerance"), factor)?)
+    } else {
+        let sense = value.get("sense").cloned() ?? .Str("either")
+        if !one_of(sense, ["same", "either"])? { fail invalid("orientation.sense must be same or either.") }
+        result.set("sense", sense)
+    }
+    result
+}
+
+priv fn spatial(value: json.Json, field: str) -> json.Json fails { inspection.Failure } {
+    if field == "bounds" {
+        object(value, ["min", "max", "relation", "units", "tolerance"], ["min", "max", "relation", "units"])?
+        if !one_of(value.at("relation"), ["contained", "intersects"])? { fail invalid("bounds.relation must be contained or intersects (bounding boxes).") }
+        let factor = scale(value.at("units"), 1)?
+        let (low, high) = (vector(value.at("min"), false)?, vector(value.at("max"), false)?)
+        if ({
+            let found = false
+            for i in 0..std.num.min(low.len(), high.len()) {
+                if float(low[i]) > float(high[i]) {
+                    found = true
+                    break
+                }
+            }
+            found
+        }) { fail invalid("bounds.min must be <= bounds.max on every axis.") }
+        let slack = value.get("tolerance").cloned() ?? .Int(0)
+        return json.obj([
+            ("min", spatial_scaled(factor, low)?),
+            ("max", spatial_scaled(factor, high)?),
+            ("relation", value.at("relation").to_owned()),
+            ("units", .Str("mm")),
+            ("tolerance", tolerance(slack, factor)?),
+        ])
+    }
+    if field == "location" || field == "placement" {
+        object(value, ["origin", "units", "tolerance", "rotation"], ["origin", "units", "tolerance"])?
+        if field == "location" && value.has("rotation") { fail invalid("rotation is supported only on placement.") }
+        let factor = scale(value.at("units"), 1)?
+        let origin = scaled_vector(value.at("origin"), factor)?
+        let result = json.obj([("origin", origin), ("units", .Str("mm")), ("tolerance", tolerance(value.at("tolerance"), factor)?)])
+        if value.get("rotation") is .Some(matrix) {
+            if !(matrix is .Arr(v) && v.len() == 3) { fail invalid("placement.rotation needs a 3x3 matrix.") }
+            let rows: Vec<json.Json> = []
+            for row in matrix.items() { rows.push(.Arr(vector(row, false)?)) }
+            result.set("rotation", .Arr(rows))
+        }
+        return result
+    }
+    object(
+        value,
+        ["origin", "normal", "units", "tolerance", "relation"],
+        ["origin", "normal", "units", "tolerance", "relation"],
+    )?
+    if !one_of(value.at("relation"), ["coplanar", "intersecting"])? { fail invalid("plane.relation must explicitly be coplanar or intersecting.") }
+    let factor = scale(value.at("units"), 1)?
+    let origin = scaled_vector(value.at("origin"), factor)?
+    let normal = vector(value.at("normal"), true)?
+    json.obj([
+        ("origin", origin),
+        ("normal", .Arr(normal)),
+        ("units", .Str("mm")),
+        ("tolerance", tolerance(value.at("tolerance"), factor)?),
+        ("relation", value.at("relation").to_owned()),
+    ])
+}
+
+priv fn spatial_scaled(factor: json.Json, items: [json.Json]) -> json.Json fails { inspection.Failure } {
+    let out: Vec<json.Json> = []
+    for v in items { out.push(times(v, factor)?) }
+    .Arr(out)
+}
+
+priv fn filters(value: json.Json, kind: str, depth: u64, mut counter: u64) -> json.Json fails { inspection.Failure } {
+    counter += 1
+    if depth > 12 || counter > 100 { fail invalid("Query exceeds 12 nesting levels or 100 filter nodes.") }
+    let fields = allowed(kind)
+    seq.append(mut fields, ["all", "any", "not"])
+    object(value, fields, [])?
+    let result = json.obj([])
+    for (field, item) in value.entries() {
+        let name = field
+        let out = match name {
+            "all" | "any" => {
+                if !(item is .Arr(v) && !v.is_empty()) { fail invalid("${name} needs a nonempty list of filter objects.") }
+                let nodes: Vec<json.Json> = []
+                for node in item.items() { nodes.push(filters(node, kind, depth + 1, mut counter)?) }
+                json.Json.Arr(nodes)
+            }
+            "not" => filters(item, kind, depth + 1, mut counter)?
+            "id" => identifiers(item, .None)?
+            "part_id" => identifiers(item, .Some("part"))?
+            "occurrence_id" => identifiers(item, .Some("occurrence"))?
+            "area" => measurement(item, 2)?
+            "volume" => measurement(item, 3)?
+            "length" | "radius" | "diameter" => measurement(item, 1)?
+            "dimensions" => {
+                object(item, ["x", "y", "z"], [])?
+                if item.entries().is_empty() { fail invalid("dimensions needs at least one x/y/z measurement.") }
+                let out = json.obj([])
+                for (axis, v) in item.entries() { out.set(axis, measurement(v, 1)?) }
+                out
+            }
+            "surface_type" | "curve_type" => {
+                let choices: Vec<str> = if name == "surface_type" { SURFACES.to_vec() } else { CURVES.to_vec() }
+                let values: Vec<json.Json> = match item { .Arr(v) => v.clone(), other => [other.clone()] }
+                if (values.is_empty()
+                    || seq.any(values, { v => !(if v.str() is .Some(s) { seq.any(choices, { c => c == s }) } else { false }) })) { fail invalid("${name} supports: ${text.join(choices, ", ")}.") }
+                let names: Vec<str> = [found for v in values if v.str().cloned() is .Some(found)]
+                names.sort()
+                names.dedup()
+                json.arr(names)
+            }
+            "orientation" => direction(item, false)?
+            "axis" => direction(item, true)?
+            "relation" => relation(item)?
+            _ => spatial(item, name)?
+        }
+        result.set(name, out)
+    }
+    result
+}
+
+priv fn relation(item: json.Json) -> json.Json fails { inspection.Failure } {
+    object(item, ["type", "to", "distance", "tolerance", "units", "angle_tolerance_deg"], ["type", "to"])?
+    if !one_of(item.at("type"), ["adjacent", "shared_axis", "coaxial", "distance"])? { fail invalid("relation.type must be adjacent, shared_axis, coaxial or distance.") }
+    let _ = identifiers(item.at("to"), .None)?
+    if item.at("to").str().is_none() { fail invalid("relation.to needs one typed ID.") }
+    let kind: view str = item.at("type").str() ?? ""
+    let axial = kind == "shared_axis" || kind == "coaxial"
+    let required: Vec<str> = if kind == "distance" { ["distance"] } else if axial { ["units", "tolerance"] } else { [] }
+    let permitted: Vec<str> = ["type", "to"]
+    seq.append(mut permitted, required)
+    if axial { permitted.push("angle_tolerance_deg") }
+    let needed: Vec<str> = ["type", "to"]
+    seq.append(mut needed, required)
+    object(item, permitted, needed)?
+    let out = json.obj([("type", .Str(kind.to_owned())), ("to", item.at("to").to_owned())])
+    if item.get("distance") is .Some(distance) { out.set("distance", measurement(distance, 1)?) }
+    if axial {
+        let factor = scale(item.at("units"), 1)?
+        out.set("units", .Str("mm"))
+        out.set("tolerance", tolerance(item.at("tolerance"), factor)?)
+        out.set("angle_tolerance_deg", angle(item)?)
+    }
+    out
+}
+
+/// The first key that an object of this valid JSON text holds twice, as `object_pairs_hook` meets them.
+priv fn duplicate(text_: str) -> Option<str> {
+    let bytes = text.bytes(text_)
+    let stack: Vec<(Set<str>, Option<str>)> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        match bytes[i] {
+            '{' => stack.push((Set.new(), .None))
+            '}' => if stack.try_pop() is .Some((_, .Some(key))) { return .Some(key) }
+            '"' => {
+                let start = i
+                i += 1
+                while i < bytes.len() && bytes[i] != '"' {
+                    if bytes[i] == '\\' { i += 1 }
+                    i += 1
+                }
+                let after = i + 1
+                while after < bytes.len() && std.text.is_ascii_space(bytes[after]) { after += 1 }
+                if seq.is(seq.get(bytes, after), ':') {
+                    let key = duplicate_key(text_, start, i + 1)
+                    if !stack.is_empty() {
+                        let top = stack.len() - 1
+                        if !stack[top].0.insert(key.clone()) && stack[top].1.is_none() { stack[top].1 = .Some(key) }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `parse_query` of the command line's text.
+pub fn parse(text_: str) -> json.Json fails { inspection.Failure } {
+    if text_.len() > 65536 { fail invalid("Query JSON must be <=64 KiB.") }
+    let query = match json.parse(text_) { .Ok(v) => v, .Err(why) => fail wrapped(why) }
+    if duplicate(text_) is .Some(key) { fail invalid("Duplicate query field: ${key}.") }
+    object(query, ["kind", "where", "result_mode"], ["kind"])?
+    let kind = query.text("kind").to_owned()
+    if !seq.contains(KINDS, kind) {
+        fail invalid("kind must be one of: ${text.join(KINDS, ", ")}.")
+    }
+    let mode = query.get("result_mode").cloned() ?? .Str("occurrences")
+    let known = one_of(mode, ["occurrences", "definitions"])?
+    if !known || (text.is(mode.str(), "definitions") && kind != "part" && kind != "occurrence") {
+        fail invalid("result_mode is occurrences (default); definitions grouping is supported for part/occurrence queries.")
+    }
+    let empty = json.obj([])
+    let counter: u64 = 0
+    let conditions = filters(query.get("where") ?? empty, kind, 0, mut counter)?
+    json.obj([("kind", .Str(kind)), ("where", conditions), ("result_mode", mode)])
+}
+
+/// `referenced_ids`
+pub fn referenced_ids(conditions: json.Json, mut out: Vec<str>) {
+    for (field, value) in conditions.entries() {
+        match field {
+            "id" | "part_id" | "occurrence_id" => for v in value.items() { if v.str().cloned() is .Some(found) { out.push(found) } }
+            "relation" => if value.str_at("to") is .Some(to) { out.push(to.to_owned()) }
+            "all" | "any" => for node in value.items() { referenced_ids(node, mut out) }
+            "not" => referenced_ids(value, mut out)
+            _ => {}
+        }
+    }
+}
+
+/// `in_range`
+pub fn in_range(value: Option<f64>, spec: json.Json) -> bool {
+    let .Some(value) = value else { return false }
+    let slack = float(spec.at("tolerance"))
+    if spec.get("value") is .Some(wanted) { return (value - float(wanted)).abs() <= slack }
+    let low = if spec.get("min") is .Some(value) { float(value) } else { std.f64.NEG_INFINITY }
+    let high = if spec.get("max") is .Some(value) { float(value) } else { std.f64.INFINITY }
+    value >= low - slack && value <= high + slack
+}
+
+priv fn duplicate_key(text_: str, start: u64, end: u64) -> str {
+    if std.text.get_view(text_, start, end) is .Some(s) && json.parse(s) is .Ok(j) { (j.str() ?? "").to_owned() } else { "" }
+}

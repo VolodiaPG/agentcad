@@ -1,0 +1,83 @@
+// A second process that draws the previews while this one draws the comparison. It only writes picture files.
+// A forked copy would be cheaper, but macOS aborts a forked process that starts to draw.
+namespace cmd_run.beside
+
+/// The first argument of the program when it is started to draw. No command starts with it.
+priv const ARGUMENT: str = "__run-previews"
+
+/// How long the drawing may take, in seconds.
+priv const BUDGET: f64 = 60.0
+
+pub struct Beside {
+    child: host.Child,
+    times: str,
+}
+
+/// `shapes` is the file that the script's process handed over: the whole result, then each part.
+pub fn Beside.start(pictures: cmd_run.build.Pictures, shapes: str, folder: str) -> Option<Beside> needs { host.C, std.sys.Fs, std.sys.Process } {
+    let request = paths.join(folder, "previews-request.json")
+    let times = paths.join(folder, "previews.json")
+    let body = json.obj([
+        ("shapes", .Str(text.copy(shapes))),
+        ("folder", .Str(pictures.folder.clone())),
+        ("times", .Str(times.clone())),
+        ("ids", json.arr(pictures.ids)),
+        ("colors", .Arr([row.color.clone() for row in pictures.rows])),
+    ])
+    if (try files.write(request, text.bytes(body.dumps()))).is_err() { return .None }
+    let .Some(program) = (try std.sys.Process.self_path()).ok() else { return .None }
+    match host.spawn_detached([program, ARGUMENT, request], paths.cwd(), "/dev/null") {
+        .Ok(child) => .Some(Beside { child, times })
+        .Err(_) => .None
+    }
+}
+
+/// False if the drawing failed or hung. The process writes the times last, so they tell whether it finished.
+pub fn Beside.join(beside: Beside) -> bool needs { host.C, std.sys.Clock, std.sys.Fs } {
+    let started = std.sys.Clock.now()
+    while beside.child.running() {
+        if clock.since(started) >= BUDGET {
+            beside.child.terminate()
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    files.exists(beside.times)
+}
+
+priv fn draw(path: str) -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let request = project.read_json(path)?
+    let started = std.sys.Clock.now()
+    let loaded = kernel.call("load_parts", json.obj([("path", request.at("shapes").to_owned())]))?
+    let shapes: Vec<i64> = [found for s in loaded.at("shapes").items() if s.int() is .Some(found)]
+    if shapes.is_empty() { return .Err("no shape") }
+    let colors = request.at("colors").items()
+    let rows: Vec<render.scene.Part> = []
+    for i in 0..colors.len() {
+        let shape: Option<i64> = if colors.len() == 1 { .Some(shapes[0]) } else { seq.get(shapes, i + 1).cloned() }
+        rows.push(render.scene.Part { shape, color: colors[i].clone(), material: .None })
+    }
+    let pictures = cmd_run.build.Pictures {
+        whole: geom_base.Shape { at0: shapes[0] },
+        rows,
+        ids: [found.to_owned() for v in request.at("ids").items() if v.str() is .Some(found)],
+        folder: request.text("folder").to_owned(),
+    }
+    pictures.composite()?
+    let composite = cmd_run.track.milliseconds(started)
+    let parts_started = std.sys.Clock.now()
+    if !pictures.ids.is_empty() { pictures.each()? }
+    let times = request.text("times").to_owned()
+    let part = "${times}.part"
+    let body = json.arr([composite, cmd_run.track.milliseconds(parts_started)]).dumps()
+    files.write(part, text.bytes(body)) catch { e => return .Err(files.reason(e)) }
+    std.sys.Fs.rename(part, times) catch { e => return .Err(files.reason(e)) }
+    .Ok(())
+}
+
+/// The exit status, if this process was started to draw.
+pub fn draws(argv: [str]) -> Option<i32> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if argv[0] != ARGUMENT { return .None }
+    if argv.len() < 2 { return .Some(1) }
+    .Some(match draw(argv[1]) { .Ok(_) => 0, .Err(_) => 1 })
+}

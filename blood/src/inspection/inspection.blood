@@ -1,0 +1,76 @@
+// inspection_report.py, inspection_delivery.py, inspection_jobs.py and the modules under them.
+// `run` and `import` use what is in this file.
+namespace inspection
+
+/// A Python exception: its type's name, `str(exc)` and, where the class has one, `exc.reason`.
+pub struct Failure {
+    kind: str,
+    message: str,
+    reason: Option<str>,
+}
+
+pub fn Failure.new(kind: str, move message: str) -> Failure { Failure { kind: text.copy(kind), message, reason: .None } }
+
+pub fn Failure.of(kind: str, move message: str, reason: str) -> Failure {
+    Failure {
+        kind: text.copy(kind),
+        message,
+        reason: if reason.is_empty() { .None } else { .Some(text.copy(reason)) },
+    }
+}
+
+pub fn Failure.value(move message: str) -> Failure { Failure.new("ValueError", message) }
+
+pub fn Failure.from_fault(move f: project.layout.Fault) -> Failure { Failure.of("ProjectError", f.message, f.reason) }
+
+/// The arguments of `request_report`.
+pub struct Request {
+    step: str,
+    output_root: str,
+    layout: project.layout.Layout,
+    images: bool,
+    max_images: i64,
+    text_budget: i64,
+    /// None reads the meta.json beside the STEP file.
+    meta: Option<json.Json>,
+    background: bool,
+    wait_timeout: Option<f64>,
+    job_id: Option<str>,
+    action: Option<str>,
+    /// `get_project().describe()` or an empty object.
+    response_extra: json.Json,
+}
+
+/// What `request_report` returns. `result` is (payload, prepared); `prepared` has report, bundle (paths as text),
+/// media, omitted and analysis.
+pub struct Outcome {
+    job: json.Json,
+    result: Option<(json.Json, json.Json)>,
+    expired: bool,
+}
+
+/// `request_report`. `on_prepared` gets the job's status before it starts.
+pub fn request_report(request: Request, on_prepared: (json.Json) -> ()) -> Outcome needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } { inspection.jobs.request_report(request, on_prepared)? }
+
+/// `policy_values`: the checked budgets, or None when the caller gave none.
+/// `values` has the keys context_window, response_budget, response_text_budget, image_budget, vision_profile.
+pub fn policy_values(values: json.Json) -> Result<Option<json.Json>, str> { inspection.delivery.policy_values(values) }
+
+/// What `delivery_options` puts into the click context.
+pub struct Delivery {
+    policy: json.Json,
+    /// `str(Path(file).resolve())`
+    source: str,
+    argument: str,
+    exit_code: i32,
+}
+
+/// `apply_delivery`: saves the response snapshot and fits the printed response into the budgets.
+/// `payload` is already formatted for printing.
+pub fn apply_delivery(move payload: json.Json, layout: project.layout.Layout, delivery: Delivery) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } { inspection.delivery.apply(payload, layout, delivery, .None) }
+
+/// `compact_report`. The error is the text of `ReportBudgetError`.
+pub fn compact_report(report: json.Json) -> Result<json.Json, str> { (try inspection.report.compact_report(report)).map_err { move e => e.message } }
+
+/// `_estimated_tokens`: the report's estimate of a payload.
+pub fn estimated_tokens(payload: json.Json) -> i64 { inspection.report.estimated_tokens(payload) }

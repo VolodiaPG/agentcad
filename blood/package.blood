@@ -1,0 +1,12 @@
+Package {
+    name: "agentcad"
+    version: "0.8.5"
+    entry: "agentcad.main"
+    toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: ["ac_*"]
+        common: Link {
+            c_sources: ["native/cloud_http.c", "native/host.c", "native/programs.c", "native/worker.c"]
+        }
+    }
+}

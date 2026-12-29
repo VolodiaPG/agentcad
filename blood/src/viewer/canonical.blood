@@ -1,0 +1,167 @@
+// What every preview embeds and reports (canonical_viewer.py).
+namespace viewer.canonical
+
+/// Refuses an uninitialized configured build root, or a bad manifest, before anything is written.
+pub fn validate_project_for_view(layout: project.layout.Layout) needs { std.sys.Fs } fails { project.layout.Fault } {
+    if files.exists(layout.manifest_path()) {
+        let _ = layout.read_manifest(false)?
+        return
+    }
+    if layout.configured() { fail layout.missing_manifest() }
+}
+
+pub struct Recorded {
+    version: json.Json,
+    label: json.Json,
+    version_dir: str,
+    glb: Option<str>,
+    parts: Vec<json.Json>,
+    groups: Vec<json.Json>,
+    preview_png: Option<str>,
+    diff_side_png: Option<str>,
+    diff_overlay_png: Option<str>,
+    diff_volume_png: Option<str>,
+}
+
+pub fn existing_file(move path: str) -> Option<str> needs { std.sys.Fs } { if files.is_file(path) { .Some(path) } else { .None } }
+
+/// The assets of the recorded version that holds `file`.
+pub fn resolve_recorded_version_assets(layout: project.layout.Layout, file: str) -> Option<Recorded> needs { std.sys.Fs } {
+    if !files.is_file(layout.manifest_path()) { return .None }
+    let target = paths.resolve(file)
+    let manifest = (try layout.read_manifest(false)).ok()?
+    let versions_ = if manifest.get("versions") is .Some(v) { v.items().to_vec() } else { [] }
+    for back in 0..versions_.len() {
+        let entry = versions_[versions_.len() - 1 - back]
+        let .Some(version_dir) = (try layout.version_dir(entry)).ok() else { continue }
+        if !paths.is_relative_to(target, version_dir) { continue }
+        let meta = seq.flat(viewer.util.read_json(paths.join(version_dir, "meta.json")).ok()) ?? json.obj([])
+        return .Some(Recorded {
+            version: resolve_recorded_version_assets_field(meta, entry, "version"),
+            label: resolve_recorded_version_assets_field(meta, entry, "label"),
+            glb: existing_file(paths.join(version_dir, "output.glb")),
+            parts: resolve_recorded_version_assets_list(meta, "parts"),
+            groups: resolve_recorded_version_assets_list(meta, "groups"),
+            preview_png: existing_file(paths.join(version_dir, "preview.png")),
+            diff_side_png: existing_file(paths.join(version_dir, "diff_side.png")),
+            diff_overlay_png: existing_file(paths.join(version_dir, "diff_overlay.png")),
+            diff_volume_png: existing_file(paths.join(version_dir, "diff_volume.png")),
+            version_dir,
+        })
+    }
+    .None
+}
+
+priv fn resolve_recorded_version_assets_list(meta: json.Json, key: str) -> Vec<json.Json> { if meta.get(key) is .Some(v) { v.items().to_vec() } else { [] } }
+
+priv fn resolve_recorded_version_assets_field(meta: json.Json, entry: json.Json, key: str) -> json.Json {
+    (if meta.get(key) is .Some(first) { Option<view json.Json>.Some(first) } else { entry.get(key) }).cloned() ?? json.Json.Null
+}
+
+/// The arguments of `build_viewer_context`. A null or None is left out.
+pub struct Context {
+    root: Option<str>,
+    label: Option<json.Json>,
+    kind: str,
+    version: Option<json.Json>,
+    revision_id: Option<str>,
+    receipt_sha256: Option<str>,
+    view_id: Option<str>,
+    source: Option<str>,
+    models: Option<json.Json>,
+    live_url: Option<str>,
+    ensure_live_url: bool,
+}
+
+pub fn Context.empty() -> Context {
+    Context {
+        root: .None,
+        label: .None,
+        kind: "",
+        version: .None,
+        revision_id: .None,
+        receipt_sha256: .None,
+        view_id: .None,
+        source: .None,
+        models: .None,
+        live_url: .None,
+        ensure_live_url: false,
+    }
+}
+
+/// The `VIEWER_CONTEXT` that viewer.html embeds.
+pub fn build_viewer_context(home: viewer.live.Home, args: Context) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let url = args.live_url.clone()
+    if url.is_none() {
+        if args.root is .Some(root) {
+            if args.ensure_live_url { let _ = viewer.live.ensure_service(home) }
+            let version: Option<view json.Json> = if args.kind == "version" { seq.as_view(args.version) } else { .None }
+            url = viewer.live.live_project_url(
+                home,
+                root,
+                seq.as_view(args.view_id),
+                seq.as_view(args.revision_id),
+                version,
+            )?
+        }
+    }
+    let context = json.obj([("kind", .Str(args.kind.clone()))])
+    let model = json.obj([])
+    if args.version is .Some(v) {
+        context.set("version", v.clone())
+        model.set("version", v.clone())
+    }
+    if args.revision_id is .Some(v) {
+        context.set("revision_id", .Str(v.clone()))
+        model.set("revision_id", .Str(v.clone()))
+    }
+    if args.receipt_sha256 is .Some(v) {
+        context.set("receipt_sha256", .Str(v.clone()))
+        model.set("receipt_sha256", .Str(v.clone()))
+    }
+    if args.label is .Some(v) {
+        context.set("label", v.clone())
+        model.set("label", v.clone())
+    }
+    if args.source is .Some(v) {
+        context.set("source", .Str(v.clone()))
+        model.set("source", .Str(v.clone()))
+    }
+    if args.root is .Some(root) { context.set("project_root", .Str(paths.resolve(root).clone())) }
+    if url is .Some(u) { context.set("live_url", .Str(u)) }
+    context.set("models", match args.models { .Some(m) => m.clone(), .None => json.obj([("a", model)]) })
+    .Ok(context)
+}
+
+pub fn viewer_capabilities(project_viewer: json.Json, has_b: bool, has_parts: bool, has_agent_view: bool, has_review: bool) -> json.Json {
+    let live_ok = (if project_viewer.get("url") is .Some(u) { u.truthy() } else { false })
+        && !text.is(project_viewer.str_at("status"), "unavailable")
+    let modes: Vec<str> = ["single-a"]
+    if has_b {
+        modes.push("single-b")
+        modes.push("side-by-side")
+        modes.push("overlay")
+    }
+    if has_agent_view { modes.push("agent-view") }
+    if has_parts { modes.push("parts") }
+    if has_review { modes.push("spec") }
+    let comments = live_ok && (if project_viewer.get("comments_enabled") is .Some(c) { c.truthy() } else { true })
+    json.obj([
+        ("canonical", .Bool(live_ok)),
+        ("live_updates", .Bool(live_ok)),
+        ("configurable", .Bool(live_ok)),
+        ("comments_enabled", .Bool(comments)),
+        ("available_modes", json.arr(modes)),
+    ])
+}
+
+/// Which project, model and selection a handoff is about.
+pub fn viewer_handoff_context(layout: project.layout.Layout, version: json.Json, revision_id: Option<view str>, label: json.Json, source: Option<view str>, selected_ids: [str]) -> json.Json {
+    let out = json.obj([("project_root", .Str(layout.project_root.clone())), ("build_root", .Str(layout.build_root.clone()))])
+    if !version.is_null() { out.set("version", version.clone()) }
+    if revision_id is .Some(r) { out.set("revision_id", .Str(r.to_owned())) }
+    if !label.is_null() { out.set("label", label.clone()) }
+    if source is .Some(s) { out.set("source", .Str(s.to_owned())) }
+    if !selected_ids.is_empty() { out.set("selected_ids", json.arr(selected_ids.to_vec())) }
+    out
+}

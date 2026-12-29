@@ -1,0 +1,105 @@
+// Runs a user's CAD script in Python: in the daemon's warm process, or in a fresh one if no daemon listens
+// (src/agentcad/script_worker.py has the other end).
+namespace worker
+
+/// The daemon sends a sign of life every 5 s, so a longer silence means that it is gone.
+const SILENCE_MS: i32 = 30_000
+
+pub struct Answer {
+    /// The outcome, with the keys of `script_worker.execute`.
+    result: json.Json,
+    /// The version of agentcad that ran the script. A daemon may be older than the installed package.
+    version: str,
+    warm: bool,
+}
+
+/// The words that run `code` with this interpreter.
+priv fn start(program: str, code: str) -> Vec<str> { seq.joined([text.copy(program)], python.arguments(code)) }
+
+/// `sys.prefix`, which keys the daemon: the environment's folder, or what the interpreter says.
+priv fn prefix(program: str) -> Option<str> needs { host.C, std.sys.Fs } {
+    if paths.parent(program) is .Some(bin) && paths.parent(bin) is .Some(environment) {
+        if files.exists(paths.join(environment, "pyvenv.cfg")) { return .Some(paths.resolve(environment)) }
+    }
+    let .Ok((_, shown)) = host.capture(start(program, "import os; print(os.path.realpath(sys.prefix))"), []) else { return .None }
+    .Some(text.lossy(shown).trim_view().to_owned())
+}
+
+/// The daemon's socket, and the private folder that has to hold it unless the user chose the path.
+priv fn socket(program: str) -> Option<(str, str)> needs { host.C, std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("AGENTCAD_SOCKET_PATH") is .Some(path) && !path.is_empty() { return .Some(("", path.clone())) }
+    let folder = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(root) if !root.is_empty() => "$root/agentcad"
+        _ => "/tmp/agentcad-${host.C.user()}"
+    }
+    let tag = sha256.hex(prefix(program)?)
+    let path = "$folder/daemon-${tag[0..8]}.sock"
+    .Some((folder, path))
+}
+
+/// The caller's `AGENTCAD_*` settings, without those of the daemon process itself.
+priv fn settings() -> json.Json needs { std.sys.Env } {
+    let out: Vec<(str, json.Json)> = []
+    for (key, value) in host.settings("AGENTCAD_") {
+        let own = key.starts_with("AGENTCAD_DAEMON") || key == "AGENTCAD_SOCKET_PATH" || key == "AGENTCAD_PID_PATH"
+        if !own { out.push((key.clone(), .Str(value.clone()))) }
+    }
+    json.obj(out)
+}
+
+/// `.Ok(.None)`: no daemon took the request, so it is safe to run the script elsewhere.
+priv fn ask_daemon(program: str, request: json.Json) -> Result<Option<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((folder, path)) = socket(program) else { return .Ok(.None) }
+    let file = host.C.worker_open(host.terminated(folder), host.terminated(path))
+    if file < 0 { return .Ok(.None) }
+    let answer = exchange(file, request)
+    host.C.worker_close(file)
+    // The script may have run by now, and may have written files. Don't run it twice.
+    answer.map { move found => .Some(found) }
+}
+
+const LOST: str = "The daemon stopped answering while the script ran. Its outcome is unknown."
+
+priv fn exchange(file: i32, request: json.Json) -> Result<json.Json, str> needs { host.C, std.sys.Stdio } {
+    if host.C.worker_send(file, request.dumps(), SILENCE_MS) != 0 { return .Err(LOST.clone()) }
+    loop {
+        let answer: u64 = 0
+        let size: u64 = 0
+        if host.C.worker_receive(file, SILENCE_MS, mut answer, mut size) != 0 { return .Err(LOST.clone()) }
+        let .Ok(frame) = json.parse(text.lossy(host.taken(answer, size))) else { return .Err(LOST.clone()) }
+        if frame.text("type") != "progress" { return .Ok(frame) }
+        let seconds = if frame.num_at("elapsed_s") is .Some(s) { " (${pyfmt.general(s)}s)" } else { "" }
+        std.sys.Stdio.eprintln("[agentcad] daemon command still running${seconds}…")
+    }
+}
+
+priv fn fresh_process(program: str, request: json.Json) -> Result<json.Json, str> needs { host.C } {
+    let words = start(program, "from agentcad.script_worker import main; main()")
+    match host.capture(words, request.dumps()) {
+        .Err(code) => .Err("Cannot start $program: ${files.message(code)} (os error $code)")
+        .Ok((status, answer)) => match json.parse(text.lossy(answer)) {
+            .Ok(found) => .Ok(found)
+            .Err(_) if status > 128 => .Err("The script's process ended without an answer (signal ${status - 128}).")
+            .Err(_) => .Err("The script's process ended without an answer (exit status $status).")
+        }
+    }
+}
+
+/// Runs a script. `request` has the keys that script_worker.py documents, but for `type`, `cwd` and `env`.
+pub fn run(move request: json.Json, use_daemon: bool) -> Result<Answer, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(program) = python.interpreter() else { return .Err("Cannot find the Python that has agentcad installed. Set AGENTCAD_PYTHON to it.") }
+    request.set("type", .Str("script"))
+    request.set("cwd", .Str(paths.cwd()))
+    request.set("env", settings())
+    let inside = std.sys.Env.var("AGENTCAD_DAEMON") is .Some(v) && !v.is_empty()
+    let use_daemon = use_daemon && !inside
+    let warm: Option<json.Json> = if use_daemon { ask_daemon(program, request)? } else { .None }
+    // An older daemon doesn't know this request, and says so without doing anything.
+    let is_warm = warm is .Some(found) && found.text("type") == "script_result"
+    let answer: json.Json = if is_warm { warm ?? .Null } else {
+        request.set("spawn_daemon", .Bool(use_daemon))
+        fresh_process(program, request)?
+    }
+    let .Some(result) = answer.get("result") else { return .Err("The script's process gave no result.") }
+    .Ok(Answer { result: result.to_owned(), version: answer.text("version").to_owned(), warm: is_warm })
+}

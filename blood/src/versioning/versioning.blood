@@ -1,0 +1,448 @@
+// Version reservation, atomic JSON writes and recovery discovery (versioning.py, manifest.py, recovery.py),
+// with the same lock files and file modes as Python, plus the error type of the history modules.
+namespace versioning
+
+/// SHA-256 in hexadecimal.
+pub fn sha256_hex(data: [u8]) -> str { sha256.hex(data) }
+
+/// Which Python exception this stands for. `Store` is `ChangeStoreError`, itself a `ValueError`.
+@derive(Copy, Eq)
+pub enum Kind {
+    Value,
+    Type,
+    Store,
+    Os,
+    Key,
+    Project,
+    Conflict,
+    Unported,
+}
+
+pub struct Error {
+    kind: Kind,
+    message: str,
+    reason: str,
+    suggestion: str,
+    data: Option<json.Json>,
+}
+
+priv fn Error.of(kind: Kind, move message: str) -> Error { Error { kind, message, reason: "", suggestion: "", data: .None } }
+
+pub fn Error.value(message: str) -> Error { Error.of(Kind.Value, text.copy(message)) }
+
+/// Python's TypeError, for a value that no message describes.
+pub fn Error.wrong_type() -> Error { Error.of(Kind.Type, "a value has the wrong type") }
+
+pub fn Error.store(message: str) -> Error { Error.of(Kind.Store, text.copy(message)) }
+
+pub fn Error.key(name: str) -> Error { Error.of(Kind.Key, "'${name}'") }
+
+pub fn Error.unported(what: str) -> Error { Error.of(Kind.Unported, text.copy(what)) }
+
+pub fn Error.project(reason: str, message: str, suggestion: str) -> Error {
+    let error = Error.of(Kind.Project, text.copy(message))
+    error.reason = text.copy(reason)
+    error.suggestion = text.copy(suggestion)
+    error
+}
+
+pub fn Error.conflict(number: i64, registered: str) -> Error {
+    let error = Error.of(Kind.Conflict, "Version ${number} is already registered at ${registered}; no history was changed.")
+    error.data = .Some(.Str(text.copy(registered)))
+    error
+}
+
+/// Python's `str(OSError)`.
+pub fn Error.os(move error: std.sys.IoError, path: str) -> Error {
+    let shown = files.reason(error)
+    let text_ = match files.code(error) {
+        .Some(code) => {
+            let what = match text.find(shown, " (os error ") { .Some(at) => shown[..at].clone(), .None => shown.clone() }
+            "[Errno ${code}] ${what}: ${quoted(text.copy(path))}"
+        }
+        .None => shown.clone()
+    }
+    Error.of(Kind.Os, text_)
+}
+
+/// Whether Python's `except (OSError, ValueError, TypeError, KeyError)` catches it.
+pub fn Error.caught(error: Error) -> bool { error.kind is .Value | .Type | .Store | .Os | .Key }
+
+pub fn Error.from_fault(move f: project.layout.Fault) -> Error { Error.project(f.reason, f.message, f.suggestion) }
+
+/// `repr` of a string.
+pub fn quoted(text_: str) -> str {
+    let mark = if text_.contains("'") && !text_.contains("\"") { '"' } else { '\'' }
+    let out = ""
+    out.push_scalar(mark)
+    for c in text_.chars() {
+        if c == mark || c == '\\' {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\t' { out.push("\\t") } else if c < 32 || c == 127 { out.push("\\x${text.hex(c.to_u64(), 2)}") } else { out.push_scalar(c) }
+    }
+    out.push_scalar(mark)
+    out
+}
+
+/// `str(value)` for a JSON value.
+pub fn py_str(value: json.Json) -> str { match value { .Str(s) => s.clone(), other => py_repr(other) } }
+
+pub fn py_repr(value: json.Json) -> str {
+    match value {
+        .Null => "None"
+        .Bool(true) => "True"
+        .Bool(false) => "False"
+        .Int(v) => "${v}"
+        .Float(v) => if v.is_nan() { "nan" } else if v.is_infinite() { if v > 0.0 { "inf" } else { "-inf" } } else { pyfmt.float_repr(v) }
+        .Str(s) => quoted(s)
+        .Arr(items) => {
+            let parts: Vec<str> = [py_repr(v) for v in items]
+            "[${text.join(parts, ", ")}]"
+        }
+        .Obj(items) => {
+            let parts: Vec<str> = ["${quoted(k)}: ${py_repr(v)}" for (k, v) in items]
+            "{${text.join(parts, ", ")}}"
+        }
+    }
+}
+
+/// `value["name"]`.
+pub fn need(value: json.Json, name: str) -> view json.Json fails { Error } {
+    if !value.is_obj() { fail Error.value("record must be an object") }
+    match value.get(name) { .Some(v) => v, .None => fail Error.key(name) }
+}
+
+pub fn need_str(value: json.Json, name: str) -> str fails { Error } {
+    match need(value, name)?.str().cloned() { .Some(v) => v, .None => fail Error.value("${name} must be a string") }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Error } { files.read_text(path) catch { e => fail Error.os(e, path) } }
+
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } { files.read(path) catch { e => fail Error.os(e, path) } }
+
+/// `json.loads(path.read_text())`.
+pub fn read_json(path: str) -> json.Json needs { std.sys.Fs } fails { Error } { match json.parse(read_text(path)?) { .Ok(v) => v, .Err(e) => fail Error.value(e) } }
+
+pub fn random_bytes(count: u64) -> Vec<u8> needs { host.C } fails { Error } {
+    let bytes = host.random(count)
+    if bytes.len() != count { fail Error.of(.Os, "The system gave no random bytes.") }
+    bytes
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push(text.hex(b.to_u64(), 2).clone()) }
+    out
+}
+
+/// `uuid.uuid4().hex`.
+pub fn uuid4_hex() -> str needs { host.C } fails { Error } {
+    let bytes = random_bytes(16)?
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    hex(bytes)
+}
+
+/// `secrets.token_hex(count)`.
+pub fn token_hex(count: u64) -> str needs { host.C } fails { Error } { hex(random_bytes(count)?) }
+
+pub fn make_parent(path: str) needs { std.sys.Fs } fails { Error } {
+    if paths.parent(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent) catch { e => fail Error.os(e, parent) } }
+}
+
+/// A synced file of mode 0600 beside `path`, as `tempfile.mkstemp` makes it.
+pub fn temporary(path: str, data: [u8], suffix: str) -> str needs { host.C, std.sys.Fs } fails { Error } {
+    let name = if paths.name(path) is .Some(n) { n.to_owned() } else { "" }
+    let beside = paths.beside(path, ".$name.${token_hex(4)?}$suffix")
+    if (try files.create_new(beside, data, 0o600)) is .Err(e) {
+        if e.kind != .Exists { let _ = try std.sys.Fs.remove(beside) }
+        fail Error.os(e.clone(), beside)
+    }
+    beside
+}
+
+/// The bytes of a JSON record on disk.
+pub fn json_bytes(payload: json.Json) -> Vec<u8> { text.to_bytes("${payload.dumps_indent(2)}\n") }
+
+pub fn atomic_write_json(path: str, payload: json.Json) needs { host.C, std.sys.Fs } fails { Error } {
+    make_parent(path)?
+    let temp = temporary(path, json_bytes(payload), ".tmp")?
+    if (try std.sys.Fs.rename(temp, path)) is .Err(e) {
+        let _ = try std.sys.Fs.remove(temp)
+        fail Error.os(e.clone(), path)
+    }
+}
+
+/// Publishes a complete file unless one is there already. False means that it is.
+pub fn publish_new(path: str, data: [u8]) -> bool needs { host.C, std.sys.Fs } fails { Error } {
+    make_parent(path)?
+    let temp = temporary(path, data, ".tmp")?
+    let linked = (try files.link(temp, path))
+    let _ = try std.sys.Fs.remove(temp)
+    match move linked {
+        .Ok(_) => true
+        .Err(e) => if e.kind == std.sys.IoKind.Exists { false } else { fail Error.os(e, path) }
+    }
+}
+
+/// Python's `path.open("a+b")` followed by `flock`. None after `timeout_ms` without the lock.
+pub fn file_lock(path: str, timeout_ms: i64, step_ms: i64) -> Option<host.Lock> needs { host.C, std.sys.Clock } fails { Error } {
+    let deadline = clock.now_ns() + timeout_ms * 1_000_000
+    loop {
+        match move host.Lock.acquire(path, false) {
+            .Ok(lock) => return .Some(lock)
+            .Err(code) => if code != host.BUSY { fail Error.os(files.failure(code, path), path) }
+        }
+        if clock.now_ns() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.millis(step_ms))
+    }
+}
+
+priv const LOCK_TIMEOUT_MS: i64 = 10_000
+
+priv fn timed_out(path: str) -> Error { Error.of(Kind.Os, "Timed out waiting for version lock at ${text.copy(path)}") }
+
+/// `_version_lock`: the OS lock, then the directory that older CLIs take.
+pub linear struct VersionLock {
+    directory: str,
+    marker: str,
+    file: host.Lock,
+}
+
+pub fn version_lock(project_dir: str) -> VersionLock needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let state = paths.join(project_dir, ".agentcad")
+    std.sys.Fs.make_dir_all(state) catch { e => fail Error.os(e, state) }
+    let path = paths.join(state, "version-write.lock")
+    let .Some(file) = move file_lock(path, LOCK_TIMEOUT_MS, 10)? else { fail timed_out(path) }
+    errdefer host.Lock.release(move file)
+    let directory = paths.join(state, "version.lock")
+    let marker = paths.join(directory, "os-owned")
+    lock_directory(directory, marker)?
+    files.write(marker, "${std.sys.Process.pid()}") catch { e => fail Error.os(e, marker) }
+    VersionLock { directory, marker, file }
+}
+
+pub struct Reservation {
+    number: i64,
+    label: str,
+    dir_name: str,
+    path: str,
+}
+
+pub fn validate_version_label(label: str) fails { Error } {
+    if ({
+        let found = false
+        for c in label.chars() {
+            if c == '/' || c == '\\' || c == 0 {
+                found = true
+                break
+            }
+        }
+        found
+    }) {
+        fail Error.project(
+            "invalid_version_label",
+            "Version labels cannot contain path separators.",
+            "Use --label for a simple name (for example --label first) and --build-dir for the destination. Read outputs.step for the generated STEP path.",
+        )
+    }
+}
+
+/// The names in a folder, with their paths.
+pub fn entries(folder: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let found = std.sys.Fs.list(folder) catch { e => fail Error.os(e, folder) }
+    [(entry.name.clone(), paths.join(folder, entry.name)) for entry in found]
+}
+
+/// `parse_version_dir_name`: the number and inferred label.
+pub fn parse_version_dir_name(name: str) -> Option<(i64, str)> {
+    let number = versions.number(name)?.to_i64()
+    if number < 1 { return .None }
+    let label = match text.split_once(name, "_") {
+        .Some((_, label)) => {
+            if label.is_empty() || label.contains("\n") { return .None }
+            label.clone()
+        }
+        .None => text.copy(name)
+    }
+    .Some((number, label))
+}
+
+priv fn integer(value: Option<view json.Json>) -> Option<i64> {
+    match value {
+        .Some(.Int(v)) => .Some(v)
+        .Some(.Bool(b)) => .Some(if b { 1 } else { 0 })
+        _ => .None
+    }
+}
+
+/// `_reserve_version_unlocked`: the caller holds the version lock.
+pub fn reserve_unlocked(project_dir: str, manifest: json.Json, label: str, suffix: str) -> Reservation needs { std.sys.Fs } fails { Error } {
+    validate_version_label(label)?
+    // Versions in the manifest, and folders that aren't in it, as after a failed run. `versions` proves that the new
+    // number is in neither, and that its folder will show it.
+    let recorded = if manifest.get("versions") is .Some(v) {
+        [found for entry in v.items() if (if integer(entry.get("version")) is .Some(n) { seq.fits_u64(n) } else { Option<u64>.None }) is .Some(found)]
+    } else { [] }
+    let names: Vec<str> = [pair.0.clone() for pair in move entries(project_dir)? if files.is_dir(pair.1)]
+    let number = match versions.next(names, recorded) { .Some(v) => v, .None => fail Error.value("No version number is left.") }
+    let dir_name = versions.folder(number, label, suffix)
+    let path = paths.join(project_dir, dir_name)
+    files.make_dir(path) catch { e => fail Error.os(e, path) }
+    Reservation { number: number.to_i64(), label: text.copy(label), dir_name, path }
+}
+
+/// `reserve_version`: claims a new number and an empty directory.
+pub fn reserve_version(project_dir: str, label: str, suffix: str) -> Reservation needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    validate_version_label(label)?
+    let _lock = version_lock(project_dir)?
+    defer VersionLock.release(move _lock)
+    let manifest = read_json(paths.join(project_dir, "agentcad.json"))?
+    reserve_unlocked(project_dir, manifest, label, suffix)?
+}
+
+priv fn entry_path(entry: json.Json) -> str {
+    text.trim_end_matches(if entry.get("path") is .Some(p) { py_str(p) } else { "" }, "/").to_owned()
+}
+
+/// `_merge_version_entry`: the caller holds the version lock.
+pub fn merge_version_entry(mut manifest: json.Json, reservation: Reservation, entry: json.Json, advance_current: bool) fails { Error } {
+    let current = if manifest.get("versions") is .Some(v) { v.items().to_vec() } else { [] }
+    for old in current {
+        if seq.is(integer(old.get("version")), reservation.number) && entry_path(old) != reservation.dir_name {
+            fail Error.conflict(reservation.number, if old.get("path") is .Some(p) { py_str(p) } else { "" })
+        }
+    }
+    let versions_: Vec<json.Json> = [e for e in move current if !seq.is(integer(e.get("version")), reservation.number)]
+    versions_.push(entry.clone())
+    versions_.sort_by_key { e => integer(e.get("version")) ?? 0 }
+    manifest.set("versions", .Arr(versions_))
+    if advance_current { manifest.set("current", .Str(reservation.label.clone())) }
+}
+
+/// Python truthiness of `path` keys, without the trailing slash.
+priv fn normalized(value: str) -> view str { text.trim_end_matches(value, "/") }
+
+priv fn status_is_success(record: Option<view json.Json>) -> bool {
+    match (if record is .Some(r) { r.get("status") } else { Option<view json.Json>.None }) {
+        .Some(s) => text.is(s.str(), "success")
+        .None => true
+    }
+}
+
+/// `find_recovery_candidates`: read-only.
+pub fn recovery_candidates(project_dir: str, manifest: json.Json) -> Vec<json.Json> needs { std.sys.Fs } fails { Error } {
+    let versions_ = if manifest.get("versions") is .Some(v) { v.items().to_vec() } else { [] }
+    let found: Vec<(i64, str, str, str)> = []
+    for (name, path) in move entries(project_dir)? {
+        let link = (try std.sys.Fs.stat(path)).map { move m => (m.kind == .Symlink) }.unwrap_or(false)
+        if !files.is_dir(path) || link { continue }
+        if parse_version_dir_name(name) is .Some((number, label)) { found.push((number, name, label, path)) }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0).then_with { => a.1.cmp(b.1) } }
+    let numbers: Vec<i64> = [f.0 for f in found]
+    let candidates: Vec<json.Json> = []
+    for (number, name, inferred, child) in move found {
+        let entry: Option<view json.Json> = {
+            let found: Option<view json.Json> = .None
+            for back in 0..versions_.len() {
+                let e = versions_[versions_.len() - 1 - back]
+                if ((if e.get("path") is .Some(p) { p.truthy() } else { false }) && entry_path(e) == name) {
+                    found = .Some(versions_[versions_.len() - 1 - back])
+                    break
+                }
+            }
+            found
+        }
+        let meta_path = paths.join(child, "meta.json")
+        let metadata: Option<json.Json> = .None
+        let corrupt = false
+        if files.exists(meta_path) {
+            match (try read_json(meta_path)) {
+                .Ok(v) => if v.is_obj() { metadata = .Some(v) } else { corrupt = true }
+                .Err(_) => { corrupt = true }
+            }
+        }
+        let has_step = files.is_file(paths.join(child, "output.step"))
+        let issues: Vec<str> = []
+        if entry.is_none() { issues.push("missing_manifest_entry") }
+        if corrupt { issues.push("corrupt_metadata") } else if metadata.is_none() { issues.push("missing_metadata") }
+        let expects = entry.is_none() || metadata.is_none() || status_is_success(entry) || status_is_success(seq.as_view(metadata))
+        if expects && !has_step { issues.push("missing_core_step") }
+        let conflict = seq.any(versions_, { item => seq.is(integer(item.get("version")), number)
+            && normalized(if item.get("path") is .Some(p) { py_str(p) } else { "" }) != name })
+        if conflict { issues.push("version_number_conflict") }
+        let duplicate = {
+            let count: u64 = 0
+            for n in numbers { if n == number { count += 1 } }
+            count
+        } > 1
+        if duplicate { issues.push("duplicate_version_number") }
+        let manifest_mismatch = if entry is .Some(e) { !seq.is(integer(e.get("version")), number) } else { false }
+        if manifest_mismatch { issues.push("manifest_version_mismatch") }
+        let meta_mismatch = if metadata is .Some(m) && m.get("version") is .Some(v) { !seq.is(integer(.Some(v)), number) } else { false }
+        if meta_mismatch { issues.push("metadata_version_mismatch") }
+        if issues.is_empty() { continue }
+        let label = (if recovery_candidates_filled(entry) is .Some(first) { Option<json.Json>.Some(first) } else { recovery_candidates_filled(seq.as_view(metadata)) }) ?? .Str(inferred.clone())
+        let recoverable = has_step && !corrupt && !conflict && !duplicate && !manifest_mismatch && !meta_mismatch
+            && status_is_success(entry) && status_is_success(seq.as_view(metadata))
+        let candidate = json.obj([
+            ("version", .Int(number)),
+            ("label", label),
+            ("path", .Str("${name}/")),
+            ("step", if has_step { .Str("${name}/output.step") } else { json.Json.Null }),
+            ("issues", json.arr(issues)),
+            ("recoverable", .Bool(recoverable)),
+        ])
+        if recoverable { candidate.set("recovery_command", .Str("agentcad recover ${name}")) }
+        candidates.push(candidate)
+    }
+    candidates
+}
+
+priv fn recovery_candidates_filled(r: Option<view json.Json>) -> Option<json.Json> {
+    (if ((if r is .Some(r) { r.get("label") } else { Option<view json.Json>.None })) is .Some(l) && l.truthy() { Option<view json.Json>.Some(l) } else { Option<view json.Json>.None }).cloned()
+}
+
+pub fn recovery_summary(project_dir: str, manifest: json.Json) -> json.Json needs { std.sys.Fs } fails { Error } {
+    let candidates = recovery_candidates(project_dir, manifest)?
+    let recoverable: u64 = {
+        let count: u64 = 0
+        for c in candidates { if seq.is(c.bool_at("recoverable"), true) { count += 1 } }
+        count
+    }
+    json.obj([
+        ("status", .Str((if candidates.is_empty() { "clean" } else { "needed" }))),
+        ("candidate_count", .Int(candidates.len().to_i64())),
+        ("recoverable_count", .Int(recoverable.to_i64())),
+        ("candidates", .Arr(candidates)),
+    ])
+}
+
+pub fn VersionLock.release(move lock: VersionLock) needs { host.C, std.sys.Fs } {
+    let VersionLock { directory, marker, file } = move lock
+    let _ = try std.sys.Fs.remove(marker)
+    let _ = try files.remove_dir(directory)
+    host.Lock.release(move file)
+}
+
+/// Makes the directory that older CLIs take as their lock.
+priv fn lock_directory(directory: str, marker: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if files.is_file(marker) {
+        std.sys.Fs.remove(marker) catch { e => fail Error.os(e, marker) }
+        files.remove_dir(directory) catch { e => fail Error.os(e, directory) }
+    }
+    let deadline = clock.now_ns() + LOCK_TIMEOUT_MS * 1_000_000
+    loop {
+        if (try files.make_dir(directory)) is .Err(e) {
+            if e.kind != .Exists { fail Error.os(e.clone(), directory) }
+        } else { return }
+        let stale = if (try files.stat(directory)) is .Ok(found) { clock.now_ns() - found.modified.ns > STALE_LOCK_NS } else { false }
+        if stale && (try files.remove_dir(directory)).is_ok() { continue }
+        if clock.now_ns() >= deadline { fail timed_out(directory) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv const STALE_LOCK_NS: i64 = 121_000_000_000

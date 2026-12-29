@@ -1,0 +1,317 @@
+namespace text
+
+/// What a list of texts can hold: `str`, or a view of one.
+pub trait Text {
+    fn shown(x: Self) -> view str from { x }
+}
+
+impl Text for str {
+    fn shown(x: str) -> view str { x }
+}
+
+/// The bytes of a text.
+pub fn bytes(s: str) -> [u8] from { s } { s }
+
+pub fn to_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+/// The text of UTF-8 bytes, or None if they aren't UTF-8.
+pub fn utf8(data: [u8]) -> Option<str> { (try std.text.from_utf8_slice(data)).ok() }
+
+/// Where the first character starts that is not valid UTF-8, or None if all of `data` is valid.
+/// The library names the first byte that can't continue the text, which can be inside a character.
+pub fn invalid_at(data: [u8]) -> Option<u64> {
+    let at = match (try std.bytes.validate_utf8(data)) { .Ok(_) => return .None, .Err(e) => e.at }
+    for back in 1..4 {
+        if back > at { break }
+        let first = data[at - back]
+        if first >= 0x80 && first < 0xc0 { continue }
+        let width: u64 = if first >= 0xf0 { 4 } else if first >= 0xe0 { 3 } else if first >= 0xc0 { 2 } else { 1 }
+        if width > back { return .Some(at - back) }
+        break
+    }
+    .Some(at)
+}
+
+/// The text of UTF-8 bytes, with U+FFFD for what isn't UTF-8.
+pub fn lossy(data: [u8]) -> str { std.text.from_utf8_lossy(data) }
+
+pub fn of_char(c: u32) -> str { std.text.from_scalar(c) }
+
+pub fn find(s: str, part: str) -> Option<u64> { (try std.text.find(s, part)).ok() }
+pub fn rfind(s: str, part: str) -> Option<u64> { (try std.text.rfind(s, part)).ok() }
+
+/// The place of the first character that passes a test.
+pub fn find_char(s: str, test_: (u32) -> bool) -> Option<u64> {
+    let at: u64 = 0
+    while at < s.len() {
+        let one = std.text.decode_char(s, at)
+        if test_(one.c) { return .Some(at) }
+        at += one.len
+    }
+    .None
+}
+
+pub fn any_char(s: str, test_: (u32) -> bool) -> bool { find_char(s, test_).is_some() }
+
+/// A copy that borrows nothing. `clone` in a function that returns it still counts as a borrow of what the caller gave.
+pub fn copy(s: view str) -> str { s.to_owned() }
+
+/// The text on both sides of the first separator.
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let .Some(at) = find(s, sep) else { return .None }
+    .Some((copy(s[..at]), copy(s[at + sep.len()..])))
+}
+
+/// The text on both sides of the last separator.
+pub fn rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    let .Some(at) = rfind(s, sep) else { return .None }
+    .Some((copy(s[..at]), copy(s[at + sep.len()..])))
+}
+
+/// At most `n` parts: the last one keeps its separators.
+pub fn splitn(s: str, n: u64, sep: str) -> Vec<view str> from { s } {
+    let out: Vec<view str> = []
+    let start: u64 = 0
+    while out.len() + 1 < n {
+        let .Ok(at) = (try std.text.find_from(s, sep, start)) else { break }
+        let part: view str = s[start..at]
+        out.push(part)
+        start = at + sep.len()
+    }
+    let part: view str = s[start..s.len()]
+    out.push(part)
+    out
+}
+
+/// The parts between characters that pass a test.
+pub fn split_at_chars(s: str, test_: (u32) -> bool) -> Vec<view str> from { s } {
+    let out: Vec<view str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let one = std.text.decode_char(s, at)
+        if test_(one.c) {
+            let part: view str = s[start..at]
+            out.push(part)
+            start = at + one.len
+        }
+        at += one.len
+    }
+    let part: view str = s[start..s.len()]
+    out.push(part)
+    out
+}
+
+pub fn strip_prefix(s: str, prefix: str) -> Option<view str> from { s } {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..s.len()]) } else { .None }
+}
+
+pub fn strip_suffix(s: str, suffix: str) -> Option<view str> from { s } {
+    if s.ends_with(suffix) { .Some(s[0..s.len() - suffix.len()]) } else { .None }
+}
+
+/// Without any copies of `cut` at the end.
+pub fn trim_end_matches(s: str, cut: str) -> view str from { s } {
+    let end = s.len()
+    while end >= cut.len() && std.text.matches_at(s, end - cut.len(), cut) { end -= cut.len() }
+    s[0..end]
+}
+
+/// Without any copies of `cut` at the start.
+pub fn trim_start_matches(s: str, cut: str) -> view str from { s } {
+    let start: u64 = 0
+    while std.text.matches_at(s, start, cut) { start += cut.len() }
+    s[start..s.len()]
+}
+
+pub fn trim_matches(s: str, cut: str) -> view str from { s } {
+    let end = trim_end_matches(s, cut).len()
+    let start = end - trim_start_matches(s[0..end], cut).len()
+    s[start..end]
+}
+
+pub fn trim_start_matches_by(s: str, test_: (u32) -> bool) -> view str from { s } {
+    let at: u64 = 0
+    while at < s.len() {
+        let one = std.text.decode_char(s, at)
+        if !test_(one.c) { break }
+        at += one.len
+    }
+    s[at..s.len()]
+}
+
+pub fn trim_end_matches_by(s: str, test_: (u32) -> bool) -> view str from { s } {
+    let end = s.len()
+    while end > 0 {
+        let start = std.text.char_start_before(s, end)
+        if !test_(std.text.decode_char(s, start).c) { break }
+        end = start
+    }
+    s[0..end]
+}
+
+pub fn trim_matches_by(s: str, test_: (u32) -> bool) -> view str from { s } {
+    let end = trim_end_matches_by(s, test_).len()
+    let start = end - trim_start_matches_by(s[0..end], test_).len()
+    s[start..end]
+}
+
+pub fn join<T: Text>(parts: [T], sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i].shown())
+    }
+    out
+}
+
+/// Whether an optional text is this one.
+pub fn is<T: Text>(s: Option<T>, wanted: str) -> bool { if s is .Some(v) { v.shown() == wanted } else { false } }
+
+/// Whether a text is in a list.
+pub fn among<T: Text>(wanted: str, parts: [T]) -> bool {
+    for part in parts { if part.shown() == wanted { return true } }
+    false
+}
+
+/// A copy of each text.
+pub fn owned<T: Text>(parts: [T]) -> Vec<str> { [part.shown().to_owned() for part in parts] }
+
+pub fn truncate(mut s: str, len: u64) { s = s[0..len].clone() }
+
+pub fn pop(mut s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let at = std.text.char_start_before(s, s.len())
+    let c = std.text.decode_char(s, at).c
+    truncate(mut s, at)
+    .Some(c)
+}
+
+/// A whole number, with an optional sign.
+pub fn int(s: str) -> Option<i64> {
+    let digits = strip_prefix(s, "+") ?? s
+    if digits.is_empty() || digits.len() < s.len() && digits.starts_with("-") { return .None }
+    try std.num.parse_i64(digits)
+}
+
+pub fn u64(s: str) -> Option<u64> {
+    let digits = strip_prefix(s, "+") ?? s
+    if digits.is_empty() || !seq.all(bytes(digits), { b => std.text.is_ascii_digit(b) }) { return .None }
+    try std.num.parse_u64(digits)
+}
+
+pub fn i32(s: str) -> Option<i32> {
+    let .Some(v) = int(s) else { return .None }
+    if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() { .Some(v.to_i32()) } else { .None }
+}
+
+pub fn u32(s: str) -> Option<u32> {
+    let .Some(v) = u64(s) else { return .None }
+    if v <= std.u32.MAX.to_u64() { .Some(v.to_u32()) } else { .None }
+}
+
+pub fn u16(s: str) -> Option<u16> {
+    let .Some(v) = u64(s) else { return .None }
+    if v <= 65535 { .Some(v.to_u16()) } else { .None }
+}
+
+pub fn u8(s: str) -> Option<u8> {
+    let .Some(v) = u64(s) else { return .None }
+    if v <= 255 { .Some(v.to_u8()) } else { .None }
+}
+
+pub fn float(s: str) -> Option<f64> { (try std.num.parse_f64(s)).ok() }
+
+pub fn int_radix(s: str, radix: u32) -> Option<i64> { try std.num.parse_i64_radix(s, radix.to_u8()) }
+pub fn u8_radix(s: str, radix: u32) -> Option<u8> {
+    let parsed: Option<u64> = try std.num.parse_u64_radix(s, radix.to_u8())
+    let .Some(v) = parsed else { return .None }
+    if v <= 255 { .Some(v.to_u8()) } else { .None }
+}
+pub fn u32_radix(s: str, radix: u32) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64_radix(s, radix.to_u8())
+    let .Some(v) = parsed else { return .None }
+    if v <= 0xffff_ffff { .Some(v.to_u32()) } else { .None }
+}
+
+/// A number with zeros in front, to at least this many characters.
+pub fn zeros(v: i64, width: u64) -> str {
+    let digits = "${v.abs()}"
+    let sign = if v < 0 { "-" } else { "" }
+    let used = digits.len() + sign.len()
+    "$sign${if used < width { "0".repeat(width - used) } else { "" }}$digits"
+}
+
+pub fn hex(v: u64, width: u64, upper: bool = false) -> str {
+    let out: Vec<u8> = []
+    let rest = v
+    while rest > 0 || out.is_empty() {
+        let digit = (rest % 16).to_u8()
+        out.push(if digit < 10 { '0' + digit } else if upper { 'A' + digit - 10 } else { 'a' + digit - 10 })
+        rest = rest / 16
+    }
+    while out.len() < width { out.push('0') }
+    out.reverse()
+    lossy(out)
+}
+
+pub fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+pub fn is_lower(c: u32) -> bool { c >= 'a' && c <= 'z' }
+pub fn is_upper(c: u32) -> bool { c >= 'A' && c <= 'Z' }
+pub fn is_ascii_alpha(c: u32) -> bool { is_lower(c) || is_upper(c) }
+pub fn is_ascii_alnum(c: u32) -> bool { is_digit(c) || is_ascii_alpha(c) }
+pub fn is_hex(c: u32) -> bool { is_digit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
+pub fn is_ascii_space(c: u32) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+pub fn is_control(c: u32) -> bool { c < 32 || c >= 127 && c < 160 }
+pub fn is_space(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+pub fn is_alnum(c: u32) -> bool { std.text.is_alphanumeric(std.text.Char(c)) }
+pub fn is_alpha(c: u32) -> bool { std.text.is_alphabetic(std.text.Char(c)) }
+
+/// The bytes that a character takes in UTF-8.
+pub fn width(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+/// The lower-case form of an ASCII letter, and any other character as it is.
+pub fn lower_ascii(c: u32) -> u32 { if is_upper(c) { c + 32 } else { c } }
+
+/// Whether the first character passes a test.
+pub fn starts_char(s: str, test_: (u32) -> bool) -> bool { !s.is_empty() && test_(std.text.decode_char(s, 0).c) }
+
+/// The characters of a text as numbers.
+pub fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let number: u32 = c
+        out.push(number)
+    }
+    out
+}
+
+/// The first `count` characters.
+pub fn start(s: str, count: u64) -> view str from { s } {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < s.len() && seen < count {
+        at += width(std.text.decode_char(s, at).c)
+        seen += 1
+    }
+    s[..at]
+}
+
+/// The part before the first separator, or the whole text.
+pub fn first_part(s: str, sep: str) -> Option<view str> from { s } {
+    match find(s, sep) {
+        .Some(at) => .Some(s[..at])
+        .None => .Some(s)
+    }
+}
+
+/// The part after the last separator, or the whole text.
+pub fn last_part(s: str, sep: str) -> Option<view str> from { s } {
+    match rfind(s, sep) {
+        .Some(at) => .Some(s[at + sep.len()..])
+        .None => .Some(s)
+    }
+}

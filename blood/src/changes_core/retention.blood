@@ -1,0 +1,223 @@
+// The change attempt of one `run` or `import` call (change_retention.py). The command keeps a `Change` where
+// Python keeps `ctx.meta`.
+namespace changes_core.retention
+
+/// `change_options`: the checks file of `--checks`, refused with `--dry-run`.
+pub fn requirements(checks_file: Option<view str>, defer_checks: bool, stage: bool, dry_run: bool) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    if dry_run && (checks_file.is_some() || defer_checks || stage) {
+        fail versioning.Error.project(
+            "checks_need_retention",
+            "Declared checks need a retained attempt, not --dry-run.",
+            "Remove --dry-run to retain and evaluate the requirements.",
+        )
+    }
+    let .Some(file) = checks_file else { return json.Json.Null }
+    let value = versioning.read_json(file) catch { e => fail bad_checks(e.message) }
+    if !value.is_obj() { fail bad_checks("The requirements file must contain a JSON object.") }
+    value
+}
+
+pub struct Change {
+    layout: project.layout.Layout,
+    experimental: bool,
+    requirements: json.Json,
+    defer_checks: bool,
+    stage: bool,
+    attempt: Option<changes_core.store.Attempt>,
+    start_error: Option<str>,
+}
+
+pub fn Change.new(move layout: project.layout.Layout, experimental: bool) -> Change {
+    Change {
+        layout,
+        experimental,
+        requirements: json.Json.Null,
+        defer_checks: false,
+        stage: false,
+        attempt: .None,
+        start_error: .None,
+    }
+}
+
+/// `begin_change`. `extra` sets the recovery fields. True means that a new attempt exists, which the caller
+/// binds to its request record, and for which Python enables the working viewer.
+pub fn Change.begin(mut this: Change, command: str, label: str, source: [u8], source_name: str, model: json.Json, move extra: Option<(json.Json, json.Json, json.Json)>) -> bool needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    if !this.experimental || this.attempt.is_some() || !files.is_file(this.layout.manifest_path()) { return false }
+    let found: Result<changes_core.store.Attempt, versioning.Error> = match ((try this.layout.read_manifest(false)).map_err { move f => versioning.Error.from_fault(f) }) {
+        .Ok(manifest) => {
+            let store = changes_core.store.ChangeStore.new(this.layout.build_root)
+            let (recovery, expected_selection, recovery_policy) = extra ?? (json.Json.Null, json.Json.Null, json.Json.Null)
+            (try store.begin(changes_core.store.Begin {
+                command: text.copy(command),
+                label: text.copy(label),
+                source: source.to_vec(),
+                source_name: text.copy(source_name),
+                model: model.clone(),
+                legacy_baseline: manifest.at("current").to_owned(),
+                staged: this.stage,
+                requirements: this.requirements.clone(),
+                defer_checks: this.defer_checks,
+                recovery,
+                expected_selection,
+                recovery_policy,
+            }))
+        }
+        .Err(e) => .Err(e)
+    }
+    match move found {
+        .Ok(attempt) => {
+            this.attempt = .Some(attempt)
+            true
+        }
+        .Err(e) => {
+            if e.kind == versioning.Kind.Unported { fail e }
+            this.start_error = .Some(e.message.clone())
+            if e.kind is .Value | .Key {
+                fail versioning.Error.project(
+                    "invalid_checks",
+                    e.message,
+                    "Fix the requirements JSON; policy changes need actor and rationale. See agentcad docs check-spec.",
+                )
+            }
+            let reason: str = (if e.reason.is_empty() { "change_retention_failed" } else { e.reason }).clone()
+            fail versioning.Error.project(
+                reason,
+                "Could not retain the change before execution: ${e.message}",
+                "Check the selected build directory and retry; no new CAD result was accepted.",
+            )
+        }
+    }
+}
+
+/// The file that `copy_run_source` copies.
+pub fn Change.run_source(change: Change, original: str) -> str needs { std.sys.Fs } fails { versioning.Error } { match change.attempt { .Some(a) => a.source_path()?, .None => text.copy(original) } }
+
+pub fn Change.capture_geometry(change: Change, path: str) needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    if change.attempt is .Some(attempt) { if files.is_file(path) { attempt.capture_geometry(path)? } }
+}
+
+/// `prepare_change`: adds the stable core reference to the payload.
+pub fn Change.prepare(this: Change, mut payload: json.Json, geometry: Option<view str>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    if this.attempt is .Some(attempt) {
+        let reference = attempt.prepare(payload, geometry) catch { e => fail if e.kind == versioning.Kind.Unported { e } else {
+            versioning.Error.project(
+                "change_retention_failed",
+                "Could not retain core CAD evidence: ${e.message}",
+                "Inspect the retained request and fix the build directory before retrying; this core result was not accepted.",
+            )
+        } }
+        let _ = reference.remove("status")
+        let _ = reference.remove("diagnostics")
+        payload.set("change", reference)
+    }
+}
+
+/// `assess_change`: the response of a candidate that is not accepted, or None.
+pub fn Change.assess(this: Change, mut payload: json.Json, geometry: str) -> Option<json.Json> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let .Some(attempt) = this.attempt else { return .None }
+    let request = attempt.read("request.json", "attempt_request")?
+    let staged = text.is(versioning.need(request, "promotion_mode")?.str(), "staged")
+    if !request.at("check_policy").truthy() && !staged { return .None }
+    this.prepare(mut payload, .Some(geometry))?
+    let reference = attempt.reference(true)?
+    let checked = versioning.need(reference, "validation_checks")?
+    if request.at("check_policy").truthy() {
+        let path = versioning.need_str(reference, "geometry")?
+        changes_core.intent.project_intent(mut payload, path)?
+    }
+    if checked.at("promotion_ready").truthy() && !staged { return .None }
+    let state = versioning.need_str(checked, "validation_state")?
+    let status = match state {
+        "valid" => "staged"
+        "invalid" => "checks_failed"
+        "pending" => "checks_pending"
+        _ => "checks_unavailable"
+    }
+    let root = if this.layout.configured() { " --build-dir ${shlex.quote(this.layout.build_root.clone())}" } else { "" }
+    let action = if status == "staged" { "agentcad view ${attempt.revision_id}${root}" } else {
+        "agentcad check-spec ${attempt.revision_id}${if state == "pending" { " --complete" } else { "" }}${root}"
+    }
+    let out = payload.clone()
+    out.update(json.obj([
+        ("status", .Str(status.clone())),
+        ("label", versioning.need(request, "label")?.to_owned()),
+        ("outputs", json.obj([("step", json.Json.Null)])),
+        ("current_advanced", .Bool(false)),
+        ("promotion_mode", versioning.need(request, "promotion_mode")?.to_owned()),
+        (
+            "message",
+            .Str((if status == "staged" {
+                "The candidate is staged and its checks pass; explicitly promote it when ready. The accepted model is unchanged."
+            } else {
+                "The candidate is retained, but required checks are not satisfied; the accepted model is unchanged."
+            })),
+        ),
+        ("suggestion", .Str(action)),
+        ("more_at", .Str("agentcad docs check-spec")),
+        ("change", reference.clone()),
+    ]))
+    if staged {
+        out.set("notes", json.arr([
+            "Staging saves the candidate and check results. Prepare diagnostic views or exports from change.geometry; promote accepts only the saved STEP and source.",
+        ]))
+    }
+    .Some(out)
+}
+
+/// `attach_change`, for a `run` or `import` response that is neither a replay nor routed to the daemon.
+pub fn Change.attach(this: Change, move payload: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if this.start_error is .Some(message) {
+        payload.set("change", json.obj([("status", .Str("unavailable")), ("message", .Str(message.clone()))]))
+        return payload
+    }
+    let .Some(attempt) = this.attempt else { return payload }
+    match (try this.close(attempt, payload.clone())) {
+        .Ok((response, reference)) => {
+            response.set("change", reference)
+            response
+        }
+        .Err(e) => {
+            let warnings = payload.at("warnings").items().to_vec()
+            warnings.push(.Str("The command result is unchanged, but change retention is incomplete; inspect change.request before relying on retained evidence."))
+            payload.set("warnings", .Arr(warnings))
+            payload.set("change", json.obj([
+                ("revision_id", .Str(attempt.revision_id.clone())),
+                ("status", .Str("incomplete")),
+                ("request", .Str(paths.join(attempt.directory, "request.json").clone())),
+                ("message", .Str(e.message)),
+            ]))
+            payload
+        }
+    }
+}
+
+priv fn Change.close(this: Change, attempt: changes_core.store.Attempt, move payload: json.Json) -> (json.Json, json.Json) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let promotions = changes_core.promotion.PromotionStore.new(attempt.store.root)
+    if text.is(payload.at("status").str(), "checks_pending") {
+        payload.update(promotions.automatic_fields(attempt.revision_id, true)?)
+        if payload.at("promotion").truthy() {
+            let notes = payload.at("notes").items().to_vec()
+            notes.push(.Str("This deferred execution response keeps the original pending snapshot; check-spec reads the separate live check and acceptance decision."))
+            payload.set("notes", .Arr(notes))
+        }
+    } else { payload.update(promotions.response_fields("auto:${attempt.revision_id}")?) }
+    let response = payload
+    let _ = response.remove("change")
+    let prepared = attempt.prepare(response, .None)?
+    if prepared.at("geometry").truthy() && !response.at("outputs").at("step").truthy() {
+        if response.at("message").str().cloned() is .Some(message) {
+            let message = message.replace("No STEP was created.", "No accepted STEP was created.")
+            response.set("message", .Str(message))
+        }
+        let notes = response.at("notes").items().to_vec()
+        notes.push(.Str("change.geometry is a diagnostic snapshot, not an accepted STEP deliverable."))
+        response.set("notes", .Arr(notes))
+    }
+    let reference = attempt.finish(response, .None)?
+    if text.is(response.at("status").str(), "checks_pending") { reference = attempt.reference(true)? }
+    (response, reference)
+}
+
+priv fn bad_checks(why: str) -> versioning.Error {
+    versioning.Error.project("invalid_checks", "Cannot read checks JSON: $why", "Fix the checks file and retry.")
+}

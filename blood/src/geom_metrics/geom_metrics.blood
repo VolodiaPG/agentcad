@@ -1,0 +1,95 @@
+// metrics.py, with the occupied-space volume of helpers.py.
+namespace geom_metrics
+
+pub const SAFE_BOOLEAN_TOLERANCE_MM: f64 = 1.0e-7
+
+/// `_canonical_occupied_shape`: the shape with overlapping solids counted once. The error is Python's message.
+pub fn occupied_shape(shape: geom_base.Shape, label: str) -> Result<geom_base.Shape, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_occupied", shape, [("tolerance", .Float(SAFE_BOOLEAN_TOLERANCE_MM))])?
+    let detail: view str = answer.str_at("detail") ?? ""
+    let lines = {
+        let out: Vec<str> = []
+        for l in std.text.lines(detail) {
+            let l = l.trim_view()
+            if !l.is_empty() { out.push(l.trim_view().to_owned()) }
+        }
+        out
+    }
+    let suffix = if lines.is_empty() { "" } else { ": ${text.join(lines, "; ")}" }
+    match answer.str_at("failure") {
+        .Some("kernel") => .Err("${label} occupied-volume validation failed in the CAD kernel: ${detail}")
+        .Some("validation") => .Err("${label} occupied-volume validation failed${suffix}")
+        .Some("extraction") => .Err("${label} occupied-volume extraction failed${suffix}")
+        .Some("invalid") => .Err("${label} occupied-volume validation returned invalid geometry")
+        _ => .Ok(geom_base.Shape { at0: (answer.int_at("shape") ?? 0) })
+    }
+}
+
+/// `extract_validity_errors` on a fresh analyzer: whether the shape is valid, and the sorted error names.
+pub fn kernel_check(shape: geom_base.Shape) -> Result<(bool, Vec<json.Json>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_brep_check", shape, [("entities", .Bool(false))])?
+    .Ok((seq.is(answer.bool_at("valid"), true), geom_base.list(answer, "errors").to_vec()))
+}
+
+/// `compute_metrics`.
+pub fn compute(shape: geom_base.Shape, check_validity: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bbox = geom_base.ask("geom_tight_box", shape, [])?
+    let bb = json.obj([("x", compute_pair(bbox, 0)), ("y", compute_pair(bbox, 1)), ("z", compute_pair(bbox, 2))])
+    let dims = json.obj([
+        ("x", .Float(compute_size(bbox, 0))),
+        ("y", .Float(compute_size(bbox, 1))),
+        ("z", .Float(compute_size(bbox, 2))),
+    ])
+    let volume_shape = shape
+    let measurement: Option<json.Json> = .None
+    let warnings: Vec<json.Json> = []
+    if (geom_base.ask("geom_solid_count", shape, [])?.int_at("solids") ?? 0) >= 2 {
+        match occupied_shape(shape, "metrics") {
+            .Ok(s) => {
+                volume_shape = s
+                measurement = .Some(json.obj([("status", .Str("success")), ("basis", .Str("occupied_space"))]))
+            }
+            .Err(why) => {
+                measurement = .Some(json.obj([("status", .Str("fallback")), ("basis", .Str("sum_of_members")), ("reason", .Str(why))]))
+                warnings.push(.Str("Occupied volume could not be measured. Volume and center_of_mass use the original members; overlapping material may be double-counted."))
+            }
+        }
+    }
+    let props = geom_base.ask("geom_volume", volume_shape, [])?
+    let volume = geom_base.round4(geom_base.num(props, "volume"))
+    if volume == 0.0 { volume = 0.0 }
+    let com = geom_base.xyz4(geom_base.point(props.get("center")))
+    let area = geom_base.round4(geom_base.num(geom_base.ask("geom_area", shape, [])?, "area"))
+    if area == 0.0 { area = 0.0 }
+    let counts = geom_base.ask("geom_counts", shape, [])?
+    let result = json.obj([
+        ("bounding_box", bb),
+        ("dimensions", dims),
+        ("volume", .Float(volume)),
+        ("surface_area", .Float(area)),
+        ("center_of_mass", com),
+        ("face_count", .Int((counts.int_at("faces") ?? 0))),
+        ("edge_count", .Int((counts.int_at("edges") ?? 0))),
+    ])
+    if measurement is .Some(m) { result.set("volume_measurement", m) }
+    if check_validity {
+        let (valid, errors) = kernel_check(shape)?
+        result.set("is_valid", .Bool(valid))
+        if !valid && !errors.is_empty() { result.set("validity_errors", .Arr(errors)) }
+    }
+    if volume < 0.0 {
+        warnings.push(.Str("Negative volume detected — shape may have inverted normals. If you built a wire manually, check winding order (CCW in XY → +Z normal). Try reversing the wire or using subtractive construction (cut from a blank)."))
+    }
+    if !warnings.is_empty() { result.set("warnings", .Arr(warnings)) }
+    .Ok(result)
+}
+
+priv fn compute_at(bbox: json.Json, i: u64) -> f64 {
+    (if seq.get(geom_base.list(bbox, "box"), i) is .Some(v) { v.num() } else { Option<f64>.None }) ?? std.f64.NAN
+}
+
+priv fn compute_pair(bbox: json.Json, i: u64) -> json.Json {
+    json.arr([geom_base.round4(compute_at(bbox, i)), geom_base.round4(compute_at(bbox, i + 3))])
+}
+
+priv fn compute_size(bbox: json.Json, i: u64) -> f64 { geom_base.round4(compute_at(bbox, i + 3) - compute_at(bbox, i)) }

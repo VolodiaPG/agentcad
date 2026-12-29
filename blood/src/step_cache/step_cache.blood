@@ -1,0 +1,59 @@
+// Loads a STEP file from its cached shape, which takes a few milliseconds instead of up to a second.
+//
+// The cache is `~/.cache/agentcad/step`. A file's name is the SHA-256 of the STEP file's bytes, so a changed STEP file
+// never finds an old shape, and all projects share the cache. native/kernel/step_cache.cpp has the format, and keeps
+// only shapes that load exactly as the STEP file does. Any failure here only means that the STEP file is read.
+namespace step_cache
+
+priv const MAX_BYTES: u64 = 512 * 1024 * 1024
+
+priv const MAX_FILES: u64 = 4096
+
+priv fn folder() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME")?
+    if home.is_empty() { return .None }
+    .Some(paths.join(home, ".cache/agentcad/step"))
+}
+
+/// The shape in the STEP file. `read` reads the file itself, when the cache doesn't have it.
+pub fn load(step: str, read: () -> Result<i64, str>) -> Result<i64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (folder, key): (str, str) = match (folder(), (try sha256.file(step))) { (.Some(f), .Ok(k)) => (f, k), _ => return read() }
+    let kept = paths.join(folder, key)
+    if files.exists(kept) {
+        let found = kernel.call("step_cache_read", json.obj([("path", .Str(kept.clone()))]))
+        if found.ok() is .Some(a) && a.int_at("shape") is .Some(shape) { return .Ok(shape) }
+    }
+    let shape = read()?
+    // Another program may have written the STEP file since it was hashed.
+    if text.is((try sha256.file(step)).ok(), key) { keep(shape, folder, key) }
+    .Ok(shape)
+}
+
+priv fn keep(shape: i64, folder: str, key: str) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // Private, since it holds the parts of every project.
+    let .Some(parent) = paths.parent(folder) else { return }
+    if (try std.sys.Fs.make_dir_all(parent)).is_err() { return }
+    let _ = try std.sys.Fs.create_dir_mode(folder, 0o700)
+    let temporary = paths.join(folder, "${key}.${std.sys.Process.pid()}")
+    let answer = kernel.call("step_cache_write", json.obj([("shape", .Int(shape)), ("path", .Str(temporary.clone()))]))
+    let written = seq.is(if answer.ok() is .Some(a) { a.bool_at("written") } else { .None }, true)
+    if !written || (try std.sys.Fs.rename(temporary, paths.join(folder, key))).is_err() { let _ = try std.sys.Fs.remove(temporary) }
+    // Listing the folder can cost more than the rest, so one new file in sixteen pays for it.
+    if key.starts_with("0") { trim(folder) }
+}
+
+/// Removes the oldest files until the rest is within the limits.
+priv fn trim(folder: str) needs { std.sys.Fs } {
+    let .Some(entries) = (try std.sys.Fs.list(folder)).ok() else { return }
+    let found: Vec<(i64, u64, str)> = []
+    for entry in entries {
+        let path = paths.join(folder, entry.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(about) { found.push((about.modified.ns, about.len, path)) }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let bytes: u64 = 0
+    for i in 0..found.len() {
+        bytes += found[i].1
+        if i >= MAX_FILES || bytes > MAX_BYTES { let _ = try std.sys.Fs.remove(found[i].2) }
+    }
+}

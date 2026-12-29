@@ -1,0 +1,151 @@
+// `urllib.parse.urlsplit`, and the parts of its result that the two clients look at.
+namespace cloud.url
+
+pub struct Url {
+    scheme: str,
+    netloc: str,
+    path: str,
+    query: str,
+    fragment: str,
+    hostname: Option<str>,
+    /// None without a port. `parsed.port` raises for a bad one, so `split` refuses it.
+    port: Option<u32>,
+    has_username: bool,
+    username_set: bool,
+    password_set: bool,
+}
+
+/// None where Python raises ValueError.
+pub fn split(value: str) -> Option<Url> {
+    let trimmed = text.trim_matches_by(value, { c => c <= 32 })
+    let clean = {
+        let out = ""
+        for c in trimmed.chars() { if c != '\t' && c != '\r' && c != '\n' { out.push_scalar(c) } }
+        out
+    }
+    let rest = clean
+    let scheme = ""
+    if text.split_once(rest, ":") is .Some((head, tail)) {
+        if (!head.is_empty() && (if ({
+            let found: Option<u32> = .None
+            for item in head.chars() {
+                found = .Some(item)
+                break
+            }
+            found
+        }) is .Some(c) { text.is_ascii_alpha(c) } else { false }) && {
+            let whole = true
+            for c in head.chars() {
+                if !(text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.') {
+                    whole = false
+                    break
+                }
+            }
+            whole
+        }) {
+            scheme = std.text.ascii_lower_str(head)
+            rest = tail.clone()
+        }
+    }
+    let netloc = ""
+    if text.strip_prefix(rest, "//") is .Some(after) {
+        let end = text.find_char(after, { c => c == '/' || c == '?' || c == '#' }) ?? after.len()
+        netloc = after[..end].clone()
+        rest = after[end..].clone()
+        if netloc.contains("[") != netloc.contains("]") { return .None }
+    }
+    let fragment = ""
+    if text.split_once(rest, "#") is .Some((head, tail)) {
+        fragment = tail.clone()
+        rest = head.clone()
+    }
+    let query = ""
+    if text.split_once(rest, "?") is .Some((head, tail)) {
+        query = tail.clone()
+        rest = head.clone()
+    }
+    let has_username = false
+    let username_set = false
+    let password_set = false
+    let place = netloc.clone()
+    if text.rsplit_once(netloc, "@") is .Some((user, host_)) {
+        has_username = true
+        match text.split_once(user, ":") {
+            .Some((name, password)) => {
+                username_set = !name.is_empty()
+                password_set = !password.is_empty()
+            }
+            .None => { username_set = !user.is_empty() }
+        }
+        place = host_.clone()
+    }
+    let (host_, port_text): (str, str) = if text.strip_prefix(place, "[") is .Some(open) {
+        let (inside, after) = text.split_once(open, "]")?
+        // Python checks that brackets hold an IPv6 address.
+        let address: view str = text.first_part(inside, "%") ?? ""
+        if text.int(address).is_none() { return .None }
+        let port = match text.split_once(after, ":") { .Some((_, p)) => p.clone(), .None => "" }
+        (inside.clone(), port)
+    } else {
+        match text.split_once(place, ":") {
+            .Some((h, p)) => (h.clone(), p.clone())
+            .None => (place.clone(), "")
+        }
+    }
+    let port: Option<u32> = if port_text.is_empty() { .None } else {
+        if (!seq.all(text.bytes(port_text), { c => std.text.is_ascii_digit(c) })) { return .None }
+        let number = text.u32(port_text)?
+        if number > 65535 { return .None }
+        .Some(number)
+    }
+    let hostname: Option<str> = if host_.is_empty() { .None } else { .Some(host_.lower()) }
+    .Some(Url { scheme, netloc, path: rest, query, fragment, hostname, port, has_username, username_set, password_set })
+}
+
+/// `value.isprintable() and value.strip() == value`.
+pub fn plain(value: str) -> bool {
+    {
+        let whole = true
+        for c in value.chars() {
+            if !cloud.python.printable(c) {
+                whole = false
+                break
+            }
+        }
+        whole
+    } && value.trim_view() == value
+}
+
+/// Whether libcurl is sure to read this host and port as `urlsplit` does. Names outside ASCII would need the
+/// IDNA step that httpx has, and other characters are read in different ways by different parsers.
+pub fn simple_netloc(netloc: str) -> bool {
+    {
+        let whole = true
+        for c in netloc.chars() {
+            if !(text.is_ascii_alnum(c) || ".-_:[]%".contains(text.of_char(c))) {
+                whole = false
+                break
+            }
+        }
+        whole
+    }
+}
+
+/// `ipaddress.ip_address(host).is_loopback`.
+pub fn loopback_address(host_: str) -> bool needs { host.C } { host.C.loopback(host.terminated(host_)) != 0 }
+
+/// `urllib.parse.quote(text, safe=safe)`.
+pub fn quote(text_: str, safe: str) -> str {
+    let out = ""
+    for b in text.bytes(text_) {
+        let c = b.to_u32()
+        if std.text.is_ascii_alnum(b) || "_.-~".contains(text.of_char(c)) || (b < 128 && safe.contains(text.of_char(c))) { out.push_scalar(c) } else { out.push("%${text.hex(b.to_u64(), 2, true)}") }
+    }
+    out
+}
+
+/// `urllib.parse.unquote` finds a slash or a backslash in `name` once it is decoded.
+pub fn hides_separator(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    name.contains("\\") || name.contains("/") || low.contains("%2f") || low.contains("%5c")
+}

@@ -1,0 +1,364 @@
+// The composite preview and the comparison images of render.py.
+namespace render.compose
+
+priv const PAPER: [i64; 3] = [245, 245, 245]
+
+priv const INK: [i64; 3] = [40, 40, 40]
+
+priv const RULE: [i64; 3] = [200, 200, 200]
+
+priv const SHARED: [i64; 3] = [210, 214, 220]
+
+priv const REFERENCE_ONLY: [i64; 3] = [0, 114, 178]
+
+priv const CANDIDATE_ONLY: [i64; 3] = [230, 159, 0]
+
+priv const MAGENTA: [i64; 3] = [255, 0, 255]
+
+priv const LABELS: [str; 4] = ["TOP", "BOTTOM", "UPPER ISO", "LOWER ISO"]
+
+/// render.py `_COMPOSITE_VIEWS`
+pub fn composite_views() -> Vec<render.scene.View> { [.Named("top"), .Named("bottom"), .Angle(45.0, -25.0), .Angle(45.0, 25.0)] }
+
+priv fn compose_4view(images: [render.canvas.Canvas], size: i64) -> Result<render.canvas.Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (w, h, label_h): (i64, i64, i64) = (size, size, 30)
+    let composite = render.canvas.Canvas.new(w * 2, (h + label_h) * 2, PAPER)?
+    let positions: [(i64, i64); 4] = [(0, 0), (w, 0), (0, h + label_h), (w, h + label_h)]
+    for i in 0..std.num.min(images.len(), positions.len()) { composite.paste(images[i], positions[i].0, positions[i].1 + label_h)? }
+    let right = LABELS
+    for i in 0..std.num.min(positions.len(), right.len()) { composite.text(positions[i].0 + 10, positions[i].1 + 4, right[i], 18, INK)? }
+    composite.line((w, 0), (w, (h + label_h) * 2), RULE, 1)?
+    composite.line((0, h + label_h), (w * 2, h + label_h), RULE, 1)?
+    .Ok(composite)
+}
+
+priv fn composite_image(shape: i64, size: i64, parts: [render.scene.Part], show_edges: bool) -> Result<render.canvas.Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let settings = render.scene.Settings.new(size, size)
+    settings.show_edges = show_edges
+    let images = render.scene.render_batch(shape, composite_views(), parts, settings)?
+    defer render.canvas.free_all(images)
+    compose_4view(images, size)
+}
+
+/// `render_composite_4view`: the preview of `run` and `import`.
+pub fn render_composite_4view(shape: i64, path: str, size: i64, parts: [render.scene.Part], show_edges: bool) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let image = composite_image(shape, size, parts, show_edges)?
+    defer image.free()
+    image.save(path)
+}
+
+/// `f"{v:,.{digits}f}"`
+priv fn grouped(v: f64, digits: u64) -> str {
+    let plain = pyfmt.fixed(v.abs(), digits)
+    if !v.is_finite() { return if v.is_nan() { "nan" } else if v < 0.0 { "-inf" } else { "inf" } }
+    let (whole, fraction) = text.split_once(plain, ".") ?? (plain.clone(), "")
+    let out = if (std.f64.to_bits(v) >> 63 == 1) { "-" } else { "" }
+    let i: u64 = 0
+    for c in whole.chars() {
+        if i > 0 && (whole.len() - i) % 3 == 0 { out.push(",") }
+        out.push_scalar(c)
+        i += 1
+    }
+    if !fraction.is_empty() {
+        out.push(".")
+        out.push(fraction)
+    }
+    out
+}
+
+/// `render_solid_comparison`: `shape` and `parts` show the shared and the one-sided volumes; `data` is the comparison.
+pub fn render_solid_comparison(shape: i64, parts: [render.scene.Part], path: str, size: i64, data: json.Json) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let legend_h: i64 = 132
+    let source = composite_image(shape, size, parts, false)?
+    defer source.free()
+    let output = render.canvas.Canvas.new(source.width, source.height + legend_h, PAPER)?
+    defer output.free()
+    output.paste(source, 0, legend_h)?
+    let approximate = text.is(data.str_at("accuracy"), "approximate")
+    output.text(10, 8, if approximate { "APPROXIMATE VOXEL 3D VOLUME | NO ALIGNMENT APPLIED" } else { "SOURCE-FRAME 3D VOLUME | NO ALIGNMENT APPLIED" }, 18, INK)?
+    let unit: view str = data.at("units").str_at("volume") ?? ""
+    let legend: [([i64; 3], str, str); 3] = [
+        (SHARED, "SHARED 3D VOLUME", "shared"),
+        (REFERENCE_ONLY, "REFERENCE-ONLY 3D VOLUME", "reference_only"),
+        (CANDIDATE_ONLY, "CANDIDATE-ONLY 3D VOLUME", "candidate_only"),
+    ]
+    for index in 0..legend.len() {
+        let volume: Option<f64> = if data.get("volumes") is .Some(v) && v.get(legend[index].2) is .Some(v) { v.num() } else { .None }
+        let text_ = match volume {
+            .Some(v) if !unit.is_empty() => if approximate { "APPROX. ${legend[index].1.replace(" 3D VOLUME", "")} | ${grouped(v, 2)} ${unit}" } else { "${legend[index].1} | ${grouped(v, 4)} ${unit}" }
+            _ => legend[index].1.clone()
+        }
+        let y = 40 + index.to_i64() * 30
+        output.rectangle([10, y + 1, 29, y + 20], .Some(legend[index].0), .None)?
+        output.text(38, y, text_, 18, INK)?
+    }
+    output.save(text.copy(path))
+}
+
+/// `ComparisonSourceViews`: four panels of each shape, and their silhouettes.
+pub struct SourceViews {
+    per_view_size: i64,
+    reference: Vec<render.canvas.Canvas>,
+    candidate: Vec<render.canvas.Canvas>,
+    reference_masks: Vec<render.canvas.Canvas>,
+    candidate_masks: Vec<render.canvas.Canvas>,
+}
+
+/// The panels on the display's gray, and the masks, from renders on magenta.
+priv fn panels(shape: i64, size: i64, parts: [render.scene.Part]) -> Result<(Vec<render.canvas.Canvas>, Vec<render.canvas.Canvas>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let settings = render.scene.Settings.new(size, size)
+    settings.background = .Some([1.0, 0.0, 1.0])
+    settings.show_edges = true
+    let (shown, masks): (Vec<render.canvas.Canvas>, Vec<render.canvas.Canvas>) = ([], [])
+    let images = render.scene.render_batch(shape, composite_views(), parts, settings)?
+    defer render.canvas.free_all(images)
+    for image in images {
+        let mask = image.object_mask(MAGENTA, 8)?
+        let display = render.canvas.Canvas.new(size, size, [77, 77, 77])?
+        display.paste_masked(image, mask)?
+        shown.push(display)
+        masks.push(mask)
+    }
+    .Ok((shown, masks))
+}
+
+/// `render_comparison_source_views`
+pub fn render_comparison_source_views(shape_a: i64, shape_b: i64, size: i64, parts_a: [render.scene.Part], parts_b: [render.scene.Part]) -> Result<SourceViews, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (reference, reference_masks) = panels(shape_a, size, parts_a)?
+    let (candidate, candidate_masks) = panels(shape_b, size, parts_b)?
+    .Ok(SourceViews { per_view_size: size, reference, candidate, reference_masks, candidate_masks })
+}
+
+priv const NOT_SHARED: str = "Shared comparison source views do not match the requested size."
+
+/// `render_diff_side_by_side`: two composites. It returns the panels, which the overlay can reuse.
+pub fn render_diff_side_by_side(shape_a: i64, shape_b: i64, label_a: str, label_b: str, path: str, width: i64, height: i64, parts_a: [render.scene.Part], parts_b: [render.scene.Part], move source: Option<SourceViews>) -> Result<SourceViews, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let label_h: i64 = 36
+    let size = std.num.max(std.num.min(width, height), 64)
+    let views = source ?? render_comparison_source_views(shape_a, shape_b, size, parts_a, parts_b)?
+    if views.per_view_size != size { return .Err(NOT_SHARED.clone()) }
+    let a = compose_4view(views.reference, size)?
+    defer a.free()
+    let b = compose_4view(views.candidate, size)?
+    defer b.free()
+    let (w, h) = (a.width + b.width, std.num.max(a.height, b.height) + label_h)
+    let composite = render.canvas.Canvas.new(w, h, PAPER)?
+    defer composite.free()
+    composite.paste(a, 0, label_h)?
+    composite.paste(b, a.width, label_h)?
+    composite.text(12, 5, "A (previous) · ${label_a}", 20, INK)?
+    composite.text(a.width + 12, 5, "B (current) · ${label_b}", 20, INK)?
+    composite.line((a.width, 0), (a.width, h), [180, 180, 180], 1)?
+    composite.save(text.copy(path))?
+    .Ok(views)
+}
+
+/// `_projected_shape_extent`
+priv fn projected_extent(shape: i64, shown: render.scene.View) -> Result<f64, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = render.ask("bounds", [("shape", .Int(shape)), ("optimal", .Bool(true))])?
+    let (low, high) = (projected_extent_of(answer, "low"), projected_extent_of(answer, "high"))
+    if low.len() != 3 || high.len() != 3 { return .Err("Bnd_Box is void") }
+    let size: [f64; 3] = [high[0] - low[0], high[1] - low[1], high[2] - low[2]]
+    let (azimuth, elevation) = match shown { .Named(_) => return .Ok(size[0].max(size[1])), .Angle(a, e) => (a, e) }
+    let d = render.scene.direction(azimuth, elevation)
+    let right: [f64; 3] = [d[1], -d[0], 0.0]
+    let length = right[0].hypot(right[1])
+    let right: [f64; 3] = [right[0] / length, right[1] / length, 0.0]
+    let up: [f64; 3] = [right[1] * d[2], -right[0] * d[2], right[0] * d[1] - right[1] * d[0]]
+    let half: [f64; 3] = [size[0] / 2.0, size[1] / 2.0, size[2] / 2.0]
+    .Ok(projected_extent_span(half, right).max(projected_extent_span(half, up)))
+}
+
+priv fn projected_extent_of(answer: json.Json, key: str) -> Vec<f64> {
+    if answer.get(key) is .Some(v) { [found for n in v.items() if n.num() is .Some(found)] } else { [] }
+}
+
+priv fn projected_extent_span(half: [f64; 3], axis: [f64; 3]) -> f64 {
+    let (least, most) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for x in [-half[0], half[0]] {
+        for y in [-half[1], half[1]] {
+            for z in [-half[2], half[2]] {
+                let v = x * axis[0] + y * axis[1] + z * axis[2]
+                least = least.min(v)
+                most = most.max(v)
+            }
+        }
+    }
+    most - least
+}
+
+/// `_scale_image_about_center`. `background` None takes the image's first pixel.
+priv fn scale_about_center(image: render.canvas.Canvas, scale: f64, background: Option<i64>) -> Result<render.canvas.Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if scale >= 0.999 { return image.copied() }
+    let w = std.num.max((image.width.to_f64() * scale).round_ties_even().to_i64(), 1)
+    let h = std.num.max((image.height.to_f64() * scale).round_ties_even().to_i64(), 1)
+    let small = image.resized(w, h)?
+    defer small.free()
+    let framed = match background {
+        .Some(v) => render.canvas.Canvas.gray(image.width, image.height, v)?
+        .None => {
+            let p = image.pixel(0, 0)?
+            render.canvas.Canvas.new(image.width, image.height, [p[0], p[1], p[2]])?
+        }
+    }
+    framed.paste(small, (image.width - w) / 2, (image.height - h) / 2)?
+    .Ok(framed)
+}
+
+priv struct Stats {
+    shared: i64,
+    union: i64,
+    removed: i64,
+    added: i64,
+}
+
+/// `_semantic_diff_panel`
+priv fn difference_panel(a: render.canvas.Canvas, b: render.canvas.Canvas, mask_a: render.canvas.Canvas, mask_b: render.canvas.Canvas) -> Result<(render.canvas.Canvas, Stats), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let shared = mask_a.chop(mask_b, "multiply")?
+    defer shared.free()
+    let removed = mask_a.chop(mask_b, "subtract")?
+    defer removed.free()
+    let added = mask_b.chop(mask_a, "subtract")?
+    defer added.free()
+    let union = mask_a.chop(mask_b, "lighter")?
+    defer union.free()
+    let edge_a = a.edge_mask(mask_a)?
+    defer edge_a.free()
+    let edge_b = b.edge_mask(mask_b)?
+    defer edge_b.free()
+    let panel = render.canvas.Canvas.new(a.width, a.height, [255, 255, 255])?
+    panel.fill_masked(SHARED, shared)?
+    panel.fill_masked(REFERENCE_ONLY, removed)?
+    panel.fill_masked(CANDIDATE_ONLY, added)?
+    fill_chopped(panel, [0, 62, 105], edge_a, edge_b, "subtract")?
+    fill_chopped(panel, [145, 82, 0], edge_b, edge_a, "subtract")?
+    fill_chopped(panel, [55, 65, 81], edge_a, edge_b, "multiply")?
+    let stats = Stats { shared: shared.count()?, union: union.count()?, removed: removed.count()?, added: added.count()? }
+    .Ok((panel, stats))
+}
+
+priv fn fraction(part: i64, whole: i64) -> f64 { pyfmt.round(part.to_f64() / (if whole == 0 { 1.0 } else { whole.to_f64() }), 4) }
+
+/// `render_diff_overlay`: four difference maps, and what they measure.
+pub fn render_diff_overlay(shape_a: i64, shape_b: i64, label_a: str, label_b: str, path: str, width: i64, height: i64, parts_a: [render.scene.Part], parts_b: [render.scene.Part], source: Option<view SourceViews>) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let size = std.num.max(std.num.min(width, height).div_floor(2), 64)
+    let (label_h, legend_h): (i64, i64) = (34, 108)
+    let made = if source.is_some() {
+        SourceViews { per_view_size: size, reference: [], candidate: [], reference_masks: [], candidate_masks: [] }
+    } else { render_comparison_source_views(shape_a, shape_b, size, parts_a, parts_b)? }
+    defer made.free()
+    let views = source ?? made
+    if views.per_view_size != size { return .Err(NOT_SHARED.clone()) }
+    let (panels, stats): (Vec<render.canvas.Canvas>, Vec<Stats>) = ([], [])
+    let i: u64 = 0
+    for spec in composite_views() {
+        let (extent_a, extent_b) = (projected_extent(shape_a, spec)?, projected_extent(shape_b, spec)?)
+        let common = extent_a.max(extent_b)
+        let (scale_a, scale_b): (f64, f64) = if common <= 0.0 { (1.0, 1.0) } else { (extent_a / common, extent_b / common) }
+        let a = scale_about_center(views.reference[i], scale_a, .None)?
+        defer a.free()
+        let b = scale_about_center(views.candidate[i], scale_b, .None)?
+        defer b.free()
+        let mask_a = scaled_mask(views.reference_masks[i], scale_a)?
+        defer mask_a.free()
+        let mask_b = scaled_mask(views.candidate_masks[i], scale_b)?
+        defer mask_b.free()
+        let (panel, found) = difference_panel(a, b, mask_a, mask_b)?
+        panels.push(panel)
+        stats.push(found)
+        i += 1
+    }
+    let stride = size + label_h
+    defer render.canvas.free_all(panels)
+    let composite = render.canvas.Canvas.new(size * 2, legend_h + stride * 2, PAPER)?
+    defer composite.free()
+    let positions: [(i64, i64); 4] = [(0, legend_h), (size, legend_h), (0, legend_h + stride), (size, legend_h + stride)]
+    for i in 0..std.num.min(panels.len(), positions.len()) { composite.paste(panels[i], positions[i].0, positions[i].1 + label_h)? }
+    composite.rectangle([10, 9, 29, 28], .Some(SHARED), .None)?
+    composite.text(38, 8, "COINCIDENT PROJECTED PIXELS", 18, INK)?
+    composite.rectangle([10, 41, 29, 60], .Some(REFERENCE_ONLY), .None)?
+    composite.text(38, 40, "REFERENCE-ONLY PROJECTION | A (previous) | ${label_a}", 18, INK)?
+    composite.rectangle([10, 73, 29, 92], .Some(CANDIDATE_ONLY), .None)?
+    composite.text(38, 72, "CANDIDATE-ONLY PROJECTION | B (current) | ${label_b}", 18, INK)?
+    for i in 0..positions.len() {
+        let overlap = (fraction(stats[i].shared, stats[i].union) * 100.0).round_ties_even().to_i64()
+        composite.text(positions[i].0 + 10, positions[i].1 + 5, "${LABELS[i]} | SILHOUETTE OVERLAP ${overlap}%", 18, INK)?
+    }
+    composite.line((size, legend_h), (size, composite.height), RULE, 1)?
+    composite.line((0, legend_h + stride), (composite.width, legend_h + stride), RULE, 1)?
+    composite.save(text.copy(path))?
+    let ratio = fraction({
+        let total: i64 = 0
+        for s in stats { total += s.shared }
+        total
+    }, {
+        let total: i64 = 0
+        for s in stats { total += s.union }
+        total
+    })
+    let views_out = {
+        let out: Vec<json.Json> = []
+        let right = LABELS
+        for i in 0..std.num.min(stats.len(), right.len()) {
+            out.push(json.obj([
+                ("view", .Str(right[i].lower().replace(" ", "_").replace("-", "_"))),
+                ("coincident_fraction_of_union", .Float(fraction(stats[i].shared, stats[i].union))),
+                ("reference_only_fraction_of_union", .Float(fraction(stats[i].removed, stats[i].union))),
+                ("candidate_only_fraction_of_union", .Float(fraction(stats[i].added, stats[i].union))),
+            ]))
+        }
+        out
+    }
+    .Ok(json.obj([
+        ("method", .Str("four_view_image_mask")),
+        ("scope", .Str("2d_projected_pixels")),
+        (
+            "alignment",
+            json.obj([
+                ("mode", .Str("bounding_box_center")),
+                ("rotation", .Str("preserved")),
+                ("relative_scale", .Str("preserved")),
+            ]),
+        ),
+        (
+            "score",
+            json.obj([
+                ("metric", .Str("projection_intersection_over_union")),
+                ("value", .Float(ratio)),
+                (
+                    "classification",
+                    .Str(if ratio >= 0.8 { "high" } else if ratio >= 0.5 { "moderate" } else { "low" }),
+                ),
+                ("aggregation", .Str("foreground_union_pixel_weighted_across_views")),
+            ]),
+        ),
+        (
+            "meaning",
+            .Str("Visual silhouette overlap across four rendered viewpoints; not shared physical volume or model correctness."),
+        ),
+        (
+            "limitations",
+            json.arr(["Does not establish shared 3D geometry.", "Does not identify physical material additions or removals."]),
+        ),
+        ("views", .Arr(views_out)),
+    ]))
+}
+
+pub fn SourceViews.free(views: SourceViews) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.canvas.free_all(views.reference)
+    render.canvas.free_all(views.candidate)
+    render.canvas.free_all(views.reference_masks)
+    render.canvas.free_all(views.candidate_masks)
+}
+
+priv fn scaled_mask(mask: render.canvas.Canvas, scale: f64) -> Result<render.canvas.Canvas, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let scaled = scale_about_center(mask, scale, .Some(0))?
+    defer scaled.free()
+    scaled.threshold(127)
+}
+
+priv fn fill_chopped(panel: render.canvas.Canvas, fill: [i64; 3], a: render.canvas.Canvas, b: render.canvas.Canvas, kind: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let mask = a.chop(b, kind)?
+    defer mask.free()
+    panel.fill_masked(fill, mask)
+}

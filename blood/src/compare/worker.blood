@@ -1,0 +1,180 @@
+// The bounded workers: a forked copy of this program compares, so that a Boolean that hangs or crashes is only an answer.
+namespace compare.worker
+
+/// A `_positive_env_float` value: None takes the default.
+priv fn env_float(name: str) -> Option<f64> needs { std.sys.Env } {
+    let value = text.float(std.sys.Env.var(name)?.trim_view())?
+    if value.is_finite() && value >= 0.0 { .Some(value) } else { .None }
+}
+
+/// The time limit in seconds; 0 in the variable means none.
+priv fn budget(name: str) -> Option<f64> needs { std.sys.Env } {
+    match env_float(name) {
+        .Some(v) => if v == 0.0 { .None } else { .Some(v) }
+        .None => .Some(30.0)
+    }
+}
+
+priv enum Ran {
+    Timeout,
+    Failed(str),
+    Done(compare.Comparison),
+    Launch(str),
+    BadResult(str),
+    BadShape(str),
+}
+
+priv fn save(folder: str, move result: compare.Comparison) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match (try files.write(paths.join(folder, "result.json"), result.data.dumps())) { .Ok(v) => v, .Err(e) => return .Err(files.reason(e)) }
+    if !result.available() { return .Ok(()) }
+    for (name, shape) in [
+        ("shared", result.shared),
+        ("reference_only", result.reference_only),
+        ("candidate_only", result.candidate_only),
+    ] {
+        let volume = (if result.data.get("volumes") is .Some(v) && v.get(name) is .Some(v) { v.num() } else { Option<f64>.None }) ?? 0.0
+        if shape is .Some(shape) {
+            if volume > 0.0 {
+                let file = "${name}.brep"
+                let answer = geom_base.ask("compare_save_brep", shape, [("path", .Str(paths.join(folder, file).clone()))])?
+                if !seq.is(answer.bool_at("written"), true) { return .Err("Could not write worker result ${file}") }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn load(folder: str, name: str) -> Result<Option<geom_base.Shape>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = paths.join(folder, "${name}.brep")
+    if !files.exists(path) { return .Ok(.None) }
+    geom_step.load(path.clone(), .None).map { move value => .Some(value) }
+}
+
+/// The shape as Python's worker sees it, after a trip through a BREP file: its mesh, and so a few voxels, differ.
+priv fn reread(shape: geom_base.Shape) -> Result<geom_base.Shape, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = paths.join(files.temp_dir(), "agentcad-input-${std.sys.Process.pid()}-${clock.now_ns()}.brep")
+    let saved = geom_base.ask("compare_save_brep", shape, [("path", .Str(path.clone()))])
+    let loaded: Result<geom_base.Shape, str> = match saved { .Ok(_) => geom_step.load(path.clone(), .None), .Err(e) => .Err(e) }
+    let _ = try std.sys.Fs.remove(path)
+    loaded
+}
+
+/// Compares in a child process, and removes the child's folder.
+priv fn run(prefix: str, timeout: Option<f64>, work: () -> Result<compare.Comparison, str>) -> Ran needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let folder = paths.join(files.temp_dir(), "$prefix${std.sys.Process.pid()}-${clock.now_ns()}")
+    if (try files.make_dir(folder)) is .Err(e) { return .Launch(files.reason(e)) }
+    let ran = run_in(folder, timeout, work)
+    let _ = try files.remove_all(folder)
+    ran
+}
+
+priv fn run_in(folder: str, timeout: Option<f64>, work: () -> Result<compare.Comparison, str>) -> Ran needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let log = paths.join(folder, "stderr")
+    let request = json.obj([("log", .Str(log.clone()))])
+    if timeout is .Some(t) { request.set("timeout", .Float(t)) }
+    let answer = match kernel.call("compare_fork", request) { .Ok(a) => a, .Err(e) => return .Launch(e) }
+    if seq.is(answer.bool_at("child"), true) {
+        let code: i64 = match (match work() { .Ok(found) => save(folder, found), .Err(e) => Result<(), str>.Err(e) }) {
+            .Ok(_) => 0
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e.clone())
+                1
+            }
+        }
+        let _ = kernel.call("compare_exit", json.obj([("code", .Int(code))]))
+        host.leave<()>(code.to_i32())
+    }
+    if seq.is(answer.bool_at("timed_out"), true) { return Ran.Timeout }
+    let result = paths.join(folder, "result.json")
+    if (answer.int_at("code") ?? 0) != 0 || !files.exists(result) {
+        let text_ = text.lossy(files.read(log) ?? []).trim_view().to_owned()
+        let chars = text.scalars(text_)
+        let tail = {
+            let out = ""
+            for item in seq.after_n(chars, std.u64.saturating_sub(chars.len(), 1000)) { out.push_scalar(item) }
+            out
+        }
+        return .Failed(if tail.is_empty() { tail } else { ": ${tail}" })
+    }
+    let data = match (match ((try files.read_text(result)).map_err { move e => files.reason(e) }) { .Ok(text_) => json.parse(text_), .Err(e) => Result<json.Json, str>.Err(e) }) {
+        .Ok(d) => d
+        .Err(e) => return .BadResult(e)
+    }
+    let found = compare.Comparison {
+        data,
+        shared: .None,
+        reference_only: .None,
+        candidate_only: .None,
+    }
+    if found.available() {
+        for name in ["shared", "reference_only", "candidate_only"] {
+            match move load(folder, name) {
+                .Ok(shape) => match name {
+                    "shared" => { found.shared = shape }
+                    "reference_only" => { found.reference_only = shape }
+                    _ => { found.candidate_only = shape }
+                }
+                .Err(e) => return .BadShape(e)
+            }
+        }
+    }
+    .Done(found)
+}
+
+pub fn exact(reference: geom_base.Shape, candidate: geom_base.Shape) -> compare.Comparison needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let timeout = budget("AGENTCAD_DIFF_TIMEOUT_S")
+    match (run("agentcad-exact-", timeout, { => .Ok(compare.exact.compare(reference, candidate)) })) {
+        .Done(found) => found
+        .Timeout => {
+            let seconds = timeout ?? 0.0
+            let found = exact_unavailable("exact_comparison_timeout", "Exact 3D comparison exceeded its ${pyfmt.general(seconds)}s budget.")
+            found.data.set("status", .Str("timeout"))
+            found.data.set("timeout_s", .Float(seconds))
+            found
+        }
+        .Launch(e) => exact_unavailable("exact_worker_launch_failed", "Could not start the exact comparison worker: ${e}")
+        .Failed(suffix) => exact_unavailable("exact_worker_failed", "Exact comparison worker exited without a result${suffix}")
+        .BadResult(e) => exact_unavailable("exact_worker_result_invalid", "Exact comparison worker returned an invalid result: ${e}")
+        .BadShape(e) => exact_unavailable("exact_worker_shape_invalid", "Could not load exact comparison worker geometry: ${e}")
+    }
+}
+
+priv fn exact_unavailable(code: str, move message: str) -> compare.Comparison { compare.exact.unavailable(code, message, .None, .None) }
+
+pub fn approximate(reference: geom_base.Shape, candidate: geom_base.Shape) -> compare.Comparison needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let timeout = budget("AGENTCAD_APPROX_DIFF_TIMEOUT_S")
+    let resolution: Option<f64> = if env_float("AGENTCAD_APPROX_RESOLUTION_MM") is .Some(r) && r != 0.0 { .Some(r) } else { .None }
+    match (run("agentcad-approximate-", timeout, { => compare.voxels.compare(reread(reference)?, reread(candidate)?, resolution) })) {
+        .Done(found) => found
+        .Timeout => {
+            let seconds = timeout ?? 0.0
+            compare.Comparison {
+                data: json.obj([
+                    ("method", .Str("approximate_voxel_volume")),
+                    ("status", .Str("timeout")),
+                    ("timeout_s", .Float(seconds)),
+                    (
+                        "reason",
+                        json.obj([
+                            ("code", .Str("approximate_comparison_timeout")),
+                            ("message", .Str("Approximate 3D comparison exceeded its ${pyfmt.general(seconds)}s budget.")),
+                        ]),
+                    ),
+                    (
+                        "suggestion",
+                        .Str("Retry the same saved-model `agentcad diff` with a larger AGENTCAD_APPROX_DIFF_TIMEOUT_S; do not rerun the CAD build or import."),
+                    ),
+                ]),
+                shared: .None,
+                reference_only: .None,
+                candidate_only: .None,
+            }
+        }
+        .Launch(e) => approximate_unavailable("approximate_worker_launch_failed", "Could not start the approximate comparison worker: ${e}")
+        .Failed(suffix) => approximate_unavailable("approximate_worker_failed", "Approximate worker exited without a result${suffix}")
+        .BadResult(e) => approximate_unavailable("approximate_worker_result_invalid", "Approximate worker returned an invalid result: ${e}")
+        .BadShape(e) => approximate_unavailable("approximate_worker_shape_invalid", "Could not load approximate worker geometry: ${e}")
+    }
+}
+
+priv fn approximate_unavailable(code: str, move message: str) -> compare.Comparison { compare.voxels.unavailable(code, message) }

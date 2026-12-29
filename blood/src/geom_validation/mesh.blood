@@ -1,0 +1,430 @@
+// The mesh manifold check: tessellate, stitch by shared topology, check the closed-manifold rules.
+namespace geom_validation.mesh
+
+pub const DEFLECTION_LADDER: [i64; 4] = [1, 4, 16, 32]
+
+pub const MAX_TRIANGLES: i64 = 1_000_000
+
+/// A map from two numbers to one. The library's HashMap is slow without optimization.
+pub struct Table {
+    slots: Vec<u64>,
+    keys: Vec<(u64, u64)>,
+    values: Vec<u64>,
+}
+
+pub fn Table.new() -> Table { Table { slots: Vec.filled(1024, 0), keys: [], values: [] } }
+
+priv fn Table.slot(table: Table, a: u64, b: u64) -> u64 {
+    let h = std.u64.wrapping_mul((a ^ std.u64.rotate_left(b, 29)), 0x9E3779B97F4A7C15)
+    h ^= h >> 32
+    let mask = table.slots.len() - 1
+    let at = h & mask
+    loop {
+        let entry = table.slots[at]
+        if entry == 0 || (table.keys[entry - 1].0 == a && table.keys[entry - 1].1 == b) { return at }
+        at = (at + 1) & mask
+    }
+}
+
+pub fn Table.get(table: Table, a: u64, b: u64) -> Option<u64> {
+    let entry = table.slots[table.slot(a, b)]
+    if entry == 0 { .None } else { .Some(table.values[entry - 1]) }
+}
+
+/// The value of the key, which becomes `value` first if the key is new.
+pub fn Table.entry(mut table: Table, a: u64, b: u64, value: u64) -> u64 {
+    let at = table.slot(a, b)
+    if table.slots[at] != 0 { return table.values[table.slots[at] - 1] }
+    table.keys.push((a, b))
+    table.values.push(value)
+    table.slots[at] = table.keys.len()
+    if table.keys.len() * 2 > table.slots.len() {
+        table.slots = Vec.filled(table.slots.len() * 2, 0)
+        for i in 0..table.keys.len() {
+            let to = table.slot(table.keys[i].0, table.keys[i].1)
+            table.slots[to] = i + 1
+        }
+    }
+    value
+}
+
+/// `_UnionFind` over node or triangle numbers.
+pub struct UnionFind {
+    parent: Vec<u64>,
+}
+
+pub fn UnionFind.new() -> UnionFind { UnionFind { parent: [] } }
+
+priv fn UnionFind.up(union_find: UnionFind, key: u64) -> u64 { if key < union_find.parent.len() { union_find.parent[key] } else { key } }
+
+priv fn UnionFind.set(mut union_find: UnionFind, key: u64, parent: u64) {
+    while union_find.parent.len() <= key {
+        let next = union_find.parent.len()
+        union_find.parent.push(next)
+    }
+    union_find.parent[key] = parent
+}
+
+pub fn UnionFind.find(mut union_find: UnionFind, key: u64) -> u64 {
+    let root = key
+    while union_find.up(root) != root { root = union_find.up(root) }
+    let at = key
+    while union_find.up(at) != root {
+        let next = union_find.up(at)
+        union_find.set(at, root)
+        at = next
+    }
+    root
+}
+
+pub fn UnionFind.union(mut union_find: UnionFind, a: u64, b: u64) {
+    let (ra, rb) = (union_find.find(a), union_find.find(b))
+    if ra != rb { union_find.set(rb, ra) }
+}
+
+/// Mesh edges in the order first seen, each with its (triangle, forward) uses.
+pub struct Edges {
+    keys: Vec<(u64, u64)>,
+    uses: Vec<Vec<(u64, bool)>>,
+    index: Table,
+    of: Vec<Vec<u64>>,
+}
+
+pub fn Edges.new() -> Edges { Edges { keys: [], uses: [], index: Table.new(), of: [] } }
+
+/// Adds a triangle's side from `u` to `v` and returns the first triangle that uses it.
+pub fn Edges.add(mut edges: Edges, triangle: u64, u: u64, v: u64) -> u64 {
+    let key = if u < v { (u, v) } else { (v, u) }
+    let at = edges.index.entry(key.0, key.1, edges.keys.len())
+    if at == edges.keys.len() {
+        edges.keys.push(key)
+        edges.uses.push([])
+    }
+    while edges.of.len() <= triangle { edges.of.push([]) }
+    edges.of[triangle].push(at)
+    edges.uses[at].push((triangle, u < v))
+    edges.uses[at][0].0
+}
+
+/// `_find_pinch_vertex`: a vertex whose triangles form more than one fan, with those triangles.
+pub fn find_pinch(triangles: [[u64; 3]], dropped: Set<u64>, edges: Edges) -> Option<(u64, Vec<u64>)> {
+    let order: Vec<u64> = []
+    let incident: Vec<Vec<u64>> = []
+    for index in 0..triangles.len() {
+        if dropped.contains(index) { continue }
+        for v in triangles[index] {
+            while incident.len() <= v { incident.push([]) }
+            if incident[v].is_empty() { order.push(v) }
+            incident[v].push(index)
+        }
+    }
+    // One entry for every triangle, reset after each vertex.
+    let fan: Vec<u64> = [item for item in (0..triangles.len())]
+    for vertex in order {
+        let members = incident[vertex]
+        if members.len() < 4 { continue }
+        for index in members {
+            for at in edges.of[index] {
+                let (u, w) = edges.keys[at]
+                if vertex != u && vertex != w { continue }
+                for (other, _) in edges.uses[at] {
+                    let (a, b) = (root(mut fan, index), root(mut fan, other))
+                    if a != b { fan[b] = a }
+                }
+            }
+        }
+        let first = root(mut fan, members[0])
+        let split = false
+        for m in members { if root(mut fan, m) != first { split = true } }
+        if split { return .Some((vertex, members.clone())) }
+        for m in members { fan[m] = m }
+    }
+    .None
+}
+
+/// One block of the tessellation file: a count, then that many 8-byte numbers.
+priv fn numbers(bytes: [u8], mut at: u64) -> Result<Vec<u64>, str> {
+    if at + 8 > bytes.len() { return .Err("the tessellation file is cut short") }
+    let count = std.bytes.load_u64_le(bytes, at)
+    at += 8
+    if count > (bytes.len() - at) / 8 { return .Err("the tessellation file is cut short") }
+    let out: Vec<u64> = [std.bytes.load_u64_le(bytes, at + i * 8) for i in 0..count]
+    at += count * 8
+    .Ok(out)
+}
+
+priv fn sorted_ints(move values: Vec<i64>) -> Vec<i64> {
+    values.sort()
+    values.dedup()
+    values
+}
+
+/// One tessellation at one deflection.
+priv fn once(shape: geom_base.Shape, deflection: f64, evidence_limit: u64, parallel: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let folder = match (try geom_validation.worker.scratch("agentcad-tess-")) { .Ok(v) => v, .Err(e) => return .Err("OSError: ${files.reason(e)}") }
+    let file = paths.join(folder, "mesh.bin")
+    let answer = geom_base.ask("geom_tessellate", shape, [
+        ("deflection", .Float(deflection)),
+        ("parallel", .Bool(parallel)),
+        ("ceiling", .Int(MAX_TRIANGLES)),
+        ("path", .Str(file.clone())),
+    ])
+    let bytes = files.read(file) ?? []
+    let _ = try files.remove_all(folder)
+    let data = answer?
+    let count = (data.int_at("count") ?? 0)
+    let deflection_mm = pyfmt.round(deflection, 6)
+    if count > MAX_TRIANGLES {
+        return .Ok(json.obj([
+            ("status", .Str("fail")),
+            ("deflection_mm", .Float(deflection_mm)),
+            ("triangle_count", .Int(count)),
+            (
+                "defect",
+                json.obj([("kind", .Str("triangle_ceiling")), ("count", .Int(count)), ("ceiling", .Int(MAX_TRIANGLES))]),
+            ),
+        ]))
+    }
+    let at_byte: u64 = 0
+    let coords: Vec<f64> = [std.f64.from_bits(bits) for bits in numbers(bytes, mut at_byte)?]
+    let raw = numbers(bytes, mut at_byte)?
+    let polygons = numbers(bytes, mut at_byte)?
+    let missing = numbers(bytes, mut at_byte)?
+    if !missing.is_empty() {
+        let shown: Vec<json.Json> = [json.Json.Int(f.to_i64()) for f in seq.first_n(missing, evidence_limit)]
+        return .Ok(json.obj([
+            ("status", .Str("fail")),
+            ("deflection_mm", .Float(deflection_mm)),
+            (
+                "defect",
+                json.obj([("kind", .Str("missing_triangulation")), ("face_ids", .Arr(shown)), ("count", .Int(missing.len().to_i64()))]),
+            ),
+        ]))
+    }
+    let edge_order: Vec<i64> = []
+    let edge_polygons: Map<i64, Vec<Vec<u64>>> = Map.new()
+    let vertex_order: Vec<i64> = []
+    let vertex_nodes: Map<i64, Vec<u64>> = Map.new()
+    let degenerate: Vec<Vec<u64>> = []
+    let row_at: u64 = 0
+    while row_at < polygons.len() {
+        let length = polygons[row_at]
+        let row = polygons[row_at + 1..row_at + 1 + length]
+        row_at += 1 + length
+        let edge = row[0].to_i64()
+        let nodes: Vec<u64> = [v for v in row[4..]]
+        if row[1] == 1 { degenerate.push(nodes.clone()) }
+        for (field, node) in [(2u64, nodes[0]), (3u64, nodes[nodes.len() - 1])] {
+            let vertex = row[field].to_i64()
+            if !vertex_nodes.contains(vertex) {
+                vertex_order.push(vertex)
+                vertex_nodes.insert(vertex, [])
+            }
+            let _ = vertex_nodes.modify(vertex) { mut list => list.push(node) }
+        }
+        if !edge_polygons.contains(edge) {
+            edge_order.push(edge)
+            edge_polygons.insert(edge, [])
+        }
+        let _ = edge_polygons.modify(edge) { mut list => list.push(nodes.clone()) }
+    }
+    let uf = UnionFind.new()
+    for edge in edge_order {
+        let .Some(polys) = edge_polygons.get_view(edge) else { continue }
+        let base_ = polys[0]
+        for other in polys[1..] {
+            let other = other.clone()
+            if other.len() == base_.len() {
+                // Comparing end points alone is ambiguous on closed edges, so compare the whole run.
+                let forward: Vec<f64> = [once_dist2(coords, base_[i], other[i]) for i in 0..std.num.min(base_.len(), other.len())]
+                let backward = {
+                    let out: Vec<f64> = []
+                    let right = [other[other.len() - 1 - back] for back in 0..other.len()]
+                    for i in 0..std.num.min(base_.len(), right.len()) { out.push(once_dist2(coords, base_[i], right[i])) }
+                    out
+                }
+                if geom_base.sum(backward) < geom_base.sum(forward) { other.reverse() }
+                for i in 0..std.num.min(base_.len(), other.len()) { uf.union(base_[i], other[i]) }
+            } else {
+                for b in other {
+                    let nearest = base_[0]
+                    let best = once_dist2(coords, nearest, b)
+                    for a in base_[1..] {
+                        let d = once_dist2(coords, a, b)
+                        if d < best {
+                            best = d
+                            nearest = a
+                        }
+                    }
+                    uf.union(nearest, b)
+                }
+            }
+        }
+    }
+    for vertex in vertex_order {
+        if vertex_nodes.get_view(vertex) is .Some(nodes) { for other in nodes[1..] { uf.union(nodes[0], other) } }
+    }
+    for nodes in degenerate { for other in nodes[1..] { uf.union(nodes[0], other) } }
+    let triangles: Vec<[u64; 3]> = []
+    let faces: Vec<i64> = []
+    // Triangles by their set of corners.
+    let sets = Table.new()
+    let by_set: Vec<Vec<u64>> = []
+    let t: u64 = 0
+    while t < raw.len() {
+        let (ra, rb, rc) = (uf.find(raw[t]), uf.find(raw[t + 1]), uf.find(raw[t + 2]))
+        let face = raw[t + 3].to_i64()
+        t += 4
+        if ra == rb || rb == rc || ra == rc { continue }
+        let index = triangles.len()
+        triangles.push([ra, rb, rc])
+        faces.push(face)
+        let key: [u64; 3] = [ra, rb, rc]
+        key.sort()
+        let set = sets.entry(key[0] << 32 | key[1], key[2], by_set.len())
+        if set == by_set.len() { by_set.push([]) }
+        by_set[set].push(index)
+    }
+    // A pair of the same triangle with opposite winding carries no surface; drop both.
+    let dropped: Set<u64> = Set.new()
+    for indices in by_set {
+        if indices.len() != 2 { continue }
+        let parts = triangles[indices[0]]
+        let a = parts[0]
+        let b = parts[1]
+        let c = parts[2]
+        let parts = triangles[indices[1]]
+        let d = parts[0]
+        let e = parts[1]
+        let f = parts[2]
+        let other: [(u64, u64); 3] = [(d, e), (e, f), (f, d)]
+        if (!seq.any([(a, b), (b, c), (c, a)], { side => seq.contains(other, side) })) {
+            let _ = dropped.insert(indices[0])
+            let _ = dropped.insert(indices[1])
+        }
+    }
+    let edges = Edges.new()
+    for index in 0..triangles.len() {
+        let a = triangles[index][0]
+        let b = triangles[index][1]
+        let c = triangles[index][2]
+        if dropped.contains(index) { continue }
+        for (u, v) in [(a, b), (b, c), (c, a)] { let _ = edges.add(index, u, v) }
+    }
+    let live = triangles.len() - dropped.len()
+    let used: Set<u64> = Set.new()
+    for t in triangles { for v in t { let _ = used.insert(v) } }
+    let out = json.obj([
+        ("deflection_mm", .Float(deflection_mm)),
+        ("triangle_count", .Int(live.to_i64())),
+        ("vertex_count", .Int(used.len().to_i64())),
+    ])
+    if live == 0 {
+        out.set("status", .Str("fail"))
+        out.set("defect", json.obj([("kind", .Str("empty_mesh")), ("count", .Int((raw.len() / 4).to_i64()))]))
+        return .Ok(out)
+    }
+    let sides = Table.new()
+    let side_ids: Vec<Vec<i64>> = []
+    for edge in edge_order {
+        if edge_polygons.get_view(edge) is .Some(polys) {
+            for nodes in polys {
+                for i in 1..nodes.len() {
+                    let (a, b) = (uf.find(nodes[i - 1]), uf.find(nodes[i]))
+                    let key = if a < b { (a, b) } else { (b, a) }
+                    let side = sides.entry(key.0, key.1, side_ids.len())
+                    if side == side_ids.len() { side_ids.push([]) }
+                    side_ids[side].push(edge)
+                }
+            }
+        }
+    }
+    let numbers = 0..edges.keys.len()
+    let checks: [(str, Vec<u64>); 3] = [
+        ("non_manifold_edge", [i for i in numbers if edges.uses[i].len() > 2]),
+        ("open_edge", [i for i in numbers if edges.uses[i].len() == 1]),
+        (
+            "inconsistent_winding",
+            [i for i in numbers if edges.uses[i].len() == 2 && edges.uses[i][0].1 == edges.uses[i][1].1],
+        ),
+    ]
+    for (kind, failures) in checks {
+        if failures.is_empty() { continue }
+        let defects: Vec<json.Json> = [once_defect(edges, coords, sides, side_ids, faces, kind, i) for i in seq.first_n(failures, evidence_limit)]
+        let first = once_defect(edges, coords, sides, side_ids, faces, kind, failures[0])
+        first.set("count", .Int(failures.len().to_i64()))
+        out.set("status", .Str("fail"))
+        out.set("defect", first)
+        out.set("defects", .Arr(defects))
+        out.set("evidence_truncated", .Bool((failures.len() > evidence_limit)))
+        return .Ok(out)
+    }
+    if find_pinch(triangles, dropped, edges) is .Some((vertex, members)) {
+        let p = once_at(coords, vertex)
+        let ids: Vec<i64> = []
+        for id in vertex_order {
+            if vertex_nodes.get_view(id) is .Some(nodes) { if (seq.any(nodes[..], { n => uf.find(n) == vertex })) { ids.push(id) } }
+        }
+        ids.sort()
+        out.set("status", .Str("fail"))
+        out.set("defect", json.obj([
+            ("kind", .Str("pinch_vertex")),
+            (
+                "location",
+                geom_base.xyz4([geom_base.round4(p[0]), geom_base.round4(p[1]), geom_base.round4(p[2])]),
+            ),
+            ("face_ids", json.arr(sorted_ints([faces[m] for m in members]))),
+            ("vertex_ids", json.arr(ids)),
+        ]))
+        return .Ok(out)
+    }
+    out.set("status", .Str("pass"))
+    .Ok(out)
+}
+
+priv fn once_at(coords: Vec<f64>, n: u64) -> [f64; 3] { [coords[n * 3], coords[n * 3 + 1], coords[n * 3 + 2]] }
+
+priv fn once_dist2(coords: Vec<f64>, a: u64, b: u64) -> f64 {
+    let (p, q) = (once_at(coords, a), once_at(coords, b))
+    let d: [f64; 3] = [p[0] - q[0], p[1] - q[1], p[2] - q[2]]
+    geom_base.sum([d[0] * d[0], d[1] * d[1], d[2] * d[2]])
+}
+
+priv fn once_defect(edges: Edges, coords: Vec<f64>, sides: Table, side_ids: Vec<Vec<i64>>, faces: Vec<i64>, kind: str, at_edge: u64) -> json.Json {
+    let (u, v) = edges.keys[at_edge]
+    let (p, q) = (once_at(coords, u), once_at(coords, v))
+    let ids = match sides.get(u, v) { .Some(side) => sorted_ints(side_ids[side].clone()), .None => [] }
+    json.obj([
+        ("kind", .Str(text.copy(kind))),
+        ("location", geom_base.xyz4([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, (p[2] + q[2]) / 2.0])),
+        ("triangle_count", .Int(edges.uses[at_edge].len().to_i64())),
+        ("face_ids", json.arr(sorted_ints([faces[u.0] for u in edges.uses[at_edge]]))),
+        ("edge_ids", json.arr(ids)),
+        ("endpoints", json.arr([geom_base.xyz4(p), geom_base.xyz4(q)])),
+    ])
+}
+
+/// `mesh_manifold_report`: the requested deflection, then 4, 16 and 32 times finer until one rung is clean.
+pub fn report(shape: geom_base.Shape, deflection_mm: f64, evidence_limit: u64, parallel: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let last = json.Json.Null
+    for divisor in DEFLECTION_LADDER {
+        let entry = once(shape, deflection_mm / divisor.to_f64(), evidence_limit, parallel)?
+        entry.set("ladder_divisor", .Int(divisor))
+        entry.set("requested_deflection_mm", .Float(pyfmt.round(deflection_mm, 6)))
+        if text.is(entry.str_at("status"), "pass") { return .Ok(entry) }
+        let ceiling = text.is(entry.at("defect").str_at("kind"), "triangle_ceiling")
+        last = entry
+        if ceiling { break }
+    }
+    .Ok(last)
+}
+
+/// The triangle that stands for the fan of `key`.
+priv fn root(mut fan: Vec<u64>, key: u64) -> u64 {
+    let at = key
+    while fan[at] != at {
+        fan[at] = fan[fan[at]]
+        at = fan[at]
+    }
+    at
+}

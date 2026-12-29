@@ -1,0 +1,22 @@
+// How to start the Python package that goes with this program.
+namespace python
+
+/// `AGENTCAD_PYTHON`, or the interpreter in this program's folder.
+pub fn interpreter() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("AGENTCAD_PYTHON") is .Some(path) && !path.is_empty() { return .Some(path.clone()) }
+    let .Ok(here) = (try std.sys.Process.self_path()) else { return .None }
+    let here = paths.resolve(here)
+    let names: Vec<str> = ["python", "python3"]
+    for name in names {
+        let beside = paths.beside(here, name)
+        if files.exists(beside) { return .Some(beside) }
+    }
+    .None
+}
+
+/// The arguments that make an interpreter run `code`.
+///
+/// `python -c` and `python -m` look for modules in the current folder first, and that is the user's project: a file
+/// `click.py` there would run in place of the library. The installed `agentcad` command doesn't do that, so every
+/// start of Python goes through here.
+pub fn arguments(code: str) -> Vec<str> { ["-c", "import sys\nif sys.path[:1] == ['']: del sys.path[0]\n$code"] }

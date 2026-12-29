@@ -1,0 +1,539 @@
+// inspection_jobs.py: version-bound jobs with process ownership and verified stage checkpoints.
+namespace inspection.jobs
+
+priv const STARTUP_SECONDS: f64 = 30.0
+
+/// The first argument of the detached worker.
+pub const WORKER_ARG: str = "__inspection-worker"
+
+priv fn error(message: str) -> inspection.Failure { inspection.Failure.new("JobError", text.copy(message)) }
+
+priv fn canceled() -> inspection.Failure { inspection.Failure.new("_Canceled", "") }
+
+priv fn write_record(path: str, data: json.Json) needs { host.C, std.sys.Fs } fails { inspection.Failure } {
+    let out = data.clone()
+    out.set("checksum", .Str(geom_manifest.digest(data)))
+    inspection.util.write_json(path, out)?
+}
+
+priv fn read_record(path: str, job_id: str) -> json.Json needs { std.sys.Fs } fails { inspection.Failure } {
+    match read_record_load(path, job_id) { .Ok(v) => v, .Err(why) => fail error("Inspection job evidence unavailable at ${text.copy(path)}: ${why}") }
+}
+
+priv fn read_record_load(path: str, job_id: str) -> Result<json.Json, str> needs { std.sys.Fs } {
+    let content = match (try files.read_text(path)) { .Ok(v) => v, .Err(e) => return .Err(geom_manifest.os_text(e, text.copy(path))) }
+    let data = json.parse(content)?
+    let checksum = match data.remove("checksum") { .Some(v) => v, .None => return .Err("'checksum'") }
+    if !text.is(checksum.str(), geom_manifest.digest(data)) || !text.is(data.str_at("job_id"), job_id)
+        || !seq.is(data.num_at("schema_version"), 1.0) { return .Err("record identity or checksum mismatch") }
+    .Ok(data)
+}
+
+priv fn artifact(path: str) -> json.Json needs { std.sys.Fs } fails { inspection.Failure } {
+    let path = inspection.util.resolve(path)
+    let data = files.read(path) catch { e => fail inspection.util.io(e, path) }
+    json.obj([("path", .Str(path)), ("sha256", .Str(geom_base.sha256(data)))])
+}
+
+priv fn verify(rows: [json.Json]) needs { std.sys.Fs } fails { inspection.Failure } {
+    for row in rows {
+        let why = match (try artifact(row.text("path"))) {
+            .Ok(now) => if json.same(now, row) { continue } else { "hash mismatch" }
+            .Err(e) => e.message.clone()
+        }
+        fail error("Completed inspection checkpoint unavailable: ${row.text("path")}: ${why}")
+    }
+}
+
+pub struct Job {
+    directory: str,
+    id: str,
+    request: json.Json,
+}
+
+/// A layout with the two roots that a job recorded.
+priv fn recorded_layout(identity: json.Json) -> project.layout.Layout {
+    project.layout.Layout {
+        project_root: identity.text("project_root").to_owned(),
+        build_root: identity.text("build_root").to_owned(),
+        source: "command",
+    }
+}
+
+priv fn Job.new(move directory: str, id: str) -> Job needs { std.sys.Fs } fails { inspection.Failure } {
+    let request = read_record(paths.join(directory, "request.json"), id)?
+    if "inspection_${geom_manifest.digest(request.at("identity").to_owned())}" != id { fail error("Inspection job request does not match its ID.") }
+    Job { directory, id: text.copy(id), request }
+}
+
+priv fn Job.prepare(request: inspection.Request) -> Job needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    if request.max_images < 0 || request.max_images > 9 { fail error("max_images must be between 0 and 9.") }
+    let step = inspection.util.resolve(request.step.clone())
+    let output_root = inspection.util.resolve(request.output_root.clone())
+    let saved = match geom_manifest.read_manifest(step) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+    let meta = match request.meta { .Some(m) => m.clone(), .None => inspection.report.read_meta(step) }
+    // Freeze only the report's evidence, not the artifacts' changing states.
+    let evidence = json.Json.Obj(
+        [(k.clone(), v.to_owned()) for k in ["command", "version", "geometry_manifest", "sha256", "validation", "metrics"] if meta.get(k) is .Some(v)],
+    )
+    let inputs = inspection.report.analysis_inputs(saved, evidence)
+    let stages: Vec<str> = [
+        "analysis",
+        if request.images && request.max_images != 0 { "sample_images" } else { "no_images" },
+        "catalogue",
+    ]
+    let identity = json.obj([
+        ("project_root", .Str(request.layout.project_root.clone())),
+        ("build_root", .Str(request.layout.build_root.clone())),
+        ("step", .Str(step)),
+        ("output_root", .Str(output_root.clone())),
+        ("manifest_id", saved.at("manifest_id").to_owned()),
+        ("version", saved.at("version").to_owned()),
+        (
+            "baseline_sha256",
+            if saved.get("baseline") is .Some(b) { b.at("sha256").to_owned() } else { json.Json.Null },
+        ),
+        ("analysis_revision", .Str(geom_manifest.digest(inputs))),
+        ("report_revision", .Str(inspection.report.REPORT_REVISION.clone())),
+        ("image_revision", .Str(render.sheet.IMAGE_REVISION.clone())),
+        ("images", .Bool(request.images)),
+        ("max_images", .Int(request.max_images)),
+        ("requested_stages", json.arr(stages)),
+    ])
+    let id = "inspection_${geom_manifest.digest(identity)}"
+    let directory = inspection.util.join(output_root, "inspection/jobs/${id}").clone()
+    inspection.util.mkdirs(directory)?
+    prepare_files(directory, id, move identity, move evidence)?
+    Job.new(directory, id)?
+}
+
+priv fn prepare_pending() -> json.Json { json.obj([("status", .Str("pending"))]) }
+
+priv fn Job.open(request: inspection.Request, job_id: str) -> Job needs { std.sys.Fs } fails { inspection.Failure } {
+    if (!(if text.strip_prefix(job_id, "inspection_") is .Some(h) { inspection.util.is_hex(h, 64) } else { false })) { fail error("Use the inspection job ID returned by import or inspect --report.") }
+    // Standalone reports live beside the baseline, and a returned --build-dir can change `derived_dir`.
+    let given = inspection.util.resolve(request.output_root.clone())
+    let step = inspection.util.resolve(request.step.clone())
+    let beside = inspection.util.parent(step)
+    let (root, directory) = if files.exists(open_folder(job_id, given)) { (given.clone(), open_folder(job_id, given)) } else if files.exists(open_folder(job_id, beside)) { (beside.clone(), open_folder(job_id, beside)) } else { (given, open_folder(job_id, request.output_root.clone())) }
+    let job = Job.new(directory, job_id)?
+    let identity = job.identity()
+    if identity.text("step") != step || identity.text("output_root") != root
+        || identity.text("project_root") != request.layout.project_root.clone() || identity.text("build_root") != request.layout.build_root.clone() { fail error("Inspection job belongs to another baseline or project/build root.") }
+    job
+}
+
+priv fn open_folder(job_id: str, root: str) -> str { inspection.util.join(root, "inspection/jobs/${job_id}").clone() }
+
+/// Changes the state under its lock and saves it if the change altered it.
+priv fn Job.state<T, E>(this: Job, change: |mut json.Json| -> T fails E) -> T needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure, E } {
+    let held = this.lock()?
+    defer host.Lock.release(move held)
+    let path = paths.join(this.directory, "state.json")
+    let state = read_record(path, this.id)?
+    let original = state.clone()
+    let out = change(mut state)?
+    if state != original { write_record(path, state)? }
+    out
+}
+
+/// Whether some process works on the job now.
+priv fn Job.owned(job: Job) -> bool needs { host.C, std.sys.Clock } fails { inspection.Failure } {
+    match move inspection.util.locked(paths.join(job.directory, "execution.lock"), 0)? {
+        .Some(lock) => {
+            host.Lock.release(move lock)
+            false
+        }
+        .None => true
+    }
+}
+
+pub fn Job.status(this: Job) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let (snapshot, owned) = this.state<(json.Json, bool), inspection.Failure>({ mut state =>
+        let owned = this.owned()?
+        if state.text("status") == "running" && !owned {
+            let stopped = if state.at("cancel_requested").to_owned().truthy() { "canceled" } else { "stopped" }
+            state.set("status", .Str(stopped.clone()))
+            state.set("message", .Str("Worker stopped; completed checkpoints are retained."))
+            state.edit_at("stages") { mut value =>
+                value.with_entries { mut stages =>
+                    for (_, stage) in mut stages { if stage.text("status") == "running" { stage.set("status", .Str("stopped")) } }
+                }
+            }
+        }
+        let deadline = state.num_at("launch_deadline") ?? 0.0
+        if state.text("status") == "queued" && inspection.util.now() > deadline && !owned {
+            state.set("status", .Str("stopped"))
+            state.set("run_token", json.Json.Null)
+            state.set("message", .Str("Worker did not start within the 30-second startup allowance; resume this job."))
+        }
+        (state.clone(), owned)
+    })?
+    let identity = this.identity().clone()
+    let base_: Vec<str> = [
+        "agentcad", "inspect", identity.text("step").to_owned(), "--report", "--job", this.id.clone(), "--build-dir", identity.text("build_root").to_owned(),
+    ]
+    let stages = if snapshot.get("stages") is .Some(s) {
+        {
+            let out: Vec<(str, json.Json)> = []
+            for (name, stage) in s.entries() {
+                let row = json.obj([
+                    ("status", stage.at("status").to_owned()),
+                    ("completed_artifacts", .Int(geom_base.list(stage, "artifacts").len().to_i64())),
+                ])
+                if stage.get("message") is .Some(m) { row.set("message", m.to_owned()) }
+                out.push((name.clone(), row))
+            }
+            out
+        }
+    } else { [] }
+    let actions = json.Json.Obj(
+        {
+            let out: Vec<(str, json.Json)> = []
+            for action in ["status", "wait", "resume", "cancel"] {
+                let words = base_.clone()
+                words.push("--job-action")
+                words.push(action.clone())
+                out.push((action.clone(), json.Json.Str(shlex.join(words))))
+            }
+            out
+        },
+    )
+    let configuration = json.obj(
+        [(k.clone(), identity.at(k).to_owned()) for k in ["images", "max_images", "report_revision", "image_revision", "requested_stages"]],
+    )
+    json.obj([
+        ("id", .Str(this.id.clone())),
+        ("status", snapshot.at("status").to_owned()),
+        ("worker_running", .Bool(owned)),
+        ("cancel_requested", snapshot.at("cancel_requested").to_owned()),
+        ("stages", .Obj(stages)),
+        ("manifest_id", identity.at("manifest_id").to_owned()),
+        ("version", identity.at("version").to_owned()),
+        ("analysis_revision", identity.at("analysis_revision").to_owned()),
+        ("configuration", configuration),
+        (
+            "recognition",
+            json.obj([("status", .Str("not_available")), ("recognized_feature_count", json.Json.Null)]),
+        ),
+        ("request", .Str(paths.join(this.directory, "request.json").clone())),
+        ("checkpoints", .Str(paths.join(this.directory, "state.json").clone())),
+        ("message", snapshot.at("message").to_owned()),
+        ("actions", actions),
+    ])
+}
+
+priv fn Job.validate(this: Job, software: bool) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let identity = this.identity()
+    let saved = match geom_manifest.read_manifest(identity.text("step")) { .Ok(v) => v, .Err(e) => fail inspection.Failure.value(e) }
+    let baseline = saved.get("manifest_id") == identity.get("manifest_id")
+        && saved.at("baseline").get("sha256") == identity.get("baseline_sha256")
+    let current = !software || (identity.text("report_revision") == inspection.report.REPORT_REVISION
+        && identity.text("image_revision") == render.sheet.IMAGE_REVISION && geom_manifest.digest(inspection.report.analysis_inputs(saved, this.request.at("meta").to_owned())) == identity.text("analysis_revision"))
+    if !baseline || !current {
+        fail error("Baseline or analysis software changed; this job cannot be resumed. Request a new report.")
+    }
+}
+
+pub fn Job.checkpoint(job: Job, name: str, status: str, list: [str]) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let canceled_before = job.state<bool, inspection.Failure>({ mut state =>
+        let canceled_now = state.at("cancel_requested").to_owned().truthy()
+        if canceled_now && status == "running" { fail canceled() }
+        let previous = (if state.get("stages") is .Some(s) { s.get(name) } else { Option<view json.Json>.None }).cloned() ?? json.obj([])
+        let complete = previous.text("status") == "complete"
+        if complete {
+            verify(geom_base.list(previous, "artifacts"))?
+            if status == "running" { return canceled_now }
+        }
+        let rows: Vec<json.Json> = []
+        for p in list { rows.push(artifact(p)?) }
+        if complete && !json.same(.Arr(rows.clone()), previous.at("artifacts").to_owned()) && name != "catalogue" {
+            fail error("Completed inspection stage changed; retained evidence cannot be replaced.")
+        }
+        state.edit_at("stages") { mut stages =>
+            stages.set(name, json.obj([("status", .Str(text.copy(status))), ("artifacts", .Arr(rows.clone()))]))
+        }
+        canceled_now
+    })?
+    if canceled_before { fail canceled() }
+}
+
+priv fn Job.produce(this: Job, caller: project.layout.Layout) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    this.validate(true)?
+    let identity = this.identity()
+    // This is a saved presentation template; the caller's budgets apply only when it is retrieved.
+    let layout = recorded_layout(identity)
+    let cache = inspection.cache.Lease.open(layout, .Some(identity.text("output_root")), [])?
+    defer inspection.cache.Lease.close(move cache)
+    let options = inspection.report.Options {
+        step: identity.text("step").to_owned(),
+        output_root: identity.text("output_root").to_owned(),
+        images: identity.at("images").to_owned().truthy(),
+        max_images: (identity.int_at("max_images") ?? 0),
+        text_budget: 1_000_000,
+        meta: .Some(this.request.at("meta").to_owned()),
+        layout: caller.clone(),
+        relative: false,
+        response_extra: json.obj([]),
+    }
+    let (payload, prepared) = inspection.report.inspection_report(options, mut cache, .Some(this))?
+    let failed = seq.any(geom_base.list(prepared, "omitted"), { r => r.text("reason") == "image_failed" })
+    let result = json.obj([("schema_version", .Int(1)), ("job_id", .Str(this.id.clone())), ("payload", payload), ("prepared", prepared)])
+    let complete = this.state<bool, inspection.Failure>({ mut state =>
+        if state.at("cancel_requested").to_owned().truthy() { fail canceled() }
+        let checksum = geom_manifest.digest(result)
+        let path = paths.join(this.directory, "result_${checksum[..16]}.json").clone()
+        let saved = result.clone()
+        saved.set("checksum", .Str(checksum))
+        cache.publish_json(path, saved)?
+        state.set("result", artifact(path)?)
+        state.set("status", .Str(if failed { "failed" } else { "complete" }))
+        if failed {
+            state.set("message", .Str("Some inspection images failed; the report remains available. Resume this job to retry unfinished images."))
+        } else { state.set("completed_at", .Float(inspection.util.now())) }
+        !failed
+    })?
+    if complete && cache.managed { cache.enforce(0)? }
+}
+
+/// The report's next steps are the caller's: they name a build folder that the caller configured.
+priv fn Job.work(job: Job, token: str, caller: project.layout.Layout) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let running = match move inspection.util.locked(paths.join(job.directory, "execution.lock"), 0)? { .Some(lock) => lock, .None => return }
+    defer host.Lock.release(move running)
+    let go = job.state<bool, inspection.Failure>({ mut state =>
+        let status = state.text("status").to_owned()
+        if !text.is(state.str_at("run_token"), token) || status == "complete" || status == "canceled" { return false }
+        if status == "queued" && inspection.util.now() > (state.num_at("launch_deadline") ?? 0.0) {
+            state.set("status", .Str("stopped"))
+            state.set("run_token", json.Json.Null)
+            state.set("message", .Str("Worker startup allowance expired."))
+            return false
+        }
+        state.set("status", .Str("running"))
+        state.set("message", json.Json.Null)
+        true
+    })?
+    if !go { return }
+    match (try job.produce(caller)) {
+        .Ok(_) => {}
+        .Err(e) => if e.kind == "_Canceled" {
+            job.state<(), inspection.Failure>({ mut state =>
+                state.set("status", .Str("canceled"))
+                ()
+            })?
+        } else {
+            job.state<(), inspection.Failure>({ mut state =>
+                state.set("status", .Str(if e.kind == "CacheResourceLimit" { "resource_limit" } else { "failed" }))
+                state.set("message", .Str("${e.kind}: ${e.message}"))
+                state.edit_at("stages") { mut value =>
+                    value.with_entries { mut stages =>
+                        for (_, stage) in mut stages {
+                            if stage.text("status") == "running" {
+                                stage.set("status", .Str("failed"))
+                                stage.set("message", .Str(e.message.clone()))
+                            }
+                        }
+                    }
+                }
+                ()
+            })?
+        }
+    }
+}
+
+priv fn Job.start(job: Job, background: bool, resume: bool, caller: project.layout.Layout) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    job.validate(true)?
+    let _ = job.status()? // Reconciles a released ownership and an expired startup.
+    let token = job.state<Option<str>, inspection.Failure>({ mut state =>
+        let status = state.text("status").to_owned()
+        if job.owned()? || status == "complete" || status == "queued" { return .None }
+        if (seq.any(["canceled", "failed", "resource_limit"], { s => s == status }) && !resume) { return .None }
+        let token = match (try versioning.uuid4_hex()) { .Ok(v) => v, .Err(e) => fail inspection.Failure.new("OSError", e.message) }
+        state.set("status", .Str("queued"))
+        state.set("run_token", .Str(token.clone()))
+        state.set("cancel_requested", .Bool(false))
+        state.set("launch_deadline", .Float((inspection.util.now() + STARTUP_SECONDS)))
+        state.set("message", json.Json.Null)
+        if background {
+            if job.spawn(token) is .Err(why) {
+                state.set("status", .Str("failed"))
+                state.set("message", .Str("Could not start inspection worker: ${why}"))
+            }
+            return .None
+        }
+        .Some(token)
+    })?
+    match move token { .Some(t) => job.work(t, caller)?, .None => {} }
+}
+
+/// The same program in a session of its own.
+priv fn Job.spawn(job: Job, token: str) -> Result<(), str> needs { host.C, std.sys.Process } {
+    let program = match (try std.sys.Process.self_path()) { .Ok(v) => v, .Err(e) => return .Err(files.reason(e)) }
+    let words: Vec<str> = [program, WORKER_ARG.clone(), job.directory.clone(), job.id.clone(), text.copy(token)]
+    host.C.setenv(host.terminated("AGENTCAD_DAEMON"), host.terminated("1"))
+    match (host.spawn_detached(words, job.identity().text("project_root"), paths.join(job.directory, "worker.log"))) {
+        .Ok(_) => .Ok(())
+        .Err(number) => .Err(files.message(number))
+    }
+}
+
+priv fn Job.cancel(job: Job) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    job.state<(), inspection.Failure>({ mut state =>
+        if state.text("status") == "complete" { return () }
+        state.set("cancel_requested", .Bool(true))
+        if !job.owned()? {
+            state.set("status", .Str("canceled"))
+            state.set("run_token", json.Json.Null)
+        } else {
+            state.set("message", .Str("Cancellation requested; the current stage may finish before the worker stops."))
+        }
+        ()
+    })?
+}
+
+priv fn Job.wait(job: Job, timeout: Option<f64>) -> (json.Json, bool) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let started = std.sys.Clock.now()
+    loop {
+        let snapshot = job.status()?
+        let status = snapshot.text("status")
+        if status != "queued" && status != "running" && !snapshot.at("worker_running").to_owned().truthy() { return (snapshot, false) }
+        if (if timeout is .Some(t) { (std.sys.Clock.now() - started).to_f64() / 1.0e9 >= t } else { false }) { return (snapshot, true) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn Job.result(job: Job, request: inspection.Request) -> Option<(json.Json, json.Json)> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let identity = job.identity()
+    let used = job.state<Vec<str>, inspection.Failure>({ mut state =>
+        let list: Vec<str> = []
+        for (_, stage) in state.at("stages").entries() { for a in geom_base.list(stage, "artifacts") { list.push(a.text("path").to_owned()) } }
+        if state.get("result") is .Some(r) && r.truthy() { list.push(r.text("path").to_owned()) }
+        list
+    })?
+    let layout = recorded_layout(identity)
+    let cache = inspection.cache.Lease.open(layout, .Some(identity.text("output_root")), used)?
+    defer inspection.cache.Lease.close(move cache)
+    let .Some(result) = job.saved_result(request)? else { return .None }
+    cache.validate(used, .None)?
+    result.0.set("retention", cache.reference()?)
+    .Some((inspection.report.compact_report(result.0)?, result.1))
+}
+
+priv fn Job.saved_result(job: Job, request: inspection.Request) -> Option<(json.Json, json.Json)> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    job.validate(false)?
+    let saved = job.state<Option<json.Json>, inspection.Failure>({ mut state =>
+        let reference = match state.get("result") { .Some(r) => r.clone(), .None => return .None }
+        verify([reference.to_owned()])?
+        for (_, stage) in state.at("stages").entries() { if stage.text("status") == "complete" { verify(geom_base.list(stage, "artifacts"))? } }
+        .Some(read_record(reference.text("path"), job.id)?)
+    })?
+    let .Some(saved) = saved else { return .None }
+    let payload = saved.at("payload").to_owned()
+    let prepared = saved.at("prepared").to_owned()
+    for key in ["manifest", "report", "bundle", "image_root"] {
+        let shown = if payload.get("inventory") is .Some(i) { saved_result_show(request, i.text(key)) } else { "" }
+        payload.edit_at("inventory") { mut inventory => inventory.set(key, .Str(shown.clone())) }
+    }
+    let identity = job.identity()
+    let command = "agentcad inspect ${shlex.quote(saved_result_show(request, identity.text("step")))}"
+    if identity.text("build_root") != identity.text("project_root") { command.push(" --build-dir ${shlex.quote(identity.text("build_root"))}") }
+    payload.set("next_actions", json.arr(["${command} --id ID --image", "${command} --report --no-images"]))
+    payload.edit_at("inventory") { mut inventory => inventory.set("retrieve", json.obj([("artifact", .Str("manifest"))])) }
+    payload.edit_at("budget") { mut budget => budget.set("text_tokens", .Int(request.text_budget)) }
+    payload.update(request.response_extra.clone())
+    // Import expects the prepared media paths in the same path basis.
+    prepared.edit_at("media") { mut value =>
+        value.with_items { mut media =>
+            for row in mut media {
+                let shown = saved_result_show(request, row.text("png"))
+                row.set("png", .Str(shown))
+            }
+        }
+    }
+    .Some((inspection.report.compact_report(payload)?, prepared))
+}
+
+priv fn saved_result_show(request: inspection.Request, path: str) -> str needs { std.sys.Fs } { request.layout.response_path(path) }
+
+/// `request_report`
+pub fn request_report(request: inspection.Request, on_prepared: (json.Json) -> ()) -> inspection.Outcome needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    if (if request.wait_timeout is .Some(t) { !t.is_finite() || t < 0.0 } else { false }) { fail error("Inspection wait timeout must be a finite nonnegative number of seconds.") }
+    let id = (request.job_id.clone() ?? "")
+    let job = if id.is_empty() { Job.prepare(request)? } else { Job.open(request, id)? }
+    on_prepared(job.status()?)
+    let action: view str = seq.as_view(request.action) ?? ""
+    if action == "cancel" { job.cancel()? } else if action != "status" && action != "wait" {
+        job.start(request.background || request.wait_timeout.is_some(), action == "resume", request.layout)?
+    }
+    let expired = false
+    let observe = action != "status" && action != "cancel"
+    let snapshot = if !request.background && observe {
+        let (snapshot, over) = job.wait(request.wait_timeout)?
+        expired = over
+        snapshot
+    } else { job.status()? }
+    let status = snapshot.text("status")
+    let result: Option<(json.Json, json.Json)> = .None
+    if (status == "complete" || status == "failed") && observe
+        && !(snapshot.at("worker_running").to_owned().truthy() && (request.background || expired)) { result = job.result(request)? }
+    inspection.Outcome { job: snapshot, result, expired }
+}
+
+priv fn Job.identity(job: Job) -> json.Json { job.request.at("identity").to_owned() }
+
+priv fn Job.lock(this: Job) -> host.Lock needs { host.C, std.sys.Clock } fails { inspection.Failure } {
+    match move inspection.util.locked(paths.join(this.directory, "state.lock"), inspection.util.LOCK_WAIT_MS)? {
+        .Some(lock) => lock
+        .None => fail error("Inspection job state is busy; retry the same job.")
+    }
+}
+
+/// Runs the detached worker, if that is what this process was started for. It gives the exit status.
+pub fn works(argv: [str]) -> Option<i32> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if argv.len() != 4 || argv[0] != WORKER_ARG { return .None }
+    match (try resume_detached(argv)) {
+        .Ok(_) => .Some(0)
+        .Err(e) => {
+            host.complain("${e.kind}: ${e.message}\n")
+            .Some(1)
+        }
+    }
+}
+
+priv fn resume_detached(argv: [str]) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let job = Job.new(argv[1].clone(), argv[2])?
+    // The worker belongs to no command, so its next steps name no build folder.
+    let nobody = recorded_layout(job.identity())
+    nobody.source = "default"
+    job.work(argv[3], nobody)?
+}
+
+/// Writes the first records of a job, unless they are there.
+priv fn prepare_files(directory: str, id: str, move identity: json.Json, move evidence: json.Json) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let held = match move inspection.util.locked(paths.join(directory, "state.lock"), inspection.util.LOCK_WAIT_MS)? {
+        .Some(lock) => lock
+        .None => fail error("Inspection job state is busy; retry the same request.")
+    }
+    defer host.Lock.release(move held)
+    if !files.exists(paths.join(directory, "request.json")) {
+        let state = paths.join(directory, "state.json")
+        if files.exists(state) {
+            let prior = read_record(state, id)?
+            if prior.text("status") != "stopped" || !prior.at("run_token").to_owned().is_null() {
+                fail error("Inspection job request is missing; restore its original evidence before resuming.")
+            }
+        } else if (seq.any(inspection.util.names(directory), { n => n.starts_with("result_") && n.ends_with(".json") })) { fail error("Inspection job records are missing; restore the original evidence.") }
+        write_record(state, json.obj([
+            ("schema_version", .Int(1)),
+            ("job_id", .Str(text.copy(id))),
+            ("status", .Str("stopped")),
+            ("stages", json.obj([("analysis", prepare_pending()), ("catalogue", prepare_pending())])),
+            ("cancel_requested", .Bool(false)),
+            ("run_token", json.Json.Null),
+        ]))?
+        write_record(
+            paths.join(directory, "request.json"),
+            json.obj([("schema_version", .Int(1)), ("job_id", .Str(text.copy(id))), ("identity", identity), ("meta", evidence)]),
+        )?
+    }
+}

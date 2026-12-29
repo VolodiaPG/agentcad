@@ -1,0 +1,89 @@
+// `format_response`: stored paths become usable from the caller's folder, in the printed response only.
+namespace project.respond
+
+priv const PATH_KEYS: [str; 24] = [
+    "path",
+    "registered_path",
+    "step",
+    "script",
+    "viewer",
+    "viewer_glb",
+    "preview",
+    "png",
+    "metadata",
+    "json",
+    "glb",
+    "stl",
+    "obj",
+    "html",
+    "overlay",
+    "side_by_side",
+    "overlay_png",
+    "volume_glb",
+    "volume_png",
+    "source_copy",
+    "image_root",
+    "manifest",
+    "report",
+    "bundle",
+]
+
+/// `^v\d+(?:_|[/\\])`, and a separator somewhere.
+priv fn is_version_path(text_: str) -> bool {
+    let .Some(rest) = text.strip_prefix(text_, "v") else { return false }
+    let digits = {
+        let count: u64 = 0
+        for c in rest.chars() {
+            if !text.is_digit(c) { break }
+            count += 1
+        }
+        count
+    }
+    digits > 0 && text.starts_char(rest[digits..], { c => c == '_' || c == '/' || c == '\\' })
+        && text_.contains("/")
+}
+
+priv fn visit(move value: json.Json, key: str, inside: bool, layout: project.layout.Layout) -> json.Json needs { std.sys.Fs } {
+    match move value {
+        .Obj(items) => {
+            let deeper = key == "outputs" || key == "renders"
+            .Obj(
+                {
+                    let out: Vec<(str, json.Json)> = []
+                    for (k, v) in move items {
+                        let shown = visit(v, k, deeper, layout)
+                        out.push((k, shown))
+                    }
+                    out
+                },
+            )
+        }
+        .Arr(items) => .Arr([visit(v, key, inside, layout) for v in move items])
+        .Str(s) => {
+            if ((inside || seq.any(PATH_KEYS, { k => k == key })) && is_version_path(s)) { if (try layout.artifact_path(s)) is .Ok(path) { return .Str(layout.response_path(path)) } }
+            .Str(s)
+        }
+        other => other
+    }
+}
+
+priv fn recovery_commands(move value: json.Json, key: str, root: str) -> json.Json {
+    match move value {
+        .Obj(items) => .Obj([(name.clone(), recovery_commands(v, name, root)) for (name, v) in move items])
+        .Arr(items) => .Arr([recovery_commands(v, "", root) for v in move items])
+        .Str(s) => .Str(if key == "recovery_command" && !s.contains("--build-dir") { "$s --build-dir $root" } else { s })
+        other => other
+    }
+}
+
+/// The `import` command has one more step in Python, `_format_import_presentation`, which its port has to add.
+pub fn format(move payload: json.Json, layout: project.layout.Layout) -> json.Json needs { std.sys.Fs } {
+    let elsewhere = layout.configured() || paths.resolve(paths.cwd()) != layout.project_root
+    let result = if elsewhere { visit(payload, "", false, layout) } else { payload }
+    if layout.configured() {
+        result = recovery_commands(result, "", shlex.quote(layout.build_root.clone()))
+        if text.is(result.str_at("scaffold"), "edit.py") { result.set("scaffold", .Str(paths.join(layout.project_root, "edit.py").clone())) }
+    }
+    result.update(layout.describe())
+    result
+}

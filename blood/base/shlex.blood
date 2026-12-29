@@ -1,0 +1,10 @@
+// `shlex.quote` and `shlex.join`.
+namespace shlex
+
+pub fn quote(word: str) -> str {
+    if word.is_empty() { return "''" }
+    if !text.any_char(word, { c => !(text.is_ascii_alnum(c) || "@%+=:,./-_".contains(text.of_char(c))) }) { return text.copy(word) }
+    "'${word.replace("'", "'\"'\"'")}'"
+}
+
+pub fn join(words: [str]) -> str { text.join([quote(word) for word in words], " ") }

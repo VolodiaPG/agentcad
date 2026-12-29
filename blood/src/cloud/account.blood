@@ -1,0 +1,470 @@
+// account.py: the private state file and the browser approval of this installation.
+//
+// No credential or pending secret is ever put in a URL, a message or the printed result.
+namespace cloud.account
+
+pub const DEFAULT_SITE: str = "https://agentcad.dev"
+
+pub struct Error {
+    reason: str,
+    message: str,
+    credential_rejected: bool,
+}
+
+pub fn error(reason: str, message: str) -> Error { Error { reason: text.copy(reason), message: text.copy(message), credential_rejected: false } }
+
+priv fn unavailable() -> Error {
+    error("state_unavailable", "Account state is unavailable. Check your private state file and retry.")
+}
+
+/// `credential` matches `CREDENTIAL` of account.py.
+pub fn is_credential(text_: str) -> bool {
+    let .Some(rest) = text.strip_prefix(text_, "acli_") else { return false }
+    let (id, secret): (str, str) = match text.split_once(rest, ".") { .Some(x) => x, .None => return false }
+    is_uuid4(id) && secret.len() == 43 && cloud.python.made_of(secret, "_-", 43, 43)
+}
+
+priv fn is_uuid4(text_: str) -> bool {
+    let parts: Vec<str> = [item.to_owned() for item in std.text.split_views(text_, "-")]
+    parts.len() == 5 && cloud.python.is_hex(parts[0], 8) && cloud.python.is_hex(parts[1], 4)
+        && cloud.python.is_hex(parts[2], 4) && parts[2].starts_with("4") && cloud.python.is_hex(parts[3], 4) && text.starts_char(parts[3], { c => "89ab".contains(text.of_char(c)) }) && cloud.python.is_hex(parts[4], 12)
+}
+
+pub fn origin(value: json.Json) -> str fails { Error } {
+    if value.str() is .Some(text_) {
+        if cloud.url.split(text_) is .Some(parsed) {
+            let local = match (seq.as_view(parsed.hostname)) { .Some("localhost") | .Some("127.0.0.1") | .Some("::1") => true, _ => false }
+            if parsed.hostname.is_some() && !seq.is(parsed.port, 0) && !parsed.username_set && !parsed.password_set
+                && (parsed.path.is_empty() || parsed.path == "/") && parsed.query.is_empty() && parsed.fragment.is_empty() && cloud.url.plain(text_) && cloud.url.simple_netloc(parsed.netloc) && (parsed.scheme == "https" || (local && parsed.scheme == "http")) { return text.trim_end_matches(text_, "/").to_owned() }
+        }
+    }
+    fail error("invalid_origin", "Use an HTTPS origin; HTTP is allowed only for loopback development.")
+}
+
+/// `Path(text)`: no doubled or trailing slashes and no `.` parts.
+pub fn pathlib(text_: str) -> str {
+    let parts: Vec<str> = [p.to_owned() for p in std.text.split_views(text_, "/") if !p.is_empty() && p != "."]
+    let joined = text.join(parts, "/")
+    if text_.starts_with("/") { "/${joined}" } else if joined.is_empty() { "." } else { joined }
+}
+
+/// `Path(text).expanduser()` for `~`; another user's home is left as written.
+pub fn expand(text_: str) -> str needs { std.sys.Env } {
+    let path = pathlib(text_)
+    let home = cloud.python.env_set("HOME") ?? "/"
+    if path == "~" { return pathlib(home) }
+    match text.strip_prefix(path, "~/") { .Some(rest) => pathlib("${home}/${rest}"), .None => path }
+}
+
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return text.copy(path) }
+    let here = paths.cwd().clone()
+    if path == "." { here } else { pathlib("${here}/${path}") }
+}
+
+pub struct State {
+    path: str,
+}
+
+/// The lock on the account state. `release` ends it.
+pub linear struct Lock { priv file: i32 }
+
+priv fn parent(path: str) -> str {
+    match text.rsplit_once(path, "/") {
+        .Some((head, _)) => if head.is_empty() { "/" } else { head.clone() }
+        .None => "."
+    }
+}
+
+/// `path.mkdir(parents=True, mode=0o700, exist_ok=True)`: only the last folder is private, as in Python.
+priv fn make_folder(path: str) needs { host.C, std.sys.Fs } fails { Error } {
+    if files.is_dir(path) { return }
+    let above = parent(path)
+    if above != path && !files.exists(above) { std.sys.Fs.make_dir_all(above) catch { _ => fail unavailable() } }
+    let failed = host.C.mkdir_private(host.terminated(path))
+    if failed != 0 && !files.is_dir(path) { fail unavailable() }
+}
+
+pub fn State.new() -> State needs { std.sys.Env, std.sys.Fs } {
+    let chosen = cloud.python.env_set("AGENTCAD_ACCOUNT_STATE") ?? {
+        let home = cloud.python.env_set("HOME") ?? "/"
+        "${home}/.config/agentcad/account.json"
+    }
+    State { path: absolute(expand(chosen)) }
+}
+
+pub fn State.load(this: State) -> json.Json needs { host.C } fails { Error } {
+    let data = Vec.filled(16384, 0u8)
+    let size = host.C.private_read(host.terminated(this.path), mut data)
+    if size == -1 { return .Obj([]) }
+    if size == -2 {
+        fail error("unsafe_state", "Account state must be a private regular file, not a symlink.")
+    }
+    if size == -3 { fail load_not_private() }
+    if size < 0 { fail unavailable() }
+    data.truncate(size.to_u64())
+    let text_ = match text.utf8(data) { .Some(v) => v, .None => fail load_unreadable() }
+    let value = match json.parse(text_) { .Ok(v) => v, .Err(_) => fail load_unreadable() }
+    if value.is_obj() { value } else { fail load_unreadable() }
+}
+
+priv fn load_not_private() -> Error {
+    error("unsafe_state", "Account state must be owned by you and readable only by you (chmod 600).")
+}
+
+priv fn load_unreadable() -> Error {
+    error(
+        "invalid_state",
+        "Account state could not be read. Preserve it for recovery or choose a new AGENTCAD_ACCOUNT_STATE path.",
+    )
+}
+
+pub fn State.lock(this: State) -> Lock needs { host.C, std.sys.Fs } fails { Error } {
+    make_folder(parent(this.path))?
+    let file = host.C.account_lock(host.terminated("${this.path}.lock"))
+    if file == -2 { fail error("unsafe_state", "Account lock must be a private file owned by you.") }
+    if file == -3 {
+        fail error("account_busy", "Another account command is using this profile. Let it finish and retry.")
+    }
+    if file < 0 {
+        fail error("unsafe_state", "Could not open the private account lock. Check your state path.")
+    }
+    Lock { file }
+}
+
+pub fn State.save(this: State, value: json.Json) needs { host.C, std.sys.Fs } fails { Error } {
+    // Never replace an unsafe existing destination.
+    let _ = this.load()?
+    make_folder(parent(this.path))?
+    let name = host.terminated("${parent(this.path)}/.account-XXXXXXXX")
+    let file = host.C.temporary(mut name)
+    if file < 0 { fail save_failed() }
+    let _ = name.try_pop()
+    let temporary = text.lossy(name).clone()
+    let written = host.C.write(file, text.bytes(value.dumps())) == 0 && host.C.sync(file) == 0
+    host.C.close(file)
+    let replaced = written && (try std.sys.Fs.rename(temporary, this.path)).is_ok()
+    if !replaced {
+        let _ = try std.sys.Fs.remove(temporary)
+        fail save_failed()
+    }
+}
+
+priv fn save_failed() -> Error {
+    error("state_write_failed", "Could not save private account state. Keep the existing profile and retry.")
+}
+
+priv fn token() -> str needs { host.C } {
+    let letters = text.bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+    let data = host.random(32)
+    let out = ""
+    let bits: u32 = 0
+    let count: u32 = 0
+    for b in data {
+        bits = (bits << 8) | b.to_u32()
+        count += 8
+        while count >= 6 {
+            count -= 6
+            out.push_scalar(letters[((bits >> count) & 63).to_u64()].to_u32())
+        }
+        bits &= (1 << count) - 1
+    }
+    if count > 0 { out.push_scalar(letters[((bits << (6 - count)) & 63).to_u64()].to_u32()) }
+    out
+}
+
+priv fn host_name() -> str needs { host.C } {
+    let data = Vec.filled(256, 0u8)
+    if host.C.hostname(mut data) != 0 { return "" }
+    let end: u64 = seq.position(data, { b => b == 0 }) ?? 255
+    text.lossy(data[..end]).clone()
+}
+
+priv fn output(connection: str, move fields: Vec<(str, json.Json)>) -> json.Json {
+    let action = if connection == "connected" { "agentcad cloud projects list" } else if connection == "not_connected" { "agentcad account connect" } else { "agentcad account status" }
+    let result = json.obj([("command", .Str("account")), ("status", .Str("success")), ("connection", .Str(text.copy(connection)))])
+    for (k, v) in move fields { result.set(k, v) }
+    result.set("next_actions", json.arr([action]))
+    result.set("more_at", .Str("agentcad docs account"))
+    result
+}
+
+/// A connection that holds the lock on the account state. `close` gives the lock back.
+pub linear struct Client {
+    state: State,
+    saved: json.Json,
+    site: str,
+    priv lock: Lock,
+}
+
+pub fn Client.close(move client: Client) needs { host.C } {
+    let Client { lock, .. } = move client
+    Lock.release(move lock)
+}
+
+priv fn same_service(saved: json.Json, site: str) fails { Error } {
+    if cloud.python.field(saved, "site").truthy() && !text.is(cloud.python.field(saved, "site").str(), site) {
+        fail error(
+            "profile_origin_mismatch",
+            "This profile belongs to another account service. Use a separate AGENTCAD_ACCOUNT_STATE path.",
+        )
+    }
+}
+
+priv fn workspace(result: json.Json) -> Option<str> {
+    let text_ = cloud.python.field(result, "workspace_id").str()?
+    let rest = text.strip_prefix(text_, "wsp_")?
+    if cloud.python.is_hex(rest, 24) { .Some(text_.to_owned()) } else { .None }
+}
+
+pub fn Client.open() -> Client needs { host.C, std.sys.Env, std.sys.Fs } fails { Error } {
+    let state = State.new()
+    let saved = state.load()?
+    let chosen = match cloud.python.env_set("AGENTCAD_ACCOUNT_URL") {
+        .Some(v) => json.Json.Str(v)
+        .None => if cloud.python.field(saved, "site").truthy() { cloud.python.field(saved, "site").to_owned() } else { json.Json.Str(DEFAULT_SITE.clone()) }
+    }
+    let site = origin(chosen)?
+    same_service(saved, site)?
+    let lock = state.lock()?
+    match (try locked_state(state, site)) {
+        .Ok(saved) => Client { state, saved, site, lock }
+        .Err(e) => {
+            Lock.release(move lock)
+            fail e
+        }
+    }
+}
+
+/// The saved state once nothing else can change it.
+priv fn locked_state(state: State, site: str) -> json.Json needs { host.C } fails { Error } {
+    let saved = state.load()?
+    validate(saved)?
+    same_service(saved, site)?
+    saved
+}
+
+priv fn validate(saved: json.Json) fails { Error } {
+    let pending = cloud.python.field(saved, "pending")
+    if pending.is_null() { return }
+    let secret = validate_text(pending, "secret")
+    let name = std.text.char_count(validate_text(pending, "name"))
+    if pending.is_obj() && is_uuid4(validate_text(pending, "id"))
+        && is_uuid4(validate_text(pending, "installation_id")) && cloud.python.made_of(secret, "_-", 43, 43) && name >= 1 && name <= 80 { return }
+    fail error("invalid_state", "The pending account state is invalid. Preserve it for recovery or choose a new profile.")
+}
+
+priv fn validate_text(pending: json.Json, k: str) -> str { (cloud.python.field(pending, k).str() ?? "").to_owned() }
+
+priv fn Client.request(this: Client, method: str, path: str, credential: Option<view str>, move body: Option<json.Json>) -> json.Json needs { host.C } fails { Error } {
+    let headers: Vec<(str, str)> = [("User-Agent", cloud.client.agent())]
+    if credential is .Some(c) {
+        // httpx can't encode a header outside ASCII.
+        if !std.text.is_ascii(c) { fail request_invalid() }
+        if ({
+            let found = false
+            for x in c.chars() {
+                if text.is_control(x) {
+                    found = true
+                    break
+                }
+            }
+            found
+        }) { fail request_lost() }
+        headers.push(("Authorization", "Bearer ${c}"))
+    }
+    if body.is_some() { headers.push(("Content-Type", "application/json")) }
+    let request = cloud.http.Request {
+        method: text.copy(method),
+        url: "${this.site}${path}",
+        headers,
+        timeout: 15.0,
+        body: if body is .Some(b) { .Some(text.to_bytes(cloud.python.body_json(b))) } else { .None },
+    }
+    let response = cloud.http.send(request) catch { _ => fail request_lost() }
+    defer cloud.http.Response.close(move response)
+    let .Some(raw) = (response.body(16384) catch { _ => fail request_lost() }) else { fail error("invalid_response", "The account service returned an oversized response.") }
+    let kind = response.header("content-type") ?? ""
+    let is_json = (text.first_part(kind, ";") ?? "").trim_view().lower() == "application/json"
+    let result = if is_json { cloud.client.loads(raw) ?? json.Json.Null } else { json.Json.Null }
+    let reason = cloud.python.field(result, "reason").str()
+    let status = response.status
+    let credential_rejected = credential.is_some() && status == 401 && text.is(reason, "invalid_credentials")
+    let request_unavailable = credential.is_none() && ((status == 404 && text.is(reason, "installation_unavailable"))
+        || (status == 410 && text.is(reason, "request_expired")))
+    if credential_rejected || request_unavailable {
+        let message = if credential.is_some() {
+            "This CLI installation is revoked, disabled, or unavailable. Clear its local state with agentcad account disconnect --forget, then connect again."
+        } else {
+            "This approval request is expired, canceled, or unavailable. Clear pending state with agentcad account disconnect --forget, then connect again."
+        }
+        fail Error { reason: "not_connected", message: message.clone(), credential_rejected }
+    }
+    if status == 429 {
+        fail error("rate_limited", "Too many connection requests. Keep the existing request and try later.")
+    }
+    if !(status >= 200 && status < 300) {
+        fail error(
+            "account_unavailable",
+            "The account service returned HTTP ${status}. Your saved account state is preserved; retry later.",
+        )
+    }
+    if !result.is_obj() { fail request_invalid() }
+    result
+}
+
+priv fn request_lost() -> Error {
+    error("request_failed", "The response was not received. Your saved account state is preserved; retry the same command.")
+}
+
+priv fn request_invalid() -> Error {
+    error("invalid_response", "The account service returned an invalid response. Retry without deleting your saved state.")
+}
+
+priv fn Client.approval_url(client: Client, id: str) -> str { "${client.site}/account/connect?cli_request=${id}" }
+
+pub fn Client.connect(mut client: Client, name: Option<view str>) -> json.Json needs { host.C, std.sys.Fs } fails { Error } {
+    if cloud.python.field(client.saved, "credential").truthy() { return client.status()? }
+    if name is .Some(n) {
+        if (n.trim_view().is_empty() || std.text.char_count(n) > 80 || {
+            let found = false
+            for c in n.chars() {
+                if c < 32 || c == 127 {
+                    found = true
+                    break
+                }
+            }
+            found
+        }) {
+            fail error("invalid_name", "Use a nonempty installation name of at most 80 characters without control characters.")
+        }
+    }
+    if !cloud.python.field(client.saved, "pending").truthy() {
+        let chosen = match name {
+            .Some(n) => n.to_owned()
+            .None => {
+                let host_ = {
+                    let out = ""
+                    let count: u64 = 0
+                    for item in host_name().chars() {
+                        if count == 80 { break }
+                        count += 1
+                        out.push_scalar(item)
+                    }
+                    out
+                }
+                if host_.is_empty() { "AgentCAD CLI" } else { host_ }
+            }
+        }
+        client.saved = json.obj([
+            ("site", .Str(client.site.clone())),
+            (
+                "pending",
+                json.obj([
+                    ("id", .Str(cloud.http.uuid4())),
+                    ("installation_id", .Str(cloud.http.uuid4())),
+                    ("secret", .Str(token())),
+                    ("name", .Str(chosen)),
+                ]),
+            ),
+        ])
+        // Save the proof before the request, so that a lost response can be recovered.
+        client.state.save(client.saved)?
+    }
+    let pending = cloud.python.field(client.saved, "pending").clone()
+    let secret: view str = cloud.python.field(pending, "secret").str() ?? ""
+    let body = json.obj([
+        ("id", cloud.python.field(pending, "id").to_owned()),
+        ("installation_id", cloud.python.field(pending, "installation_id").to_owned()),
+        ("name", cloud.python.field(pending, "name").to_owned()),
+        ("challenge", .Str(sha256.hex(text.bytes(secret)))),
+    ])
+    let _ = client.request("POST", "/api/account/cli/requests", .None, .Some(body))?
+    output("approval_pending", [
+        ("approval_url", .Str(client.approval_url(cloud.python.field(pending, "id").str() ?? ""))),
+        (
+            "message",
+            .Str("Open approval_url, sign up or sign in, then explicitly approve this CLI installation. Run account status afterward."),
+        ),
+        ("credential_storage", .Str("private_file")),
+    ])
+}
+
+pub fn Client.status(mut client: Client) -> json.Json needs { host.C, std.sys.Fs } fails { Error } {
+    let credential = cloud.python.field(client.saved, "credential").clone()
+    let result: json.Json = .Null
+    if credential.truthy() {
+        let text_ = (credential.str() ?? "").to_owned()
+        if !is_credential(text_) {
+            fail error("invalid_state", "The saved credential is invalid. Choose a new account state path or disconnect.")
+        }
+        result = client.request("GET", "/api/account/cli/me", .Some(text_), .None)?
+    } else if cloud.python.field(client.saved, "pending").truthy() {
+        let pending = cloud.python.field(client.saved, "pending").clone()
+        let id = (cloud.python.field(pending, "id").str() ?? "").to_owned()
+        let secret = (cloud.python.field(pending, "secret").str() ?? "").to_owned()
+        let body = json.obj([("id", .Str(id.clone())), ("secret", .Str(secret.clone()))])
+        result = client.request("POST", "/api/account/cli/exchange", .None, .Some(body))?
+        if text.is(cloud.python.field(result, "state").str(), "approval_pending") { return output("approval_pending", [("approval_url", .Str(client.approval_url(id)))]) }
+        if !text.is(cloud.python.field(result, "state").str(), "connected") { fail error("invalid_response", "The account service did not confirm connection.") }
+        if workspace(result).is_none() {
+            fail error("invalid_response", "The account service did not return a valid workspace. Your pending connection is preserved.")
+        }
+        let api_url = origin(cloud.python.field(result, "api_url"))?
+        client.saved = json.obj([
+            ("site", .Str(client.site.clone())),
+            ("api_url", .Str(api_url)),
+            ("credential", .Str("acli_${id}.${secret}")),
+        ])
+        client.state.save(client.saved)?
+    } else {
+        return output("not_connected", [("message", .Str("Run agentcad account connect to sign up or connect an existing account."))])
+    }
+    let connected = text.is(cloud.python.field(result, "state").str(), "connected")
+    match workspace(result) {
+        .Some(id) if connected => output("connected", [("workspace_id", .Str(id)), ("credential_storage", .Str("private_file"))])
+        _ => fail error("invalid_response", "The account service did not return a valid workspace.")
+    }
+}
+
+pub fn Client.disconnect(mut client: Client, forget: bool) -> json.Json needs { host.C, std.sys.Fs } fails { Error } {
+    let credential = cloud.python.field(client.saved, "credential").clone()
+    if !credential.truthy() && cloud.python.field(client.saved, "pending").truthy() {
+        let pending = cloud.python.field(client.saved, "pending")
+        credential = .Str("acli_${cloud.python.field(pending, "id").str() ?? ""}.${cloud.python.field(pending, "secret").str() ?? ""}")
+    }
+    let server_revoked = false
+    let already_invalid = false
+    if credential.truthy() && !forget {
+        // Python crashes on a saved credential that isn't text.
+        let text_ = match credential.str() {
+            .Some(t) => t.to_owned()
+            .None => fail error("invalid_state", "The saved credential is invalid. Choose a new account state path or disconnect.")
+        }
+        match (try client.request("POST", "/api/account/cli/disconnect", .Some(text_), .Some(.Obj([])))) {
+            .Ok(result) => {
+                if !text.is(cloud.python.field(result, "state").str(), "disconnected") {
+                    fail error(
+                        "invalid_response",
+                        "The service did not confirm disconnection. Your saved account state is preserved; retry later.",
+                    )
+                }
+                server_revoked = true
+            }
+            // Only an explicit rejection of the credential proves that it no longer grants access.
+            .Err(e) => {
+                if !e.credential_rejected { fail e }
+                already_invalid = true
+            }
+        }
+    }
+    client.state.save(.Obj([]))?
+    client.saved = .Obj([])
+    let message = if forget { "Local connection cleared." } else if already_invalid { "The installation is already unavailable; local connection cleared." } else { "Installation disconnected." }
+    output("not_connected", [("message", .Str(message.clone())), ("server_revoked", .Bool(server_revoked))])
+}
+
+pub fn Lock.release(move lock: Lock) needs { host.C } {
+    let Lock { file } = move lock
+    host.C.close(file)
+}

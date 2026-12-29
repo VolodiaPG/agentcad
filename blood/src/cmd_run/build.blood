@@ -1,0 +1,1158 @@
+// `_run_impl`: from the script to the success response. The order of the commit and of the work after it matters:
+// a version is valid from the commit on, whatever happens to its pictures.
+namespace cmd_run.build
+
+priv fn text_at(value: json.Json, name: str) -> view str from { value } { value.text(name) }
+
+/// One `show_object` result.
+priv struct Shown {
+    shape: geom_base.Shape,
+    entry: json.Json,
+    options: json.Json,
+}
+
+priv fn respond(move payload: json.Json, status: i32) -> cmd_run.Fail { .Respond(payload, status) }
+
+priv fn command_error(move message: str) -> json.Json {
+    json.obj([("command", .Str("run")), ("status", .Str("error")), ("message", .Str(message))])
+}
+
+/// `re.sub(r"[^a-z0-9]+", "_", value.strip().lower())`, without outer underscores.
+priv fn slug(value: str) -> Option<str> {
+    let out = ""
+    for c in value.trim_view().lower().chars() {
+        if text.is_lower(c) || text.is_digit(c) { out.push_scalar(c) } else if !out.is_empty() && !out.ends_with("_") { out.push("_") }
+    }
+    let out = text.trim_end_matches(out, "_").to_owned()
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn unused(move base_: str, mut used: Vec<str>) -> str {
+    let candidate = base_.clone()
+    let suffix: i64 = 2
+    while text.among(candidate, used) {
+        candidate = "${base_}_${suffix}"
+        suffix += 1
+    }
+    used.push(candidate.clone())
+    candidate
+}
+
+/// `_assign_part_identity`: (id, id_source) from the author's id, the name or the position.
+priv fn identity(raw: [json.Json]) -> Vec<(str, str)> {
+    let used: Vec<str> = []
+    {
+        let out: Vec<(str, str)> = []
+        for index in 0..raw.len() {
+            let fallback = "part_${index}"
+            let explicit = raw[index].at("explicit_id")
+            out.push(if !explicit.is_null() { (unused(slug(versioning.py_str(explicit)) ?? fallback, mut used), "explicit") } else if raw[index].at("name").truthy() {
+                let (base_, source): (str, str) = match slug(versioning.py_str(raw[index].at("name"))) {
+                    .Some(s) => (s, "name")
+                    .None => (fallback, "generated")
+                }
+                (unused(base_, mut used), source)
+            } else { (unused(fallback, mut used), "generated") })
+        }
+        out
+    }
+}
+
+/// The part entries and groups of the response, from what the script showed.
+priv fn describe_parts(raw: [json.Json], shapes: [geom_base.Shape], whole: geom_base.Shape, metrics: json.Json, mut warnings: Vec<json.Json>) -> (Vec<Shown>, Vec<json.Json>) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { cmd_run.Fail } {
+    let ids = identity(raw)
+    let groups: Vec<json.Json> = []
+    let memberships: Vec<Option<str>> = []
+    for i in 0..std.num.min(raw.len(), ids.len()) {
+        let name = if raw[i].at("part_of").is_null() { "" } else { versioning.py_str(raw[i].at("part_of")).trim_view().to_owned() }
+        let group: Option<str> = if name.is_empty() { .None } else { slug(name) }
+        memberships.push(group.clone())
+        let color = raw[i].at("group_color")
+        let .Some(group) = group else {
+            if !color.is_null() {
+                warnings.push(.Str("group_color ignored for ungrouped part ${versioning.quoted(ids[i].0)}; set options.part_of to create a group."))
+            }
+            continue
+        }
+        let index = match (seq.position(groups, { g => text_at(g, "id") == group })) {
+            .Some(i) => i
+            .None => {
+                groups.push(json.obj([("id", .Str(group.clone())), ("name", .Str(name.clone())), ("part_ids", .Arr([]))]))
+                groups.len() - 1
+            }
+        }
+        groups[index].edit_at("part_ids") { mut listed => listed.push(.Str(ids[i].0.clone())) }
+        if color.is_null() { continue }
+        match groups[index].get("color").cloned() {
+            .None => groups[index].set("color", color.to_owned())
+            .Some(existing) => if existing != color {
+                warnings.push(.Str("group ${versioning.quoted(group)} declares conflicting group_color values (${versioning.py_repr(existing)} and ${versioning.py_repr(color)}); using ${versioning.py_repr(existing)}."))
+            }
+        }
+    }
+    // A single result is the whole shape; its kernel verdict comes from the written STEP.
+    let single = raw.len() == 1
+    let shown: Vec<Shown> = []
+    for i in 0..std.num.min(std.num.min(raw.len(), shapes.len()), memberships.len()) {
+        let part = raw[i]
+        let entry = json.obj([("id", .Str(ids[i].0.clone())), ("id_source", .Str(ids[i].1.clone()))])
+        if !part.at("name").is_null() { entry.set("name", part.at("name").to_owned()) }
+        let group_color = if memberships[i] is .Some(g) && seq.find(groups, { r => text_at(r, "id") == g }) is .Some(r) { r.at("color").to_owned() } else { json.Json.Null }
+        entry.set("part_of", json.of(memberships[i].clone()))
+        if !part.at("color").is_null() { entry.set("color", part.at("color").to_owned()) } else if !group_color.is_null() { entry.set("color", group_color) }
+        let own = metrics.clone()
+        if !single { own = match geom_metrics.compute(shapes[i], true) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) } }
+        entry.set("metrics", own)
+        let options = part.at("validation_options").to_owned()
+        if options.truthy() { entry.set("validation_options", options.clone()) }
+        shown.push(Shown { shape: if single { whole } else { shapes[i] }, entry, options })
+    }
+    (shown, groups)
+}
+
+/// The previews and exports take a part's shape, id and color.
+priv fn render_parts(shown: [Shown]) -> Vec<render.scene.Part> {
+    {
+        let out: Vec<render.scene.Part> = []
+        for p in shown {
+            out.push(render.scene.Part {
+                shape: .Some(p.shape.at0),
+                color: p.entry.at("color").to_owned(),
+                material: .None,
+            })
+        }
+        out
+    }
+}
+
+priv fn glb_parts(shown: [Shown]) -> Vec<geom_export.Part> {
+    {
+        let out: Vec<geom_export.Part> = []
+        for p in shown {
+            out.push(geom_export.Part {
+                shape: p.shape,
+                name: text_at(p.entry, "id").to_owned(),
+                color: p.entry.get("color").cloned(),
+            })
+        }
+        out
+    }
+}
+
+priv fn entries(shown: [Shown]) -> json.Json { .Arr([p.entry.clone() for p in shown]) }
+
+/// The layers that `_layer_structure` alone would compute.
+priv fn structure_of(shape: geom_base.Shape) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let options = geom_validation.Options.new("deliverable")
+    options.skip_layers = [s.clone() for s in ["brep_check", "shell_closure", "mesh_manifold", "advisory"]]
+    let report = geom_validation.validate_shape(shape, options)?
+    let layer = report.at("layers").at("structure").to_owned()
+    let _ = layer.remove("duration_ms")
+    .Ok(layer)
+}
+
+/// The `show_object` expectations of each part, checked on the part as STEP gives it back.
+priv fn expectations(mut shown: Vec<Shown>, validation: json.Json, staging: str) -> Vec<json.Json> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { cmd_run.Fail } {
+    let count = shown.len()
+    let checks: Vec<json.Json> = []
+    let index: u64 = 0
+    for part in mut shown {
+        if !part.options.has("expect_solids") && !part.options.has("expect_shells") { continue }
+        let structure = if count == 1 { validation.at("layers").at("structure").to_owned() } else {
+            let path = paths.join(staging, "part_${index}.step")
+            match written_structure(part.shape, path) {
+                .Ok(layer) => layer
+                .Err(e) => json.obj([("status", .Str("error")), ("message", .Str("Part structure could not be read: ${e}"))])
+            }
+        }
+        let found = geom_validation.guidance.structure_checks(structure, part.options, part.entry.get("id"))
+        let status = if (seq.any(found, { c => seq.is(c.at("passed").bool(), false) })) { "fail" } else if (seq.any(found, { c => c.at("passed").is_null() })) { "error" } else { "pass" }
+        let merged = structure
+        merged.set("status", .Str(status.clone()))
+        merged.set("gates", .Bool(true))
+        merged.set("expectations", .Arr(found.clone()))
+        part.entry.set("structure", merged)
+        checks.append_move(found)
+        index += 1
+    }
+    checks
+}
+
+priv fn copy_source(run: cmd_run.Run, script: str, target: str) needs { std.sys.Fs } fails { cmd_run.Fail } {
+    let from = match run.change {
+        .Some(c) => c.run_source(script) catch { e => fail cmd_run.Fail.from_error(e) }
+        .None => text.copy(script)
+    }
+    let _ = files.copy(from, target) catch { e => fail cmd_run.Fail.from_error(versioning.Error.os(e, from)) }
+}
+
+/// Registers a version, with the tag of its retry key.
+priv fn commit(run: cmd_run.Run, reservation: versioning.Reservation, mut meta: json.Json, move entry: json.Json, advance: bool) needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    if run.request is .Some(request) {
+        let fingerprint = request.fingerprint.clone() ?? ""
+        changes_core.requests.mark_core(mut meta, mut entry, "run_request", request.request_id, fingerprint)
+    }
+    (try changes_core.promotion.commit_version(reservation, mut meta, entry, advance, run.call.experimental)).map { move _ => () }?
+}
+
+priv fn manifest_entry(reservation: versioning.Reservation, label: str, status: str) -> json.Json {
+    json.obj([
+        ("version", .Int(reservation.number)),
+        ("label", .Str(text.copy(label))),
+        ("status", .Str(text.copy(status))),
+        ("path", .Str("${reservation.dir_name}/")),
+    ])
+}
+
+priv fn reserve(run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracker>, label: str, suffix: str) -> versioning.Reservation needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { cmd_run.Fail } {
+    let reservation = versioning.reserve_version(run.call.layout.build_root, label, suffix) catch { e => fail cmd_run.Fail.from_error(e) }
+    cmd_run.track.with_tracker(shared, { mut tracker => tracker.reservation = .Some(reservation.path.clone()) })
+    reservation
+}
+
+/// `_record_failure`: the script's error, kept as a version.
+priv fn record_failure(run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracker>, script: str, label: str, error: str, guidance: json.Json) -> cmd_run.Fail needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { cmd_run.Fail } {
+    let reservation = reserve(run, shared, label, "_failed")?
+    copy_source(run, script, paths.join(reservation.path, "script.py"))?
+    let runtime = run.call.runtime.clone()
+    let meta = json.obj([
+        ("version", .Int(reservation.number)),
+        ("label", .Str(text.copy(label))),
+        ("status", .Str("failed")),
+        ("created", .Str(clock.utc_iso())),
+        ("error", .Str(text.copy(error))),
+        ("script", .Str("${reservation.dir_name}/script.py")),
+    ])
+    if runtime is .Some(r) { meta.set("runtime", .Str(r.clone())) }
+    if run.call.runtime_source is .Some(s) { meta.set("runtime_source", .Str(s.clone())) }
+    meta.update(guidance.clone())
+    if run.change is .Some(change) {
+        change.prepare(mut meta, .None) catch { e => fail cmd_run.Fail.from_error(e) }
+    }
+    commit(run, reservation, mut meta, manifest_entry(reservation, label, "failed"), false) catch { e => fail cmd_run.Fail.from_error(e) }
+    let out = json.obj([
+        ("command", .Str("run")),
+        ("status", .Str("failed")),
+        ("version", .Int(reservation.number)),
+        ("label", .Str(text.copy(label))),
+        ("error", .Str(text.copy(error))),
+        ("path", .Str("${reservation.dir_name}/")),
+    ])
+    if runtime is .Some(r) { out.set("runtime", .Str(r.clone())) }
+    out.update(guidance.clone())
+    respond(out, 1)
+}
+
+/// The runtime by precedence: `--runtime`, the project, the imports, build123d.
+priv fn select_runtime(mut run: cmd_run.Run, args: cmdline.Args, source: str) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cmd_run.Fail } {
+    let over = args.str("runtime")
+    let chosen = text_at(run.manifest, "runtime")
+    let project_: Option<str> = if chosen == "cadquery" || chosen == "build123d" { .Some(chosen.to_owned()) } else { .None }
+    if over is .Some(r) {
+        run.call.runtime = .Some(r.to_owned())
+        run.call.runtime_source = .Some("command")
+    }
+    let pinned = project_.clone()
+    if !cmd_run.script.needs_detection(source, over, seq.as_view(project_)) {
+        let (name, from): (str, str) = match (over, project_) {
+            (.Some(r), _) => (r.to_owned(), "command")
+            (.None, .Some(p)) => (p.clone(), "project")
+            (.None, .None) => ("build123d", "detection")
+        }
+        run.call.runtime = .Some(name)
+        run.call.runtime_source = .Some(from.clone())
+        return
+    }
+    let request = json.obj([
+        ("source", .Str(text.copy(source))),
+        (
+            "detect",
+            json.obj([("override", json.of(over.cloned())), ("project_default", json.of(project_.clone()))]),
+        ),
+    ])
+    let answer = cmd_run.script.ask(request, !args.flag("no_daemon") && run.request.is_none())?.result
+    match text_at(answer, "status") {
+        "detected" => {
+            run.call.runtime = .Some(text_at(answer, "runtime").to_owned())
+            run.call.runtime_source = .Some(text_at(answer, "runtime_source").to_owned())
+        }
+        "runtime_error" => {
+            let from = text_at(answer, "runtime_source").to_owned()
+            // An explicit runtime that isn't installed is reported as such, before anything about the project.
+            // The runtime that the command or the project chose is reported with its refusal.
+            if from != "detection" {
+                run.call.runtime = if over.cloned() is .Some(first) { .Some(first) } else { pinned }
+                run.call.runtime_source = .Some(from.clone())
+            }
+            let payload = command_error(text_at(answer, "message").to_owned())
+            if over.is_none() { payload.set("runtime_source", .Str(from)) }
+            if answer.get("suggestion") is .Some(s) { payload.set("suggestion", s.to_owned()) }
+            fail respond(payload, 1)
+        }
+        _ => fail .Raise(text_at(answer, "exception").to_owned())
+    }
+}
+
+pub fn execute(mut run: cmd_run.Run, shared: std.sync.Mutex<cmd_run.track.Tracker>, args: cmdline.Args) -> json.Json needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { cmd_run.Fail } {
+    let started = cmd_run.track.start(shared, "validation")
+    let script_path = run.call.script.clone()
+    let label = run.call.label.clone() ?? ""
+    let dry_run = run.call.dry_run
+    let profile = (args.str("validation_profile") ?? "deliverable").to_owned()
+    let preview = args.flag("preview")
+    let auto_diff = args.flag("auto_diff")
+    let open_view = args.flag("open_view")
+    let export: Option<str> = if args.str("export").cloned() is .Some(s) && !s.is_empty() { .Some(s) } else { .None }
+    let formats = if export is .Some(e) { cmd_run.script.export_formats(e) } else { [] }
+    let render_spec: Option<str> = if args.str("render").cloned() is .Some(s) && !s.is_empty() { .Some(s) } else { .None }
+    let params_text: Option<str> = if args.str("params").cloned() is .Some(s) && !s.is_empty() { .Some(s) } else { .None }
+    let bytes = match run.request {
+        .Some(r) => r.source.clone()
+        .None => files.read(script_path) catch { _ => fail cmd_run.Fail.Defer }
+    }
+    let source = match usage.py.utf8(bytes) {
+        .Ok(found) => found
+        .Err(why) => {
+            // Python's own words for this, when nothing has been written yet.
+            if run.request.is_none() { fail cmd_run.Fail.Defer }
+            let payload = command_error("Cannot read Python script '${run.call.script}': ${why}")
+            payload.set("error_kind", .Str("script_unreadable"))
+            fail respond(payload, 1)
+        }
+    }
+    // A region map needs the script's live objects, so Python takes the whole command before anything runs.
+    if source.contains("show_regions") && run.request.is_none() { fail cmd_run.Fail.Defer }
+    let name = if paths.name(script_path) is .Some(n) { n.to_owned() } else { "" }
+    run.call.source = .Some((bytes.clone(), name.clone()))
+    select_runtime(mut run, args, source)?
+    let runtime = run.call.runtime.clone() ?? ""
+    let runtime_source = run.call.runtime_source.clone() ?? ""
+    cmd_run.track.with_tracker(shared, { mut tracker => tracker.runtime = .Some((runtime.clone(), runtime_source.clone())) })
+    let versions_ = run.manifest.at("versions").items().to_vec()
+    // Errors that are cheap to find come before a version number is used, but after the script's own errors.
+    let option_error: Option<str> = if params_text is .Some(p) { cmd_run.script.param_error(p) } else { .None }
+    let views: Vec<render.scene.View> = []
+    if render_spec is .Some(wanted) {
+        match render.spec.parse_view_spec(wanted) {
+            .Ok(found) => { views = found }
+            .Err(why) => if option_error.is_none() { option_error = .Some(why) }
+        }
+    }
+    let staging = geom_validation.worker.scratch("agentcad-stage-") catch { e => fail cmd_run.Fail.Raise("OSError: ${files.reason(e)}") }
+    defer remove_folder(staging)
+    let staged_step = paths.join(staging, "output.step")
+    let staged_shapes = paths.join(staging, "shapes.bin")
+    let staged_stl = paths.join(staging, "output.stl")
+    let timeout = cmd_run.track.timeout_seconds()
+    let request = json.obj([
+        ("source", .Str(source.clone())),
+        ("runtime", .Str(runtime.clone())),
+        ("params_text", json.of(params_text.clone())),
+        ("step", .Str(staged_step.clone())),
+        ("shapes", .Str(staged_shapes.clone())),
+        (
+            "stl",
+            if (seq.any(formats, { f => f == "stl" })) { .Str(staged_stl.clone()) } else { json.Json.Null },
+        ),
+        ("validate_only", .Bool(option_error.is_some())),
+        (
+            "timeout_s",
+            if timeout is .Some(s) { .Float((s - clock.since(run.total) - 0.25).max(0.05)) } else { json.Json.Null },
+        ),
+    ])
+    if run.change.take() is .Some(change) {
+        let begun = try cmd_run.script.begin_change(mut change, run.call, bytes, name, seq.as_view(run.request))
+        run.change = .Some(change)
+        if begun is .Err(e) { fail cmd_run.Fail.from_error(e) }
+    }
+    cmd_run.track.finish(shared, "validation", started)?
+    started = cmd_run.track.start(shared, "script_exec")
+    if option_error.is_none() { run.heartbeat("running script (${runtime})…") }
+    let answer = cmd_run.script.ask(request, !args.flag("no_daemon") && run.request.is_none())?
+    run.call.warm = answer.warm
+    let result = answer.result
+    if result.str_at("stderr") is .Some(shown) { host.complain(shown.to_owned()) }
+    let printed = text_at(result, "output")
+    if !printed.is_empty() { run.call.script_output = bounded_output(printed) }
+    match text_at(result, "status") {
+        "success" | "valid" | "execution_error" => {}
+        "invalid_source" => {
+            // Python checks the script's text before it routes to the daemon.
+            if result.at("static").truthy() { run.call.warm = false }
+            fail respond(json.obj([
+                ("command", .Str("run")),
+                ("status", .Str("validation_error")),
+                ("runtime", .Str(runtime.clone())),
+                ("checks", result.at("errors").to_owned()),
+            ]), 1)
+        }
+        "validation_error" => {
+            let payload = json.obj([("command", .Str("run")), ("status", .Str("error")), ("runtime", .Str(runtime.clone()))])
+            payload.set("message", result.at("exception").to_owned())
+            fail respond(payload, 1)
+        }
+        "timeout" => {
+            cmd_run.track.discard_reservation(shared)
+            fail respond(cmd_run.track.with_tracker(shared, { mut tracker => tracker.timeout_payload(timeout ?? 0.0) }), 1)
+        }
+        _ => fail .Raise(text_at(result, "exception").to_owned())
+    }
+    if option_error is .Some(message) { fail respond(command_error(message), 1) }
+    if text_at(result, "status") == "execution_error" {
+        let message = text_at(result, "message").to_owned()
+        let guidance = result.at("guidance").to_owned()
+        if dry_run {
+            let payload = json.obj([
+                ("command", .Str("run")),
+                ("status", .Str("error")),
+                ("runtime", .Str(runtime.clone())),
+                ("message", .Str(message)),
+            ])
+            payload.update(guidance)
+            fail respond(payload, 1)
+        }
+        fail record_failure(run, shared, script_path, label, message, guidance)?
+    }
+    // The script ran.
+    let params = result.at("params").to_owned()
+    let warnings = result.at("warnings").items().to_vec()
+    if !result.at("has_shape").truthy() {
+        fail .Raise(
+            "RuntimeError: the script showed no shape; a sketch-only script must name show_regions() directly",
+        )
+    }
+    if !result.at("region_maps").items().is_empty() {
+        warnings.push(.Str("Region maps were not written: name show_regions() directly in the script."))
+    }
+    let loaded = match kernel.call("load_parts", json.obj([("path", .Str(staged_shapes.clone()))])) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+    let shapes: Vec<geom_base.Shape> = [geom_base.Shape { at0: found } for s in loaded.at("shapes").items() if s.int() is .Some(found)]
+    if shapes.is_empty() { fail cmd_run.Fail.Raise("RuntimeError: the script's process handed over no shape") }
+    let whole = shapes[0]
+    let raw = result.at("parts").items().to_vec()
+    cmd_run.track.finish(shared, "script_exec", started)?
+    run.heartbeat("computing metrics…")
+    started = cmd_run.track.start(shared, "metrics")
+    let metrics = match geom_metrics.compute(whole, false) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+    let output_type = match text_at(result, "output_type") {
+        "" => (if raw.len() > 1 { "assembly" } else { "single_part" })
+        t => t.to_owned()
+    }
+    let (shown, groups): (Vec<Shown>, Vec<json.Json>) = describe_parts(raw, shapes[1..], whole, metrics, mut warnings)?
+    run.heartbeat("checking part contacts…")
+    let contacts_started = std.sys.Clock.now()
+    {
+        let contacts = {
+            let out: Vec<geom_validation.guidance.Part> = []
+            for i in 0..std.num.min(shown.len(), raw.len()) {
+                out.push(geom_validation.guidance.Part {
+                    shape: shown[i].shape,
+                    name: raw[i].at("name").str().cloned(),
+                    explicit_id: !raw[i].at("explicit_id").is_null(),
+                    floating: shown[i].options.at("floating").truthy(),
+                })
+            }
+            out
+        }
+        let public: Vec<json.Json> = [p.entry.clone() for p in shown]
+        let found = match geom_validation.guidance.part_connections(contacts, mut public, 0.01, build_core.overlap.overlaps) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+        for item in move found { warnings.push(json.Json.Str(item)) }
+        for i in 0..std.num.min(shown.len(), public.len()) { shown[i].entry = public[i].clone() }
+    }
+    cmd_run.track.mark(shared, "contact_checks_ms", cmd_run.track.milliseconds(contacts_started))
+    cmd_run.track.finish(shared, "metrics", started)?
+    warnings.append_move(metrics.at("warnings").items().to_vec())
+    // The delivered file is judged as a reader of it sees it, so it is validated after it is loaded again.
+    run.heartbeat("exporting and validating STEP…")
+    started = cmd_run.track.start(shared, "export_step")
+    let sub = std.sys.Clock.now()
+    let options = geom_validation.Options.new(profile)
+    options.skip_layers = match geom_validation.round_trip_skip_layers(whole) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+    options.skip_reason = .Some(geom_validation.ROUND_TRIP_SKIP_REASON.clone())
+    let source_validation = match geom_validation.validate_shape(whole, options) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+    cmd_run.track.mark(shared, "source_validation_ms", cmd_run.track.milliseconds(sub))
+    if run.change is .Some(change) { change.capture_geometry(staged_step) catch { e => fail cmd_run.Fail.from_error(e) } }
+    cmd_run.track.mark(shared, "export_write_ms", json.Json.Int(0))
+    run.heartbeat("validating the written STEP…")
+    let timings = json.Json.Obj([])
+    let validation = match geom_build.validate_delivered_step(staged_step, profile, mut timings) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+    for (key, value) in timings.entries() { cmd_run.track.mark(shared, key, value.clone()) }
+    let round_trip = geom_export.compare_step_reports(source_validation, validation)
+    if shown.len() == 1 {
+        let layer = validation.at("layers").at("brep_check").to_owned()
+        shown[0].entry.edit_at("metrics") { mut m =>
+            m.set("is_valid", match text_at(layer, "status") {
+                "pass" => .Bool(true)
+                "fail" => .Bool(false)
+                _ => json.Json.Null
+            })
+            if layer.at("errors").truthy() { m.set("validity_errors", layer.at("errors").to_owned()) } else { let _ = m.remove("validity_errors") }
+        }
+    }
+    let checks = expectations(mut shown, validation, staging)?
+    validation = geom_validation.guidance.with_structure_checks(validation, checks)
+    validation.set("step_round_trip", round_trip.clone())
+    if !seq.is(round_trip.at("matches").bool(), true) { warnings.push(round_trip.at("message").to_owned()) }
+    let loaded_files: Vec<str> = [versioning.py_str(f) for f in result.at("loaded_files").items()]
+    if seq.is(validation.at("is_valid").bool(), false) && !loaded_files.is_empty() {
+        let sub = std.sys.Clock.now()
+        validation = match geom_build.annotate_input_provenance(validation, loaded_files, profile, .Some(paths.cwd())) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+        cmd_run.track.mark(shared, "input_validation_ms", cmd_run.track.milliseconds(sub))
+    }
+    cmd_run.track.finish(shared, "export_step", started)?
+    geom_build.apply_validation(mut metrics, validation)
+    if geom_build.validation_warning(validation) is .Some(w) { warnings.push(.Str(w)) }
+    if geom_build.reliability_warning(metrics) is .Some(w) { warnings.push(.Str(w.clone())) }
+    let parts = entries(shown)
+    let groups = json.Json.Arr(groups)
+    if geom_build.invalid_geometry_payload("run", metrics, .Some(validation)) is .Some(invalid) {
+        invalid.set("runtime_source", .Str(runtime_source.clone()))
+        if dry_run {
+            invalid.set("runtime", .Str(runtime.clone()))
+            invalid.set("output_type", .Str(output_type.clone()))
+            if parts.truthy() { invalid.set("parts", parts) }
+            if groups.truthy() { invalid.set("groups", groups) }
+            if !warnings.is_empty() { invalid.set("warnings", .Arr(warnings)) }
+            cmd_run.track.close(shared, mut invalid, run.total)
+            fail respond(invalid, 1)
+        }
+        cmd_run.track.close(shared, mut invalid, run.total)
+        let reservation = reserve(run, shared, label, "_invalid")?
+        copy_source(run, script_path, paths.join(reservation.path, "script.py"))?
+        let meta = invalid.clone()
+        meta.set("version_recorded", .Bool(true))
+        meta.set("version", .Int(reservation.number))
+        meta.set("label", .Str(label.clone()))
+        meta.set("runtime", .Str(runtime.clone()))
+        meta.set("output_type", .Str(output_type.clone()))
+        meta.set("created", .Str(clock.utc_iso()))
+        meta.set("script", .Str("${reservation.dir_name}/script.py"))
+        if parts.truthy() { meta.set("parts", parts.clone()) }
+        if groups.truthy() { meta.set("groups", groups.clone()) }
+        if !warnings.is_empty() { meta.set("warnings", .Arr(warnings.clone())) }
+        if run.change is .Some(change) {
+            change.prepare(mut meta, .None) catch { e => fail cmd_run.Fail.from_error(e) }
+        }
+        commit(run, reservation, mut meta, manifest_entry(reservation, label, "invalid_geometry"), false) catch { e => fail cmd_run.Fail.from_error(e) }
+        invalid.set("version_recorded", .Bool(true))
+        invalid.set("version", .Int(reservation.number))
+        invalid.set("label", .Str(label.clone()))
+        invalid.set("runtime", .Str(runtime.clone()))
+        invalid.set("output_type", .Str(output_type.clone()))
+        invalid.set("path", .Str("${reservation.dir_name}/"))
+        if parts.truthy() { invalid.set("parts", parts) }
+        if groups.truthy() { invalid.set("groups", groups) }
+        if !warnings.is_empty() { invalid.set("warnings", .Arr(warnings)) }
+        fail respond(invalid, 1)
+    }
+    let readiness = match geom_build.file_delivery_readiness(validation, staged_step.clone()) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+    let checked = json.obj([
+        ("command", .Str("run")),
+        ("status", .Str("success")),
+        ("metrics", metrics.clone()),
+        ("validation", validation.clone()),
+        ("validation_profile", .Str(profile.clone())),
+        ("delivery_readiness", readiness.clone()),
+    ])
+    if parts.truthy() { checked.set("parts", parts.clone()) }
+    if groups.truthy() { checked.set("groups", groups.clone()) }
+    if params.truthy() { checked.set("params", params.clone()) }
+    if run.change is .Some(change) {
+        if ((change.assess(mut checked, staged_step) catch { e => fail cmd_run.Fail.from_error(e) }) is .Some(blocked)) {
+            let status: i32 = if text_at(blocked, "status") == "staged" { 0 } else { 1 }
+            fail respond(blocked, status)
+        }
+    }
+    if dry_run {
+        let out = json.obj([
+            ("command", .Str("run")),
+            ("status", .Str("success")),
+            ("runtime", .Str(runtime.clone())),
+            ("output_type", .Str(output_type.clone())),
+            ("metrics", metrics),
+            ("validation", validation),
+            ("validation_profile", .Str(profile.clone())),
+        ])
+        if parts.truthy() { out.set("parts", parts) }
+        if groups.truthy() { out.set("groups", groups) }
+        if !warnings.is_empty() { out.set("warnings", .Arr(warnings)) }
+        cmd_run.track.close(shared, mut out, run.total)
+        return out
+    }
+    let reservation = reserve(run, shared, label, "")?
+    let version = reservation.number
+    let dir = reservation.dir_name.clone()
+    let folder = reservation.path.clone()
+    copy_source(run, script_path, paths.join(folder, "script.py"))?
+    run.heartbeat("exporting STEP…")
+    move_file(staged_step, paths.join(folder, "output.step"))?
+    cmd_run.track.with_tracker(shared, { mut tracker => tracker.complete("export_step") })
+    // The core boundary: the STEP and its metadata are committed before any picture is made.
+    let previous = build_core.find_prev_success(versions_).cloned()
+    let previous_dir: Option<str> = match previous {
+        .Some(p) => .Some(run.call.layout.version_dir(p) catch { e => fail cmd_run.Fail.from_fault(e) })
+        .None => .None
+    }
+    let previous_step: Option<str> = if previous_dir is .Some(d) { .Some(paths.join(d, "output.step")) } else { .None }
+    let comparison = auto_diff && (if previous_step is .Some(p) { files.exists(p) } else { false })
+    let fast = !preview && !auto_diff && !open_view
+    let created = clock.utc_iso()
+    let artifacts = json.obj([
+        ("geometry_manifest", build_core.artifact_state(true, "")),
+        ("mesh_exports", build_core.artifact_state(export.is_some(), "No optional mesh exports requested.")),
+        ("renders", build_core.artifact_state(render_spec.is_some(), "No explicit renders requested.")),
+        ("preview", build_core.artifact_state(preview, "Preview disabled with --no-preview.")),
+        (
+            "parts_preview",
+            build_core.artifact_state(preview && !shown.is_empty(), "No per-part preview work requested."),
+        ),
+        (
+            "viewer_glb",
+            build_core.artifact_state(!fast, "Viewer artifacts disabled on the core-only fast path."),
+        ),
+        (
+            "diff",
+            build_core.artifact_state(
+                comparison,
+                if !auto_diff { "Automatic comparison disabled with --no-diff." } else { "No previous successful STEP to compare." },
+            ),
+        ),
+        (
+            "viewer",
+            build_core.artifact_state(!fast, "Viewer artifacts disabled on the core-only fast path."),
+        ),
+        ("browser", build_core.artifact_state(open_view, "Browser launch disabled with --no-view.")),
+    ])
+    let inspect = !legacy_inspection(run)
+    if !inspect { let _ = artifacts.remove("geometry_manifest") }
+    let step_name = "${dir}/output.step"
+    let (completed, phase_timings) = cmd_run.track.with_tracker(shared, { mut tracker => (tracker.completed_phases(), tracker.shown_timings()) })
+    let meta = json.obj([
+        ("command", .Str("run")),
+        ("status", .Str("success")),
+        ("core", json.obj([("status", .Str("success")), ("committed_at", .Str(created.clone()))])),
+        ("version", .Int(version)),
+        ("label", .Str(label.clone())),
+        ("runtime", .Str(runtime.clone())),
+        ("runtime_source", .Str(runtime_source.clone())),
+        ("output_type", .Str(output_type.clone())),
+        ("created", .Str(created.clone())),
+        ("script", .Str("${dir}/script.py")),
+        ("outputs", json.obj([("step", .Str(step_name.clone())), ("script", .Str("${dir}/script.py"))])),
+        ("metrics", metrics.clone()),
+        ("validation", validation.clone()),
+        ("validation_profile", .Str(profile.clone())),
+        ("delivery_readiness", readiness.clone()),
+        ("artifacts", artifacts),
+        ("completed_phases", completed),
+        ("phase_timings", phase_timings),
+    ])
+    if parts.truthy() { meta.set("parts", parts.clone()) }
+    if !readiness.at("ready").truthy() { meta.set("message", .Str(geom_build.readiness_message(readiness))) }
+    if groups.truthy() { meta.set("groups", groups.clone()) }
+    if params.truthy() { meta.set("params", params.clone()) }
+    if !warnings.is_empty() { meta.set("warnings", .Arr(warnings.clone())) }
+    if comparison {
+        meta.set("comparison_phases", .Obj([(p.clone(), json.obj([("status", .Str("pending"))])) for p in compare.PHASES]))
+    }
+    if run.change is .Some(change) {
+        change.prepare(mut meta, .Some(paths.join(folder, "output.step"))) catch { e => fail cmd_run.Fail.from_error(e) }
+    }
+    if (try commit(run, reservation, mut meta, manifest_entry(reservation, label, "success"), true)) is .Err(e) {
+        if e.reason != "promotion_refused" { fail cmd_run.Fail.from_error(e) }
+        let _ = try files.remove_all(folder)
+        let payload = changes_core.promotion.refused_payload("run", e)
+        payload.set("label", .Str(label.clone()))
+        fail respond(payload, 1)
+    }
+    cmd_run.track.with_tracker(shared, { mut tracker => 
+        tracker.lifecycle = build_core.Lifecycle.new(paths.join(folder, "meta.json"), meta.clone())
+        tracker.committed = true
+    })
+    let step_path = paths.join(folder, "output.step")
+    if inspect {
+        // IDs come from the delivered STEP. A failure here can't undo the version.
+        run.heartbeat("indexing saved geometry IDs…")
+        started = cmd_run.track.start(shared, "geometry_manifest")
+        let digest = (try files.read(paths.join(folder, "script.py")))
+        let found: Result<json.Json, str> = match digest { .Ok(saved) => geom_manifest.create_manifest(step_path, version, json.obj([
+            ("kind", .Str("script")),
+            ("filename", .Str(name.clone())),
+            ("sha256", .Str(versioning.sha256_hex(saved))),
+            ("runtime", .Str(runtime.clone())),
+            ("assembly_metadata", .Str("derived_normalized_geometry")),
+        ])), .Err(e) => .Err(files.reason(e)) }
+        let shown_step = run.call.layout.response_path(step_path)
+        cmd_run.track.edit<versioning.Error>(shared, { mut life =>
+            match found {
+                .Ok(data) => {
+                    life.meta.edit_at("outputs") { mut outputs => outputs.set("geometry_manifest", json.Json.Str("${dir}/geometry_manifest.json")) }
+                    life.meta.set("geometry_manifest", geom_manifest.summary(shown_step, data))
+                    life.set_artifact("geometry_manifest", "success", .None)?
+                }
+                .Err(e) => {
+                    life.set_artifact("geometry_manifest", "failed", .Some(e))?
+                    warnings.push(.Str("Typed-ID inventory unavailable; the saved STEP/script remain usable. Use inspect --ids or import the saved STEP as a new baseline. ${e}"))
+                    life.meta.set("warnings", json.Json.Arr(warnings.clone()))
+                    life.persist()?
+                }
+            }
+        }) catch { e => fail cmd_run.Fail.from_error(e) }
+        cmd_run.track.finish(shared, "geometry_manifest", started)?
+    }
+    // Python writes the STL first and draws from the same triangles afterwards. Checking the source meshed our
+    // shapes, so take them again, with the STL's triangles.
+    let whole = whole
+    if files.exists(staged_stl) {
+        let again = match kernel.call("load_parts", json.obj([("path", .Str(staged_shapes.clone()))])) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+        let fresh: Vec<geom_base.Shape> = [geom_base.Shape { at0: found } for s in again.at("shapes").items() if s.int() is .Some(found)]
+        if fresh.len() > shown.len() {
+            whole = fresh[0]
+            let single = shown.len() == 1
+            let right = seq.after_n(fresh, 1).to_vec()
+            for i in 0..std.num.min(shown.len(), right.len()) { shown[i].shape = if single { whole } else { right[i] } }
+        }
+    }
+    let exports = json.Json.Obj([])
+    let mesh_validation = json.Json.Obj([])
+    if export.is_some() {
+        run.heartbeat("exporting requested mesh formats…")
+        started = cmd_run.track.start(shared, "export_mesh")
+        for format in formats {
+            let target = paths.join(folder, "output.${format}")
+            match format {
+                "stl" => if files.exists(staged_stl) { move_file(staged_stl, target)? }
+                "glb" => match geom_export.glb(whole, target.clone(), geom_export.LINEAR_DEFLECTION, glb_parts(shown)) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+                _ => match geom_export.obj(whole, target.clone(), geom_export.LINEAR_DEFLECTION) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+            }
+            exports.set(format, .Str("${dir}/output.${format}"))
+            let report = geom_export.written.validate_written_mesh(target.clone(), .None)
+            let one = json.obj([(format.clone(), report.clone())])
+            mesh_validation.set(format, report)
+            for item in move geom_export.mesh_warnings(one) { warnings.push(json.Json.Str(item)) }
+            cmd_run.track.edit<versioning.Error>(shared, { mut life =>
+                life.meta.edit_at("outputs") { mut outputs => outputs.update(exports.clone()) }
+                life.meta.set("mesh_validation", mesh_validation.clone())
+                if !warnings.is_empty() { life.meta.set("warnings", json.Json.Arr(warnings.clone())) }
+                life.persist()?
+            }) catch { e => fail cmd_run.Fail.from_error(e) }
+        }
+        cmd_run.track.finish(shared, "export_mesh", started)?
+    }
+    let renders = json.Json.Obj([])
+    if render_spec.is_some() {
+        run.heartbeat("rendering requested views…")
+        started = cmd_run.track.start(shared, "render_views")
+        std.sys.Fs.make_dir_all(paths.join(folder, "renders")) catch { e => fail cmd_run.Fail.from_error(versioning.Error.os(e, paths.join(folder, "renders"))) }
+        let scene = match render.scene.Scene.open(whole.at0, render_parts(shown), render.scene.Settings.new(800, 600)) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+        defer scene.close()
+        for shown in views {
+            let title = match shown { .Named(n) => n.clone(), .Angle(a, e) => "${a.to_i64()}_${e.to_i64()}" }
+            match scene.look(shown, render.scene.Camera.fitted()) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+            match scene.save(paths.join(paths.join(folder, "renders"), "${title}.png")) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+            renders.set(title, .Str("${dir}/renders/${title}.png"))
+        }
+        cmd_run.track.finish(shared, "render_views", started, [("renders", renders.clone())])?
+    }
+    // With a comparison to draw, a forked copy draws the previews at the same time. It only writes picture files,
+    // and the comparison meshes the current shapes itself, so the later mesh exports see the same triangles.
+    let preview_name: Option<str> = .None
+    let drawing: Option<(Pictures, cmd_run.beside.Beside)> = .None
+    if preview {
+        let ids: Vec<str> = [text_at(p.entry, "id").to_owned() for p in shown]
+        run.heartbeat("rendering preview (4-view composite)…")
+        if !ids.is_empty() {
+            run.heartbeat("rendering per-part previews (${ids.len()} part${if ids.len() != 1 { "s" } else { "" }})…")
+        }
+        let pictures = Pictures { whole, rows: render_parts(shown), ids, folder: folder.clone() }
+        let before = cmd_run.track.with_tracker(shared, { mut tracker => tracker.completed.len() })
+        let beside: Option<cmd_run.beside.Beside> = if comparison { cmd_run.beside.Beside.start(pictures, staged_shapes, staging) } else { .None }
+        preview_name = .Some("${dir}/preview.png")
+        match move beside {
+            .Some(beside) => {
+                cmd_run.track.with_tracker(shared, { mut tracker =>
+                    tracker.drawing = .Some(cmd_run.track.Drawing { times: beside.times.clone(), at: before, dir: dir.clone(), ids: pictures.ids.clone() })
+                })
+                drawing = .Some((pictures, beside))
+            }
+            .None => draw_here(shared, pictures, mut shown, dir)?
+        }
+    }
+    let parts = entries(shown)
+    let viewer_glb = paths.join(folder, "output.glb")
+    let glb_name = "${dir}/output.glb"
+    if !fast {
+        if !files.exists(viewer_glb) {
+            run.heartbeat("exporting viewer GLB…")
+            started = cmd_run.track.start(shared, "export_viewer_glb")
+            match geom_export.glb(whole, viewer_glb.clone(), geom_export.LINEAR_DEFLECTION, glb_parts(shown)) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+            cmd_run.track.finish(shared, "export_viewer_glb", started, [("viewer_glb", .Str(glb_name.clone()))])?
+        } else {
+            cmd_run.track.edit<versioning.Error>(shared, { mut life =>
+                life.meta.set("viewer_glb", json.Json.Str(glb_name.clone()))
+                life.set_artifact("viewer_glb", "success", .None)?
+            }) catch { e => fail cmd_run.Fail.from_error(e) }
+        }
+    }
+    let previous_label = if previous is .Some(p) { text_at(p, "label").to_owned() } else { "" }
+    let previous_parts: Vec<json.Json> = []
+    let part_changes: Option<json.Json> = .None
+    let diff = json.Json.Null
+    let recorder: Option<compare.Recorder> = .None
+    if comparison {
+        let step = previous_step.clone() ?? ""
+        let entries_now = json.Json.Null
+        cmd_run.track.with_tracker(shared, { mut tracker => entries_now = tracker.lifecycle.meta.at("comparison_phases").to_owned() })
+        let record = compare.Recorder.new(entries_now)
+        run.heartbeat("loading prior comparison source…")
+        let prior = Prior { shape: .None, render: .None }
+        let notes: Vec<str> = []
+        let current_parts = render_parts(shown)
+        provide { Observed(shared) } {
+            let phase = record.start("source_loading")
+            match load_prior(mut prior, previous_dir ?? "", mut previous_parts, mut part_changes, parts, previous_label, step, mut warnings) {
+                .Ok(_) => record.finish(phase, "success", "")
+                .Err(e) => {
+                    record.finish(phase, "failed", e)
+                    warnings.push(.Str("Could not load the prior comparison source: ${e}"))
+                }
+            }
+            diff = compare.automatic(compare.Automatic {
+                previous: prior.shape,
+                current: whole,
+                previous_parts: prior.render ?? [],
+                current_parts,
+                previous_label,
+                label,
+                version_dir: folder,
+                dir_name: dir,
+                imported: false,
+                progress_since: .Some(run.total),
+            }, mut record, mut notes)
+        }
+        for note in move notes { warnings.push(.Str(note)) }
+        cmd_run.track.edit<versioning.Error>(shared, { mut life =>
+            life.meta.set("comparison_phases", record.entries.clone())
+            if diff.truthy() && compare.useful(diff) {
+                life.meta.set("diff", diff.clone())
+                life.set_artifact("diff", "success", .None)?
+            } else {
+                life.set_artifact("diff", "unavailable", .Some("Comparison artifacts could not be generated."))?
+            }
+        }) catch { e => fail cmd_run.Fail.from_error(e) }
+        recorder = .Some(record)
+    }
+    if drawing.take() is .Some((pictures, beside)) {
+        let drawn = beside.join()
+        let noted = cmd_run.track.attempt<bool, versioning.Error>(shared, { mut tracker =>
+            if drawn { let _ = tracker.settle_previews()? }
+            tracker.drawing.take().is_none()
+        }) catch { e => fail cmd_run.Fail.from_error(e) }
+        if drawn && noted {
+            for part in mut shown {
+                let id = text_at(part.entry, "id").to_owned()
+                part.entry.set("preview", .Str("${dir}/parts/${id}.png"))
+            }
+        } else {
+            // The other process failed or hung: draw here, so that a failure is reported as it is without one.
+            draw_here(shared, pictures, mut shown, dir)?
+        }
+    }
+    let parts = entries(shown)
+    // The prior GLB for the viewer's comparison modes, made now if that version has none.
+    let previous_glb: Option<str> = .None
+    if auto_diff {
+        if previous_dir is .Some(prior) {
+            let candidate = paths.join(prior, "output.glb")
+            if files.exists(candidate) { previous_glb = .Some(candidate) } else if files.exists(paths.join(prior, "output.step")) {
+                let made: Result<(), str> = match geom_step.load(paths.join(prior, "output.step").clone(), .None) { .Ok(shape) => geom_export.glb(shape, candidate.clone(), geom_export.LINEAR_DEFLECTION, []), .Err(e) => .Err(e) }
+                if made.is_ok() { previous_glb = .Some(candidate) }
+            }
+        }
+    }
+    let home = viewer.live.Home.for_layout(run.call.layout) catch { e => fail cmd_run.Fail.from_fault(e) }
+    let root = run.call.layout.build_root.clone()
+    let this_model = json.obj([("version", .Int(version)), ("label", .Str(label.clone()))])
+    let models = json.obj([("a", this_model.clone())])
+    if previous_glb.is_some() && previous is .Some(p) {
+        models = json.obj([("a", json.obj([("version", p.at("version").to_owned()), ("label", p.at("label").to_owned())])), ("b", this_model)])
+    }
+    let asked = viewer.canonical.Context.empty()
+    asked.root = .Some(root.clone())
+    asked.label = .Some(.Str(label.clone()))
+    asked.kind = "version"
+    asked.version = .Some(.Int(version))
+    asked.models = .Some(models)
+    asked.ensure_live_url = open_view && !fast
+    let context = match viewer.canonical.build_viewer_context(home, asked) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+    cmd_run.track.with_tracker(shared, { mut tracker => tracker.lifecycle.meta.set("viewer_context", context.clone()) })
+    let viewer_name: Option<str> = .None
+    if !fast {
+        run.heartbeat("writing viewer.html…")
+        let both = previous_glb.is_some()
+        let page = viewer.render.Page.empty()
+        page.glb_a = .Some(previous_glb.clone() ?? viewer_glb.clone())
+        page.glb_b = if both { .Some(viewer_glb.clone()) } else { .None }
+        page.label_a = .Some(if both { previous_label.clone() } else { label.clone() })
+        page.label_b = .Some(if both { label.clone() } else { "" })
+        page.default_mode = if both { "side-by-side" } else { "single-a" }
+        page.preview_png = if preview_name.is_some() { .Some(paths.join(folder, "preview.png")) } else { .None }
+        page.diff_side_png = if diff.has("side_by_side") { .Some(paths.join(folder, "diff_side.png")) } else { .None }
+        page.diff_overlay_png = if diff.has("overlay") { .Some(paths.join(folder, "diff_overlay.png")) } else { .None }
+        page.diff_volume_png = if diff.has("volume_png") { .Some(paths.join(folder, "diff_volume.png")) } else { .None }
+        page.parts = parts.items().to_vec()
+        page.parts_model = if both { "b" } else { "a" }
+        page.part_changes = part_changes.clone()
+        page.groups = groups.items().to_vec()
+        page.viewer_context = .Some(context.clone())
+        page.previous_parts = previous_parts.clone()
+        let target = paths.join(folder, "viewer.html")
+        let written: Result<(), str> = .Ok(())
+        match recorder.take() {
+            .Some(record) => {
+                provide { Observed(shared) } {
+                    let phase = record.start("viewer_generation")
+                    written = viewer.render.render_unified(target, page)
+                    match written {
+                        .Ok(_) => record.finish(phase, "success", "")
+                        .Err(e) => record.finish(phase, "failed", e)
+                    }
+                }
+                recorder = .Some(record)
+            }
+            .None => {
+                started = cmd_run.track.start(shared, "viewer_generation")
+                written = viewer.render.render_unified(target, page)
+                if written.is_ok() { cmd_run.track.finish(shared, "viewer_generation", started)? }
+            }
+        }
+        if written is .Err(e) { fail cmd_run.Fail.from_string(e.clone()) }
+        viewer_name = .Some("${dir}/viewer.html")
+        cmd_run.track.edit<versioning.Error>(shared, { mut life =>
+            life.meta.set("viewer", json.of(viewer_name.clone()))
+            life.meta.set("viewer_glb", json.Json.Str(glb_name.clone()))
+            life.set_artifact("viewer", "success", .None)?
+        }) catch { e => fail cmd_run.Fail.from_error(e) }
+    }
+    let started_ns = clock.now_ns() - (std.sys.Clock.now() - run.total).to_i64()
+    let project_viewer: Option<json.Json> = .None
+    let opened = false
+    cmd_run.track.edit<versioning.Error>(shared, { mut life =>
+        let answer = build_core.open_viewer(mut life, home, root, folder, viewer_name.is_some(), open_view, .Some(started_ns))?
+        project_viewer = answer.0
+        opened = answer.1
+    }) catch { e => fail cmd_run.Fail.from_error(e) }
+    let (completed, timings_now) = cmd_run.track.with_tracker(shared, { mut tracker => (tracker.completed_phases(), tracker.shown_timings()) })
+    let saved = json.Json.Null
+    cmd_run.track.edit<versioning.Error>(shared, { mut life =>
+    if parts.truthy() { life.meta.set("parts", parts.clone()) }
+    if groups.truthy() { life.meta.set("groups", groups.clone()) }
+    if params.truthy() { life.meta.set("params", params.clone()) }
+    if !warnings.is_empty() { life.meta.set("warnings", json.Json.Arr(warnings.clone())) }
+    if preview_name is .Some(p) { life.meta.set("preview", json.Json.Str(p.clone())) }
+    if diff.truthy() { life.meta.set("diff", diff.clone()) }
+    if viewer_name is .Some(v) {
+        life.meta.set("viewer", json.Json.Str(v.clone()))
+        life.meta.set("viewer_glb", json.Json.Str(glb_name.clone()))
+    }
+    if renders.truthy() { life.meta.set("renders", renders.clone()) }
+    life.meta.set("completed_phases", completed.clone())
+    life.meta.set("phase_timings", timings_now.clone())
+    life.finish_pending("Optional artifact was not needed.")?
+    saved = life.meta.clone()
+    }) catch { e => fail cmd_run.Fail.from_error(e) }
+    let outputs = json.obj([("step", .Str(step_name.clone())), ("script", .Str("${dir}/script.py"))])
+    if saved.at("outputs").get("geometry_manifest") is .Some(m) { outputs.set("geometry_manifest", m.to_owned()) }
+    outputs.update(exports)
+    let out = json.obj([
+        ("command", .Str("run")),
+        ("status", .Str("success")),
+        ("core", saved.at("core").to_owned()),
+        ("artifacts", saved.at("artifacts").to_owned()),
+        ("runtime", .Str(runtime.clone())),
+        ("output_type", .Str(output_type.clone())),
+        ("version", .Int(version)),
+        ("label", .Str(label.clone())),
+        ("outputs", outputs),
+    ])
+    if saved.get("geometry_manifest") is .Some(manifest) {
+        out.set("geometry_manifest", manifest.to_owned())
+        let argument = shlex.quote(run.call.layout.response_path(step_path))
+        out.set("next_actions", json.arr([json.Json.Str("agentcad inspect ${argument} --report"), manifest.at("lookup_example").to_owned()]))
+    }
+    out.set("metrics", metrics)
+    out.set("validation", validation)
+    out.set("validation_profile", .Str(profile.clone()))
+    out.set("delivery_readiness", saved.at("delivery_readiness").to_owned())
+    for field in ["geometry_readiness", "intent_validation"] { if saved.get(field) is .Some(v) { out.set(field, v.to_owned()) } }
+    if mesh_validation.truthy() { out.set("mesh_validation", mesh_validation) }
+    if parts.truthy() { out.set("parts", parts.clone()) }
+    if groups.truthy() { out.set("groups", groups) }
+    if params.truthy() { out.set("params", params) }
+    if !warnings.is_empty() { out.set("warnings", .Arr(warnings)) }
+    if recorder is .Some(record) { out.set("comparison_phases", record.entries.clone()) }
+    if preview_name is .Some(p) { out.set("preview", .Str(p.clone())) }
+    if diff.truthy() { out.set("diff", diff.clone()) }
+    if viewer_name is .Some(v) {
+        out.set("viewer", .Str(v.clone()))
+        out.set("viewer_glb", .Str(glb_name.clone()))
+        out.set("viewer_opened", .Bool(opened))
+    }
+    if renders.truthy() { out.set("renders", renders) }
+    if viewer_name is .Some(v) {
+        let hint = if previous_glb.is_some() {
+            "Review ${v} in the browser — A is the previous run, B is this run, with side-by-side and overlay ready."
+        } else { "Review ${v} in the browser." }
+        if project_viewer is .Some(row) && row.get("url") is .Some(url) && url.truthy() {
+            hint = "Live project: ${versioning.py_str(url)} — updates automatically. Version snapshot: ${hint}"
+        }
+        out.set("hint", .Str(hint))
+    }
+    if project_viewer is .Some(viewer_row) {
+        let has_parts = parts.truthy() || (if part_changes is .Some(c) { c.truthy() } else { false })
+        out.set("project_viewer", viewer_row.clone())
+        out.set("viewer_capabilities", viewer.canonical.viewer_capabilities(
+            viewer_row,
+            previous_glb.is_some(),
+            has_parts,
+            preview_name.is_some() || diff.truthy(),
+            false,
+        ))
+        out.set("context", viewer.canonical.viewer_handoff_context(
+            run.call.layout,
+            .Int(version),
+            .None,
+            .Str(label.clone()),
+            .None,
+            [],
+        ))
+    }
+    cmd_run.track.close(shared, mut out, run.total)
+    out
+}
+
+/// What the previews are drawn from.
+pub struct Pictures {
+    whole: geom_base.Shape,
+    rows: Vec<render.scene.Part>,
+    ids: Vec<str>,
+    folder: str,
+}
+
+pub fn Pictures.composite(pictures: Pictures) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.compose.render_composite_4view(
+        pictures.whole.at0,
+        paths.join(pictures.folder, "preview.png"),
+        512,
+        pictures.rows,
+        true,
+    )
+}
+
+pub fn Pictures.each(pictures: Pictures) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let parts_dir = paths.join(pictures.folder, "parts")
+    match (try std.sys.Fs.make_dir_all(parts_dir)) { .Ok(v) => v, .Err(e) => return .Err("OSError: ${files.reason(e)}") }
+    for i in 0..std.num.min(pictures.ids.len(), pictures.rows.len()) {
+        render.scene.render_part_previews([(pictures.ids[i].clone(), pictures.rows[i].clone())], parts_dir)?
+    }
+    .Ok(())
+}
+
+/// The previews drawn by this process, one phase after the other.
+priv fn draw_here(shared: std.sync.Mutex<cmd_run.track.Tracker>, pictures: Pictures, mut shown: Vec<Shown>, dir: str) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { cmd_run.Fail } {
+    let started = cmd_run.track.start(shared, "preview")
+    match pictures.composite() { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+    cmd_run.track.finish(shared, "preview", started, [("preview", .Str("${dir}/preview.png"))])?
+    if pictures.ids.is_empty() { return }
+    started = cmd_run.track.start(shared, "parts_preview")
+    match pictures.each() { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) }
+    for part in mut shown {
+        let id = text_at(part.entry, "id").to_owned()
+        part.entry.set("preview", .Str("${dir}/parts/${id}.png"))
+    }
+    cmd_run.track.finish(shared, "parts_preview", started, [("parts", entries(shown))])?
+}
+
+/// Keeps a retried key in the mode that it was first run in (`guard_retry`).
+priv fn legacy_inspection(run: cmd_run.Run) -> bool {
+    if run.request is .Some(r) { seq.is(r.semantic.at("experimental_inspect").bool(), false) } else { false }
+}
+
+priv fn move_file(from: str, to: str) needs { std.sys.Fs } fails { cmd_run.Fail } {
+    if (try std.sys.Fs.rename(from, to)).is_ok() { return }
+    let _ = files.copy(from, to) catch { e => fail cmd_run.Fail.from_error(versioning.Error.os(e, from)) }
+    let _ = try std.sys.Fs.remove(from)
+}
+
+/// `_bounded_script_output`: the last 4000 characters of what the script printed.
+priv fn bounded_output(text_: str) -> str {
+    let chars = text.scalars(text_)
+    if chars.len() <= 4000 { return text.copy(text_) }
+    let tail = chars[chars.len() - 4000..]
+    if (seq.position(tail, { c => c == '\n' }) is .Some(newline)) { if newline + 1 < tail.len() { tail = tail[newline + 1..] } }
+    let kept = {
+        let out = ""
+        for item in tail { out.push_scalar(item) }
+        out
+    }
+    "[${chars.len() - tail.len()} earlier characters omitted]\n${kept}"
+}
+
+/// The version before this one, as far as it could be loaded.
+priv struct Prior {
+    shape: Option<geom_base.Shape>,
+    render: Option<Vec<render.scene.Part>>,
+}
+
+priv fn load_prior(mut prior: Prior, folder: str, mut previous_parts: Vec<json.Json>, mut part_changes: Option<json.Json>, parts: json.Json, previous_label: str, step: str, mut warnings: Vec<json.Json>) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let saved = project.read_json(paths.join(folder, "meta.json")).unwrap_or(json.Json.Null)
+    previous_parts = saved.at("parts").items().to_vec()
+    if !seq.all(previous_parts, { p => p.is_obj() }) { previous_parts = [] }
+    part_changes = .Some(viewer.render.part_change_summary(previous_parts, parts.items(), previous_label))
+    let shape = geom_step.load(text.copy(step), .None)?
+    prior.shape = .Some(shape)
+    if seq.any(previous_parts, { p => !p.at("color").is_null() }) {
+        match render.parts.saved_render_parts(shape.at0, .Arr(previous_parts.clone())) {
+            .Ok(found) => { prior.render = found }
+            .Err(e) => warnings.push(.Str("Could not restore previous part colors: ${e}"))
+        }
+        if prior.render.is_none() {
+            warnings.push(.Str("Previous part colors were not restored: saved measurements did not unambiguously cover the reloaded STEP. The complete previous model is shown without per-part colors."))
+        }
+    }
+    .Ok(())
+}
+
+priv fn remove_folder(path: str) needs { std.sys.Fs } { let _ = try files.remove_all(path) }
+
+/// Keeps the tracker and `meta.json` in step with the comparison's phases.
+priv layer Observed(shared: view std.sync.Mutex<cmd_run.track.Tracker>): compare.Watch needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn changed(name: str, ended: bool, entries: json.Json) {
+        cmd_run.track.with_tracker(shared, { mut tracker => observe(mut tracker, name, ended, entries) })
+    }
+}
+
+priv fn observe(mut tracker: cmd_run.track.Tracker, name: str, ended: bool, entries: json.Json) needs { host.C, std.sys.Clock, std.sys.Fs } {
+    let _ = try tracker.settle_previews()
+    if !ended {
+        let _ = tracker.start(name)
+        return
+    }
+    let entry = entries.get(name) ?? entries
+    if entry.get("duration_ms") is .Some(duration) {
+        tracker.mark("${name}_ms", duration.to_owned())
+        if text_at(entry, "status") != "failed" { tracker.complete(name) }
+    }
+    let completed = tracker.completed_phases()
+    let timings = tracker.shown_timings()
+    if !tracker.committed { return }
+    tracker.lifecycle.meta.set("completed_phases", completed)
+    tracker.lifecycle.meta.set("phase_timings", timings)
+    tracker.lifecycle.meta.edit_at("comparison_phases") { mut phases => phases.set(name, entry.to_owned()) }
+    let _ = try tracker.lifecycle.persist()
+}
+
+/// The structure of a part as a reader of its STEP file sees it.
+priv fn written_structure(shape: geom_base.Shape, path: str) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    geom_step.write_step(shape, path)?
+    structure_of(geom_step.load(path, .None)?)
+}

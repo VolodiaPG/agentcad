@@ -1,0 +1,99 @@
+// What `run` and `import` share after a build (core_build.py, part_overlap.py, commands/run.py).
+//
+// Elsewhere already: validated metrics, delivery readiness, input provenance and the warnings are in `geom_build`;
+// registering a version is `changes_core::promotion::commit_version`, with `requests::mark_core` before it; the
+// automatic comparison is `compare::automatic`; the part changes are `viewer::render::part_change_summary`.
+namespace build_core
+
+/// `_find_prev_success`: the latest successful version, the baseline of the automatic comparison.
+pub fn find_prev_success(versions_: [json.Json]) -> Option<view json.Json> {
+    {
+        let found: Option<view json.Json> = .None
+        for back in 0..versions_.len() {
+            if text.is(versions_[versions_.len() - 1 - back].str_at("status"), "success") {
+                found = .Some(versions_[versions_.len() - 1 - back])
+                break
+            }
+        }
+        found
+    }
+}
+
+pub fn artifact_state(enabled: bool, skipped_message: str) -> json.Json {
+    if enabled { json.obj([("status", .Str("pending"))]) } else { json.obj([("status", .Str("skipped")), ("message", .Str(text.copy(skipped_message)))]) }
+}
+
+/// `ArtifactLifecycle`: keeps `meta.json` up to date without changing the success of the build.
+pub struct Lifecycle {
+    meta_path: str,
+    meta: json.Json,
+}
+
+pub fn Lifecycle.new(move meta_path: str, move meta: json.Json) -> Lifecycle { Lifecycle { meta_path, meta } }
+
+/// `intent_validation.persist_metadata`: does not overwrite a check that another process saved.
+pub fn Lifecycle.persist(mut lifecycle: Lifecycle) needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let step = paths.beside(lifecycle.meta_path, "output.step")
+    let root = ((if paths.parent(lifecycle.meta_path) is .Some(p) { paths.parent(p) } else { Option<view str>.None }) ?? "").clone()
+    let lock = paths.join(root, ".agentcad/intent-write.lock")
+    let _held = versioning.file_lock(lock, 10_000, 50)?
+    defer host.Lock.release_some(move _held)
+    let checked = (if lifecycle.meta.get("intent_validation") is .Some(v) { v.truthy() } else { false })
+        || !changes_core.intent.read_checks(step).is_empty()
+    if (checked && (if lifecycle.meta.get("delivery_readiness") is .Some(v) { v.truthy() } else { false })) { changes_core.intent.project_intent(mut lifecycle.meta, step)? }
+    versioning.atomic_write_json(lifecycle.meta_path, lifecycle.meta)?
+}
+
+pub fn Lifecycle.status(lifecycle: Lifecycle, name: str) -> Option<view str> { lifecycle.meta.get("artifacts")?.get(name)?.get("status")?.str() }
+
+pub fn Lifecycle.set_artifact(mut lifecycle: Lifecycle, name: str, status: str, message: Option<view str>) needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    if !lifecycle.meta.has("artifacts") { lifecycle.meta.set("artifacts", .Obj([])) }
+    let shown = (message ?? "").to_owned()
+    lifecycle.meta.edit_at("artifacts") { mut artifacts =>
+        if !artifacts.has(name) { artifacts.set(name, .Obj([])) }
+        artifacts.edit_at(name) { mut entry =>
+            entry.set("status", .Str(text.copy(status)))
+            if shown.is_empty() { let _ = entry.remove("message") } else { entry.set("message", .Str(shown.clone())) }
+        }
+    }
+    lifecycle.persist()?
+}
+
+pub fn Lifecycle.finish_pending(mut lifecycle: Lifecycle, message: str) needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    lifecycle.meta.edit_at("artifacts") { mut value =>
+        value.with_entries { mut entries =>
+            for (_, entry) in mut entries {
+                if text.is(entry.str_at("status"), "pending") {
+                    entry.set("status", .Str("skipped"))
+                    entry.set("message", .Str(text.copy(message)))
+                }
+            }
+        }
+    }
+    lifecycle.persist()?
+}
+
+pub fn Lifecycle.add_warning(mut lifecycle: Lifecycle, warning: str) needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let warnings = if lifecycle.meta.get("warnings") is .Some(w) { w.items().to_vec() } else { [] }
+    if (!seq.any(warnings, { w => text.is(w.str(), warning) })) { warnings.push(.Str(text.copy(warning))) }
+    lifecycle.meta.set("warnings", .Arr(warnings))
+    lifecycle.persist()?
+}
+
+/// What the live viewer says about a finished version: hands it over, records the `browser` artifact and returns
+/// (`project_viewer`, `viewer_opened`). `viewer_ok` is false if no viewer.html was written.
+pub fn open_viewer(mut lifecycle: Lifecycle, home: viewer.live.Home, root: str, version_dir: str, viewer_ok: bool, open_view: bool, started_ns: Option<i64>) -> (Option<json.Json>, bool) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { versioning.Error } {
+    let project_viewer: Option<json.Json> = if viewer_ok { viewer.live.handoff(home, root, version_dir, open_view, started_ns) } else { .None }
+    let opened = open_viewer_flag(project_viewer, "opened")
+    if open_view && viewer_ok {
+        if opened || open_viewer_flag(project_viewer, "reused") { lifecycle.set_artifact("browser", "success", .None)? } else {
+            let message = ((if project_viewer is .Some(p) && p.get("message") is .Some(m) { m.str() } else { Option<view str>.None }) ?? "Browser did not open.").to_owned()
+            lifecycle.set_artifact("browser", "unavailable", .Some(message))?
+        }
+    }
+    (project_viewer, opened)
+}
+
+priv fn open_viewer_flag(project_viewer: Option<json.Json>, name: str) -> bool {
+    if project_viewer is .Some(p) && p.get(name) is .Some(v) { v.truthy() } else { false }
+}

@@ -1,0 +1,550 @@
+// geometry_search.py: exact search, immutable pages and bounded delivery.
+namespace geom_search
+
+pub const FLAG: str = "--experimental-geometry-search"
+
+pub const MARKER: str = "experimental_geometry_search"
+
+/// `_action`: the same request as a command line and as an MCP call.
+pub fn action(layout: project.layout.Layout, step: str, move arguments: Vec<(str, json.Json)>) -> json.Json {
+    let build = layout.build_root.clone()
+    let args = json.obj([
+        ("file", .Str(text.copy(step))),
+        ("cwd", .Str(layout.project_root.clone())),
+        ("build_dir", .Str(build.clone())),
+        (MARKER.clone(), .Bool(true)),
+    ])
+    let words: Vec<str> = [s.clone() for s in ["agentcad", "inspect", text.copy(step), FLAG, "--build-dir", build.clone()]]
+    for (key, value) in move arguments {
+        let option = "--${key.replace("_", "-")}"
+        match value {
+            .Bool(b) => if b { words.push(option) }
+            .Str(s) => {
+                words.push(option)
+                words.push(s.clone())
+            }
+            other => {
+                words.push(option)
+                words.push(other.dumps())
+            }
+        }
+        args.set(key, value)
+    }
+    json.obj([("cli", .Str(shlex.join(words))), ("mcp", json.obj([("tool", .Str("inspect")), ("arguments", args)]))])
+}
+
+priv fn cursor_of(snapshot_id: str, offset: i64) -> str {
+    let body = "${snapshot_id}:${offset}"
+    let check = geom_base.sha256(text.bytes(body))
+    "${body}:${check[..16]}"
+}
+
+priv fn parse_cursor(cursor: str) -> (str, i64) fails { inspection.Failure } {
+    let parts: Vec<str> = [item.to_owned() for item in std.text.split_views(cursor, ":")]
+    if std.text.char_count(cursor) > 160 || parts.len() != 3 { fail parse_cursor_bad() }
+    let id = if text.strip_prefix(parts[0], "search_") is .Some(h) { inspection.util.is_hex(h, 64) } else { false }
+    let digits = parts[1].len() <= 10 && !parts[1].is_empty()
+        && seq.all(text.bytes(parts[1]), { b => std.text.is_ascii_digit(b) }) && (parts[1] == "0" || !parts[1].starts_with("0"))
+    if !id || !digits || !inspection.util.is_hex(parts[2], 16) { fail parse_cursor_bad() }
+    let offset = match text.int(parts[1]) { .Some(v) => v, .None => fail parse_cursor_bad() }
+    if cursor_of(parts[0], offset) != cursor { fail parse_cursor_bad() }
+    (parts[0].clone(), offset)
+}
+
+priv fn parse_cursor_bad() -> inspection.Failure { geom_search.query.invalid("Use the returned pagination cursor without modification.") }
+
+priv fn compact(entry: json.Json) -> json.Json {
+    let dropped: [str; 8] = [
+        "coordinate_frame",
+        "units",
+        "bbox",
+        "part_ids",
+        "occurrence_ids",
+        "selector_status",
+        "name",
+        "members",
+    ]
+    let result = json.Json.Obj(
+        [pair.clone() for pair in entry.entries() if !pair.1.is_null() && !seq.any(dropped, { d => d == pair.0 })],
+    )
+    let parts = geom_base.list(entry, "part_ids")
+    if parts.len() > 1 {
+        result.set("part_ids", .Arr([item.clone() for item in seq.first_n(parts, 10)]))
+        if parts.len() > 10 {
+            result.set("parts", json.obj([("returned", .Int(10)), ("total", .Int(parts.len().to_i64())), ("truncated", .Bool(true))]))
+        }
+    }
+    let occurrences = geom_base.list(entry, "occurrence_ids")
+    if entry.some("occurrence_id").is_none() && !occurrences.is_empty() {
+        result.set("occurrence_ids", .Arr([item.clone() for item in seq.first_n(occurrences, 10)]))
+        if occurrences.len() > 10 {
+            result.set("occurrences", json.obj([("returned", .Int(10)), ("total", .Int(occurrences.len().to_i64())), ("truncated", .Bool(true))]))
+        }
+    }
+    if entry.get("members") is .Some(members) {
+        result.set("member_counts", .Obj([(k.clone(), json.Json.Int(v.items().len().to_i64())) for (k, v) in members.entries()]))
+    }
+    if entry.some("selector").is_none() { result.set("selector_status", entry.at("selector_status").to_owned()) }
+    result
+}
+
+priv fn failure_row(id: json.Json, move message: str) -> json.Json { json.obj([("id", id.clone()), ("message", .Str(message))]) }
+
+priv fn prepare_media(layout: project.layout.Layout, step: str, results: [json.Json], count: u64, mut session: inspection.report.Session) -> (Vec<json.Json>, Vec<json.Json>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { inspection.Failure } {
+    let (media, failures): (Vec<json.Json>, Vec<json.Json>) = ([], [])
+    if count == 0 || results.is_empty() { return (media, failures) }
+    let output = (viewer.render.derived_dir(layout, "inspect", [text.copy(step)]) catch { e => fail inspection.Failure.from_fault(e) }).clone()
+    // One lease keeps this bundle's earlier images while later ones are prepared.
+    let cache = inspection.cache.Lease.open(layout, .Some(output), [])?
+    defer inspection.cache.Lease.close(move cache)
+    for entry in seq.first_n(results, count) {
+        let grouped = entry.has("distinct_occurrence_count")
+        let target: str = (if grouped {
+            let first = seq.first(entry.at("occurrence_ids").items())
+            if first is .Some(v) { (v.str() ?? "").to_owned() } else { "" }
+        } else { entry.text("id").to_owned() })
+        match (try inspection.image.geometry_image(step, output, .Some(target), false, mut session, mut cache)) {
+            .Ok(image) => media.push(json.obj([
+                ("id", entry.at("id").to_owned()),
+                ("target_id", .Str(target.clone())),
+                ("scope", .Str(if grouped { "representative_matched_occurrence" } else { "selected_target" })),
+                ("png", image.at("png").to_owned()),
+                ("metadata", image.at("metadata").to_owned()),
+                ("sha256", image.at("png_sha256").to_owned()),
+            ]))
+            .Err(e) => failures.push(failure_row(entry.at("id").to_owned(), e.message))
+        }
+    }
+    if !media.is_empty() {
+        let retention = cache.reference()?
+        for item in mut media { item.set("retention", retention.clone()) }
+    }
+    (media, failures)
+}
+
+/// A bounded stand-in, identical in the budget plan and in the live response.
+priv fn unavailable_image(id: json.Json) -> json.Json {
+    json.obj([
+        ("id", id.clone()),
+        ("status", .Str("unavailable")),
+        ("message", .Str("Saved image bytes are unavailable; request a new image for fresh evidence.")),
+    ])
+}
+
+priv fn retained_media(layout: project.layout.Layout, data: json.Json, ids: [json.Json]) -> (Vec<json.Json>, Vec<json.Json>) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let (media, failures): (Vec<json.Json>, Vec<json.Json>) = ([], [])
+    for item in geom_base.list(data, "media") {
+        if !seq.contains(ids, item.at("id").to_owned()) { continue }
+        match (try retained_media_check(item, layout)) {
+            .Ok(_) => media.push(item.clone())
+            .Err(e) => if e.kind == "ProjectError" { fail e } else { failures.push(unavailable_image(item.at("id").to_owned())) }
+        }
+    }
+    for f in geom_base.list(data, "media_failures") { if seq.contains(ids, f.at("id").to_owned()) { failures.push(f.clone()) } }
+    (media, failures)
+}
+
+priv fn retained_media_check(item: json.Json, layout: project.layout.Layout) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let png = item.text("png").to_owned()
+    let cache = inspection.cache.Lease.open(layout, .Some(inspection.util.parent(inspection.util.parent(png))), [])?
+    defer inspection.cache.Lease.close(move cache)
+    let expires = item.at("retention").str_at("expires_at").cloned()
+    cache.validate([png.clone(), item.text("metadata").to_owned()], seq.as_view(expires))?
+    let bytes = files.read(png) catch { e => fail inspection.util.io(e, png) }
+    if geom_base.sha256(bytes) != item.text("sha256") { fail inspection.Failure.value("Image hash changed.") }
+}
+
+/// (policy, combined allowance, text allowance)
+priv fn allowances(settings: json.Json) -> (json.Json, Option<i64>, i64) {
+    let policy = if settings.at("policy").truthy() { settings.at("policy").to_owned() } else { json.obj([]) }
+    let combined: Option<i64> = if allowances_number(policy, "response_budget") is .Some(first) { .Some(first) } else { if allowances_number(policy, "context_window") is .Some(w) { .Some(std.num.max((w / 20), 1)) } else { .None } }
+    let budget = (settings.int_at("text_budget") ?? 0)
+    let own = allowances_number(policy, "response_text_budget") ?? 0
+    let shared = combined ?? 0
+    let limit = std.num.min(budget, if own != 0 { own } else { if shared != 0 { shared } else { budget } })
+    if combined is .Some(c) { limit = std.num.min(limit, c) }
+    (policy, combined, limit)
+}
+
+priv fn allowances_number(policy: json.Json, key: str) -> Option<i64> { if policy.some(key) is .Some(v) { v.int() } else { .None } }
+
+/// The arguments of `search`.
+pub struct Search {
+    query: Option<str>,
+    snapshot_id: Option<str>,
+    cursor: Option<str>,
+    object_id: Option<str>,
+    page_size: i64,
+    images: i64,
+    text_budget: i64,
+    policy: Option<json.Json>,
+    full_response: bool,
+}
+
+priv fn with_message(failure: json.Json) -> json.Json {
+    let out = failure.clone()
+    let short = {
+        let out = ""
+        let count: u64 = 0
+        for item in failure.text("message").chars() {
+            if count == 160 { break }
+            count += 1
+            out.push_scalar(item)
+        }
+        out
+    }
+    out.set("message", .Str(short))
+    out
+}
+
+priv fn measured(payload: json.Json, layout: project.layout.Layout) -> i64 needs { std.sys.Fs } {
+    let shown = inspection.presentation.format_response(payload.clone(), layout)
+    shown.set("_exit_code", .Int(0))
+    inspection.delivery.estimate(shown)
+}
+
+priv fn set(mut payload: json.Json, key: str, move value: json.Json) { payload.edit_at("delivery") { mut audit => audit.set(key, value.clone()) } }
+
+/// `search`
+pub fn search(layout: project.layout.Layout, file: str, asked: Search) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { geom_search.store.Refused } {
+    let step = inspection.util.resolve(file)
+    let offset = 0i64
+    let snapshot_id = asked.snapshot_id.clone()
+    if asked.cursor is .Some(cursor) {
+        let (from_cursor, at) = parse_cursor(cursor) catch { e => fail geom_search.store.Refused.from_failure(e) }
+        if (if snapshot_id is .Some(s) { s != from_cursor } else { false }) {
+            fail geom_search.store.Refused.from_failure(geom_search.query.invalid("cursor and search_snapshot refer to different queries."))
+        }
+        offset = at
+        snapshot_id = .Some(from_cursor)
+    }
+    if asked.query.is_some() && (snapshot_id.is_some() || asked.object_id.is_some()) {
+        fail geom_search.store.Refused.from_failure(geom_search.query.invalid("Use query for a new search, or a returned snapshot/cursor for retained results."))
+    }
+    let normalized: Option<json.Json> = match asked.query {
+        .Some(q) => .Some(geom_search.query.parse(q) catch { e => fail geom_search.store.Refused.from_failure(e) })
+        .None => .None
+    }
+    if normalized.is_none() && snapshot_id.is_none() {
+        fail geom_search.store.Refused.from_failure(geom_search.query.invalid("Use --query JSON, --search-snapshot ID or a returned --cursor."))
+    }
+    let store = geom_search.store.SearchStore.new(layout) catch { e => fail geom_search.store.Refused.from_failure(e) }
+    let saved = match geom_manifest.read_manifest(step) { .Ok(v) => v, .Err(e) => fail geom_search.store.Refused.from_failure(inspection.Failure.value(e)) }
+    let baseline_sha = if saved.get("baseline") is .Some(b) { b.at("sha256").to_owned() } else { json.Json.Null }
+    let asked_policy: Option<json.Json> = if asked.policy.clone() is .Some(p) && p.truthy() { .Some(p) } else { .None }
+    let loaded = if normalized is .Some(normalized) {
+        let (results, coverage, failures, index) = geom_search.index.evaluate(step, saved, normalized) catch { e => fail geom_search.store.Refused.from_failure(e) }
+        // Long evaluation must still address the same bytes.
+        let now = match geom_manifest.read_manifest(step) { .Ok(v) => v, .Err(e) => fail geom_search.store.Refused.from_failure(inspection.Failure.value(e)) }
+        if now.get("manifest_id") != saved.get("manifest_id") {
+            fail geom_search.store.Refused.from_failure(geom_search.store.unavailable("Baseline changed while filtering; restore the original bytes."))
+        }
+        let settings = json.obj([
+            ("page_size", .Int(asked.page_size)),
+            ("images", .Int(asked.images)),
+            ("text_budget", .Int(asked.text_budget)),
+            ("policy", asked_policy.clone() ?? json.obj([])),
+            ("full_response", .Bool(asked.full_response)),
+        ])
+        let (requested, combined, _) = allowances(settings)
+        let profile: Option<i64> = if requested.some("vision_profile") is .Some(p) { .Some((p.int_at("tokens_per_image") ?? 0)) } else { .None }
+        let image_budget: Option<i64> = if requested.some("image_budget") is .Some(v) { v.int() } else { .None }
+        let allowed = std.num.min(asked.images, asked.page_size)
+        if profile.is_none() && (combined.is_some() || image_budget.is_some()) { allowed = 0 }
+        if profile is .Some(tokens) && image_budget is .Some(budget) { allowed = std.num.min(allowed, budget / tokens) }
+        // Text is preserved first; final delivery enforces the exact serialized allowance.
+        if profile is .Some(tokens) && combined is .Some(c) {
+            allowed = std.num.min(allowed, std.num.max((c - std.num.min(asked.text_budget, c)), 0) / tokens)
+        }
+        let allowed = std.num.max(allowed, 0).to_u64()
+        let session = inspection.report.Session { context: index.context, report_scope: false }
+        let (media, media_failures): (Vec<json.Json>, Vec<json.Json>) = match (try prepare_media(layout, step, results, allowed, mut session)) {
+            .Ok(done) => done
+            .Err(e) => if e.kind == "ProjectError" { fail geom_search.store.Refused.from_failure(e) } else {
+                ([], [failure_row(r.at("id").to_owned(), e.message.clone()) for r in seq.first_n(results, allowed)])
+            }
+        }
+        let identity = json.obj([("manifest", saved.at("manifest_id").to_owned()), ("index", .Str(geom_search.index.INDEX_REVISION.clone()))])
+        store.publish(json.obj([
+            ("baseline", .Str(step.clone())),
+            ("manifest_id", saved.at("manifest_id").to_owned()),
+            ("baseline_sha256", baseline_sha.clone()),
+            ("version", saved.at("version").to_owned()),
+            ("analysis_revision", .Str(geom_manifest.digest(identity))),
+            ("index_revision", .Str(geom_search.index.INDEX_REVISION.clone())),
+            ("query", normalized),
+            ("settings", settings),
+            ("results", .Arr(results)),
+            ("filter_coverage", coverage),
+            ("failures", .Arr(failures)),
+            ("media", .Arr(media)),
+            ("media_failures", .Arr(media_failures)),
+        ]))?
+    } else {
+        let id = snapshot_id.clone() ?? ""
+        let loaded = store.read(id)?
+        let data = loaded.data
+        if !text.is(data.str_at("baseline"), step) || data.get("manifest_id") != saved.get("manifest_id")
+            || data.at("baseline_sha256").to_owned() != baseline_sha {
+            fail geom_search.store.Refused.from_failure(geom_search.store.unavailable(
+                "Search snapshot belongs to another baseline or version; use its original file/build root.",
+            ))
+        }
+        let settings = data.at("settings").to_owned()
+        for (name, value, default) in [
+            ("page_size", asked.page_size, 10i64),
+            ("images", asked.images, 10),
+            ("text_budget", asked.text_budget, 2000),
+        ] {
+            if value != default && value != (settings.int_at(name) ?? 0) {
+                fail geom_search.store.Refused.from_failure(geom_search.query.invalid("Retained pages use their saved delivery settings. Start a new query to change them."))
+            }
+        }
+        let other_policy = if asked_policy is .Some(p) { !json.same(p, settings.at("policy").to_owned()) } else { false }
+        if other_policy || (asked.full_response && !settings.at("full_response").to_owned().truthy()) {
+            fail geom_search.store.Refused.from_failure(geom_search.query.invalid("Retained pages use their saved delivery budgets. Start a new query to change them."))
+        }
+        loaded
+    }
+    let snapshot_id = loaded.reference.text("id").to_owned()
+    page(layout, step, snapshot_id, loaded.data, loaded.reference, offset, asked) catch { e => fail geom_search.store.Refused.from_failure(e) }
+}
+
+/// One page of a retained result set that fits its saved budget.
+priv fn page(layout: project.layout.Layout, step: str, snapshot_id: str, data: json.Json, reference: json.Json, offset: i64, asked: Search) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let offset = offset
+    let results = geom_base.list(data, "results")
+    let total = results.len().to_i64()
+    if offset != 0 && offset >= total { fail geom_search.query.invalid("Cursor offset is outside this retained result set.") }
+    if asked.object_id is .Some(id) {
+        if asked.cursor.is_some() { fail geom_search.query.invalid("search_id cannot be combined with cursor.") }
+        offset = (match (seq.position(results, { e => e.text("id") == id })) { .Some(v) => v, .None => fail geom_search.query.invalid("search_id is not a match in this retained query.") }).to_i64()
+    }
+    let settings = data.at("settings").to_owned()
+    let page_size: i64 = if asked.object_id.is_some() { 1 } else { (settings.int_at("page_size") ?? 0) }
+    let count = std.num.max(std.num.min(page_size, total - offset), 0)
+    let full = settings.at("full_response").to_owned().truthy()
+    let (policy, combined, text_limit) = allowances(settings)
+    let profile: Option<i64> = if policy.some("vision_profile") is .Some(p) { .Some((p.int_at("tokens_per_image") ?? 0)) } else { .None }
+    // The plan uses immutable evidence only, so live cache failures never move the slice or the cursor.
+    let candidates: Vec<json.Json> = [r.at("id").to_owned() for r in page_slice(results, offset, count)]
+    let media: Vec<json.Json> = [m.clone() for m in geom_base.list(data, "media") if seq.contains(candidates, m.at("id").to_owned())]
+    let image_failures: Vec<json.Json> = [f.clone() for f in geom_base.list(data, "media_failures") if seq.contains(candidates, f.at("id").to_owned())]
+    for m in media { image_failures.push(unavailable_image(m.at("id").to_owned())) }
+    let requested_media = media.len()
+    let saved_query = data.at("query").to_owned()
+    let images = (settings.int_at("images") ?? 0)
+    let image_budget: Option<i64> = if policy.some("image_budget") is .Some(v) { v.int() } else { .None }
+    let coverage = data.at("filter_coverage").to_owned()
+    let limitations: Vec<str> = [
+        "Raw geometry only; no named-feature recognition or shape-similarity ranking.",
+        "Bounds and dimensions use axis-aligned boxes; location is the box center.",
+        "Only the initial page prepares images; saved image bytes are never regenerated by page retrieval.",
+    ]
+    if (if data.get("failures") is .Some(f) { f.truthy() } else { false }) {
+        limitations.push("Some candidates could not be evaluated; failure IDs/reasons are in the candidate manifest.")
+    }
+    let limits = json.obj([
+        ("text_tokens", if full { json.Json.Null } else { .Int(text_limit) }),
+        ("combined_tokens", json.of(combined)),
+        ("image_tokens", policy.at("image_budget").to_owned()),
+        ("max_images", settings.at("images").to_owned()),
+        ("image_size", json.arr([json.Json.Int(1024), .Int(1024)])),
+    ])
+    let payload = json.obj([
+        ("command", .Str("inspect")),
+        ("status", .Str("success")),
+        ("operation", .Str("geometry_search")),
+        (MARKER.clone(), json.obj([("enabled", .Bool(true)), ("status", .Str("work_in_progress"))])),
+        ("version", data.at("version").to_owned()),
+        ("manifest_id", data.at("manifest_id").to_owned()),
+        ("baseline_sha256", data.at("baseline_sha256").to_owned()),
+        ("analysis_revision", data.at("analysis_revision").to_owned()),
+        ("index_revision", data.at("index_revision").to_owned()),
+        ("applied_query", saved_query.clone()),
+        ("result_mode", saved_query.at("result_mode").to_owned()),
+        (
+            "coordinate_frame",
+            .Str(if saved_query.text("result_mode") == "definitions" { "definition_local" } else { "assembly" }),
+        ),
+        ("units", .Str("mm")),
+        ("ranking_mode", .Str("not_applicable")),
+        ("ranking_complete", json.Json.Null),
+        ("comparison_counts", json.Json.Null),
+        ("shape_comparison_calls", .Int(0)),
+        (
+            "recognition",
+            json.obj([("status", .Str("not_available")), ("recognized_feature_count", json.Json.Null)]),
+        ),
+        ("filter_coverage", coverage.clone()),
+        ("match_count", .Int(total)),
+        ("match_count_complete", .Bool((coverage.text("status") == "complete"))),
+        (
+            "search_snapshot",
+            json.obj([("id", reference.at("id").to_owned()), ("retention", reference.at("retention").to_owned())]),
+        ),
+        (
+            "candidate_manifest",
+            json.obj([
+                ("id", .Str(text.copy(snapshot_id))),
+                ("sha256", reference.at("sha256").to_owned()),
+                ("retrieve", action(layout, step, [("artifact", .Str(text.copy(snapshot_id)))])),
+            ]),
+        ),
+        ("limitations", json.arr(limitations)),
+        ("media", .Arr(media.clone())),
+        ("image_failures", .Arr(image_failures.clone())),
+        (
+            "delivery",
+            json.obj([
+                ("scope", .Str("geometry_search")),
+                ("limits", limits),
+                ("text_estimation", .Str("ceil(emitted JSON UTF-8 bytes / 3)")),
+                ("transport_reserve_tokens", .Int(inspection.delivery.RESERVE)),
+                (
+                    "vision_estimation",
+                    .Str(if profile.is_some() { "caller_supplied_fixed_1024_square" } else { "unknown" }),
+                ),
+                ("estimated_text_tokens", .Int(0)),
+                ("estimated_image_tokens", json.Json.Null),
+                ("budget_satisfied", .Bool(true)),
+            ]),
+        ),
+    ])
+    if results.is_empty() {
+        payload.set("suggestions", json.arr(["Check the selected baseline, units, tolerances and placement filters. Filters were not relaxed."]))
+    }
+    loop {
+        let shown: Vec<json.Json> = [compact(item) for item in page_slice(results, offset, count)]
+        let ids: Vec<json.Json> = [r.at("id").to_owned() for r in shown]
+        payload.set("results", .Arr(shown))
+        let attached: Vec<json.Json> = [m.clone() for m in media if seq.contains(ids, m.at("id").to_owned())]
+        let attached_count = attached.len().to_i64()
+        payload.set("media", .Arr(attached))
+        payload.set("image_failures", .Arr([with_message(f) for f in image_failures if seq.contains(ids, f.at("id").to_owned())]))
+        let next_offset = offset + count
+        let has_more = asked.object_id.is_none() && next_offset < total
+        let next = if has_more { action(layout, step, [("cursor", .Str(cursor_of(snapshot_id, next_offset)))]) } else { json.Json.Null }
+        payload.set("page", json.obj([
+            ("offset", .Int(offset)),
+            ("requested", .Int(page_size)),
+            ("returned", .Int(count)),
+            ("has_more", .Bool(has_more)),
+            ("next", next),
+        ]))
+        set(mut payload, "estimated_image_tokens", page_image_estimate(profile, attached_count))
+        // The widest allowed count and reason fields are reserved too.
+        set(mut payload, "images_returned", .Int(10))
+        set(mut payload, "images_omitted", .Int(10))
+        set(mut payload, "image_omission_reason", .Str("retained_image_unavailable"))
+        for _ in 0..4 {
+            let tokens = measured(payload, layout)
+            set(mut payload, "estimated_text_tokens", .Int(tokens))
+        }
+        let used: i64 = (if payload.get("delivery") is .Some(d) { (d.int_at("estimated_text_tokens") ?? 0) } else { 0 }) + inspection.delivery.RESERVE
+        let image_tokens: i64 = if profile is .Some(t) { attached_count * t } else { 0 }
+        if (full || used <= text_limit && (if combined is .Some(c) { used + image_tokens <= c } else { true })) {
+            let planned: Vec<json.Json> = [m.at("id").to_owned() for m in geom_base.list(payload, "media")]
+            let (available, failures) = retained_media(layout, data, ids)?
+            let kept: Vec<json.Json> = [m for m in move available if seq.contains(planned, m.at("id").to_owned())]
+            let returned = kept.len()
+            let failed = !failures.is_empty()
+            payload.set("media", .Arr(kept))
+            payload.set("image_failures", .Arr([with_message(item) for item in failures]))
+            set(mut payload, "images_returned", .Int(returned.to_i64()))
+            set(mut payload, "images_omitted", .Int((requested_media.to_i64() - returned.to_i64())))
+            let reason = if failed { json.Json.Str("retained_image_unavailable") } else if requested_media > returned { json.Json.Str("text_or_combined_budget") } else if images == 0 { json.Json.Str("caller_disabled") } else if profile.is_none() && (combined.is_some() || image_budget.is_some()) { json.Json.Str("vision_profile_required") } else if seq.is(image_budget, 0) { json.Json.Str("image_budget_zero") } else { json.Json.Null }
+            set(mut payload, "image_omission_reason", reason)
+            set(mut payload, "estimated_image_tokens", page_image_estimate(profile, returned.to_i64()))
+            for _ in 0..4 {
+                let tokens = measured(payload, layout)
+                set(mut payload, "estimated_text_tokens", .Int(tokens))
+            }
+            // Unrelated changes may make saved evidence undeliverable. Fail rather than resize it.
+            let last: i64 = (if payload.get("delivery") is .Some(d) { (d.int_at("estimated_text_tokens") ?? 0) } else { 0 }) + inspection.delivery.RESERVE
+            let images: i64 = if profile is .Some(t) { returned.to_i64() * t } else { 0 }
+            if (!full && (last > text_limit || (if combined is .Some(c) { last + images > c } else { false }))) {
+                fail too_small("Saved search page no longer fits its delivery budget; start a new query with a larger budget.")
+            }
+            return payload
+        }
+        if !media.is_empty() { let _ = media.try_pop() } else if count > 1 { count -= 1 } else {
+            fail too_small(
+                "Required search evidence exceeds the ${text_limit}-token delivery limit. Start a new query with a larger --text-budget/--response-text-budget. Retained manifest: ${snapshot_id}.",
+            )
+        }
+    }
+}
+
+priv fn page_slice(results: [json.Json], offset: i64, count: i64) -> [json.Json] { results[offset.to_u64()..(offset + count).to_u64()] }
+
+priv fn page_image_estimate(profile: Option<i64>, count: i64) -> json.Json {
+    match profile {
+        .Some(t) => .Int((count * t))
+        .None => if count != 0 { json.Json.Null } else { .Int(0) }
+    }
+}
+
+priv fn too_small(move message: str) -> inspection.Failure { inspection.Failure.of("SearchBudgetError", message, "geometry_search_budget_too_small") }
+
+/// `read_search_artifact`
+pub fn read_artifact(layout: project.layout.Layout, read: inspection.artifacts.Read) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let step = inspection.util.absolute(read.file)
+    let _ = inspection.artifacts.regular(step, inspection.util.parent(step))?
+    let (saved, _) = inspection.artifacts.manifest(step)?
+    let store = geom_search.store.SearchStore.new(layout)?
+    let loaded = store.read(read.artifact) catch { r => fail r.failure.clone() }
+    if !text.is(loaded.data.str_at("baseline"), step) || loaded.data.get("manifest_id") != saved.get("manifest_id") {
+        fail geom_search.store.unavailable("Search artifact belongs to another baseline; use the original file/build root.")
+    }
+    let digest = loaded.reference.text("sha256").to_owned()
+    let retention = loaded.reference.at("retention").to_owned()
+    let expires = retention.text("expires_at").to_owned()
+    if (if read.expected_sha256 is .Some(s) { s != digest } else { false }) {
+        fail geom_search.store.unavailable("Search artifact hash changed; no replacement evidence was returned.")
+    }
+    if (if read.expected_expires_at is .Some(s) { s != expires } else { false }) {
+        fail geom_search.store.unavailable("Search artifact expiry changed; restart the read without combining old and new chunks.")
+    }
+    if read.offset != 0 && read.expected_expires_at.is_none() {
+        fail geom_search.store.unavailable("Continuation requires artifact_expires_at; copy next.cli/next.mcp.")
+    }
+    let size = loaded.raw.len().to_i64()
+    if read.offset >= size {
+        fail geom_search.store.unavailable("artifact_offset must be smaller than the artifact byte count.")
+    }
+    let chunk = loaded.raw[read.offset.to_u64()..std.num.min(size, read.offset + read.length).to_u64()]
+    let next_offset = read.offset + chunk.len().to_i64()
+    let complete = next_offset == size
+    let next = if complete { json.Json.Null } else {
+        action(layout, step, [
+            ("artifact", .Str(read.artifact.clone())),
+            ("artifact_sha256", .Str(digest.clone())),
+            ("artifact_offset", .Int(next_offset)),
+            ("artifact_bytes", .Int(read.length)),
+            ("artifact_expires_at", .Str(expires.clone())),
+        ])
+    }
+    json.obj([
+        ("command", .Str("inspect")),
+        ("status", .Str("success")),
+        ("manifest_id", saved.at("manifest_id").to_owned()),
+        (MARKER.clone(), json.obj([("enabled", .Bool(true)), ("status", .Str("work_in_progress"))])),
+        (
+            "artifact",
+            json.obj([
+                ("reference", .Str(read.artifact.clone())),
+                ("sha256", .Str(digest.clone())),
+                ("total_bytes", .Int(size)),
+                ("mime_type", .Str("application/json")),
+                ("encoding", .Str("base64")),
+                ("offset", .Int(read.offset)),
+                ("returned_bytes", .Int(chunk.len().to_i64())),
+                ("data", .Str(viewer.proc.base64(chunk))),
+                ("complete", .Bool(complete)),
+                ("retention", retention),
+            ]),
+        ),
+        ("next", next),
+    ])
+}

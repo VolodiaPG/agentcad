@@ -1,0 +1,41 @@
+// A new version must never write into the folder of an old one. Drawn names and numbers test that here.
+namespace versions.tests
+
+fn label(mut t: std.Tape) -> str { text.join(t.vec(12, { mut u => ["a", "7", "_", "-", ".", "v", "é"][u.pick(7)].clone() }), "") }
+
+test "a folder shows its number" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let number = t.pick(9223372036854775807)
+        let name = versions.folder(number, label(mut t), label(mut t))
+        assert versions.number(name) == .Some(number)
+        assert !name.contains("/")
+    }
+}
+
+test "a new number belongs to no folder and to no record" (seed: u64, mut t: std.Tape) {
+    for _ in 0..100 {
+        let folders = t.vec(10, { mut u => versions.folder(u.pick(50), label(mut u), "") })
+        let recorded = t.vec(10, { mut u => u.pick(50) })
+        let .Some(new) = versions.next(folders, recorded) else { assert false }
+        for folder in folders { assert versions.number(folder) != .Some(new) }
+        for used in recorded { assert used != new }
+    }
+}
+
+test "names" {
+    assert versions.folder(3, "v3", "") == "v3"
+    assert versions.folder(3, "v3", "_x") == "v3_v3_x"
+    assert versions.folder(3, "plate", "") == "v3_plate"
+    assert versions.number("v12") == .Some(12)
+    assert versions.number("v012_a") == .Some(12)
+    for name in ["", "v", "v_a", "12", "va", "v1a", "V1", "v-1", "v1 _"] { assert versions.number(name) == .None }
+}
+
+test "the largest number" {
+    assert versions.number("v9223372036854775807") == .Some(9223372036854775807)
+    assert versions.number("v9223372036854775808") == .None
+    assert versions.number("v99999999999999999999") == .None
+    assert versions.next([], [9223372036854775806]) == .Some(9223372036854775807)
+    assert versions.next([], [9223372036854775807]) == .None
+    assert versions.next([], []) == .Some(1)
+}

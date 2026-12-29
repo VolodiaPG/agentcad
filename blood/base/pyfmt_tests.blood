@@ -1,0 +1,25 @@
+namespace pyfmt.tests
+
+test "an exact half goes to the even digit" {
+    assert pyfmt.general_digits(86485.0, 4) == "8.648e+04"
+    assert pyfmt.general_digits(-86475.0, 4) == "-8.648e+04"
+    assert pyfmt.general(1234565.0) == "1.23456e+06"
+    assert pyfmt.general(1234575.0) == "1.23458e+06"
+    assert pyfmt.general(1234565.5) == "1.23457e+06"
+    assert pyfmt.general_digits(9.5, 1) == "1e+01"
+    assert pyfmt.general_digits(25.0, 1) == "2e+01"
+    assert pyfmt.general_digits(0.00006103515625, 9) == "6.10351562e-05"
+    assert pyfmt.general_digits(2.5, 1) == "2"
+    assert pyfmt.fixed(0.125, 2) == "0.12"
+}
+
+test "numbers as Python prints them" {
+    assert pyfmt.float_repr(1.0) == "1.0"
+    assert pyfmt.float_repr(-0.0) == "-0.0"
+    assert pyfmt.float_repr(1e16) == "1e+16"
+    assert pyfmt.float_repr(0.00001) == "1e-05"
+    assert pyfmt.float_repr(5e-324) == "5e-324"
+    assert pyfmt.round(1.005, 2) == 1.0
+    assert pyfmt.general(100000.0) == "100000"
+    assert pyfmt.general(1000000.0) == "1e+06"
+}

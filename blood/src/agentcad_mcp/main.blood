@@ -1,0 +1,9 @@
+// The native agentcad MCP server over standard input and output.
+namespace agentcad_mcp
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.C } {
+        // Tasks can share this copy of the environment, but not the live one.
+        provide { std.sys.Env.Snapshot } { mcp.serve() }
+    }
+}

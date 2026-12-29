@@ -1,0 +1,170 @@
+// What every response of `run` has (`_run_contract_payload`, `_run_retry_command` and the CLI's finishing steps).
+namespace cmd_run.reply
+
+/// What the invocation was, and what is known about it so far.
+pub struct Invocation {
+    layout: project.layout.Layout,
+    argv: Vec<str>,
+    script: str,
+    label: Option<str>,
+    legacy_output: bool,
+    runtime: Option<str>,
+    runtime_source: Option<str>,
+    script_output: str,
+    stage: bool,
+    experimental: bool,
+    dry_run: bool,
+    warm: bool,
+    /// The command of a failed run without a STEP: this invocation with a label.
+    recovery: str,
+    /// The script as read, once it is, with its file name.
+    source: Option<(Vec<u8>, str)>,
+    /// What a retained attempt records about the model.
+    model: json.Json,
+}
+
+/// `_run_retry_command`: the invocation again, with inputs replaced or left out.
+pub fn retry_command(call: Invocation, args: cmdline.Args, script: Option<view str>, omit: [str], overrides: [(str, Option<str>)]) -> str {
+    let script = script.cloned() ?? (retry_command_value(overrides, args, "script").str() ?? "").to_owned()
+    if script.starts_with("-") { script = "./${script}" }
+    let argv: Vec<str> = ["agentcad", "run", script]
+    let label = {
+        let l = retry_command_value(overrides, args, "label")
+        if l.truthy() { l } else { retry_command_value(overrides, args, "legacy_output") }
+    }
+    let profile = retry_command_value(overrides, args, "validation_profile")
+    let options: Vec<(str, Option<Option<str>>)> = [
+        ("--label", retry_command_given(label)),
+        ("--render", retry_command_given(retry_command_value(overrides, args, "render"))),
+        ("--export", retry_command_given(retry_command_value(overrides, args, "export"))),
+        ("--no-preview", retry_command_flag(retry_command_off(overrides, args, "preview"))),
+        ("--no-diff", retry_command_flag(retry_command_off(overrides, args, "auto_diff"))),
+        ("--no-view", retry_command_flag(retry_command_off(overrides, args, "open_view"))),
+        ("--params", retry_command_given(retry_command_value(overrides, args, "params"))),
+        ("--checks", retry_command_given(retry_command_value(overrides, args, "checks_file"))),
+        (
+            "--defer-checks",
+            retry_command_flag(retry_command_value(overrides, args, "defer_checks").truthy()),
+        ),
+        ("--stage", retry_command_flag(retry_command_value(overrides, args, "stage").truthy())),
+        (
+            "--idempotency-key",
+            if args.given("idempotency_key") { .None } else { retry_command_given(retry_command_value(overrides, args, "idempotency_key")) },
+        ),
+        ("--dry-run", retry_command_flag(retry_command_value(overrides, args, "dry_run").truthy())),
+        ("--runtime", retry_command_given(retry_command_value(overrides, args, "runtime"))),
+        (
+            "--validation-profile",
+            if text.is(profile.str(), "deliverable") { .None } else { retry_command_given(profile) },
+        ),
+        ("--no-daemon", retry_command_flag(retry_command_value(overrides, args, "no_daemon").truthy())),
+        (
+            "--experimental-changes",
+            retry_command_flag(retry_command_value(overrides, args, "experimental_changes").truthy()),
+        ),
+    ]
+    let build_dir = call.layout.build_root.clone()
+    let all = options
+    if call.layout.configured() { all.push(("--build-dir", .Some(.Some(build_dir)))) }
+    for (option, given) in move all {
+        if (seq.any(omit, { o => o == option })) { continue }
+        match move given {
+            .None => {}
+            .Some(.None) => argv.push(option.clone())
+            .Some(.Some(v)) => if v.starts_with("-") { argv.push("${option}=${v}") } else {
+                argv.push(option.clone())
+                argv.push(v)
+            }
+        }
+    }
+    shlex.join(argv)
+}
+
+priv fn retry_command_value(overrides: [(str, Option<str>)], args: cmdline.Args, name: str) -> json.Json {
+    match (seq.find(overrides, { o => o.0 == name })) {
+        .Some(pair) => json.of(pair.1.clone())
+        .None => args.get(name).to_owned()
+    }
+}
+
+priv fn retry_command_off(overrides: [(str, Option<str>)], args: cmdline.Args, name: str) -> bool { seq.is(retry_command_value(overrides, args, name).bool(), false) }
+
+priv fn retry_command_text_of(move v: json.Json) -> Option<str> { v.str().cloned() }
+
+priv fn retry_command_flag(b: bool) -> Option<Option<str>> { if b { .Some(.None) } else { .None } }
+
+priv fn retry_command_given(move v: json.Json) -> Option<Option<str>> {
+    if retry_command_text_of(v) is .Some(value) { .Some(.Some(value)) } else { .None }
+}
+
+/// `_run_contract_payload`.
+pub fn contract(move payload: json.Json, call: Invocation) -> json.Json needs { std.sys.Fs } {
+    if payload.at("validation").is_obj() && !payload.has("delivery_readiness") {
+        let readiness = geom_build.delivery_readiness(payload.at("validation"), .None)
+        payload.set("delivery_readiness", readiness)
+    }
+    let readiness = payload.at("delivery_readiness").to_owned()
+    let success = text.is(payload.at("status").str(), "success")
+    if readiness.truthy() && success {
+        let checks = payload.at("intent_validation")
+        let message = if checks.truthy() && !text.is(checks.at("status").str(), "pass") { changes_core.intent.intent_message(checks) } else { geom_build.readiness_message(readiness) }
+        payload.set("message", .Str(message))
+    }
+    if call.runtime is .Some(r) { if !payload.has("runtime") { payload.set("runtime", .Str(r.clone())) } }
+    if call.runtime_source is .Some(r) { if !payload.has("runtime_source") { payload.set("runtime_source", .Str(r.clone())) } }
+    if !payload.has("label") { payload.set("label", json.of(call.label.clone())) }
+    if !call.script_output.is_empty() && !payload.has("script_output") { payload.set("script_output", .Str(call.script_output.clone())) }
+    let outputs = if payload.at("outputs").is_obj() { payload.at("outputs").to_owned() } else { json.Json.Obj([]) }
+    if !outputs.has("step") { outputs.set("step", json.Json.Null) }
+    let step = outputs.at("step").to_owned()
+    payload.set("outputs", outputs)
+    payload.set("artifact_created", .Bool((!step.is_null())))
+    if readiness.truthy() && success && step.truthy() {
+        let actions = payload.at("next_actions").items().to_vec()
+        let intent_status = payload.at("intent_validation").at("status").str()
+        let action = if readiness.at("ready").truthy() { "agentcad docs check-spec — verify task requirements before delivery" } else if (!(match intent_status { .None | .Some("pass") | .Some("unchecked") => true, _ => false })) {
+            "agentcad docs check-spec — repair unmet requirements and recheck the same specification before delivery"
+        } else {
+            let path = if step.str() is .Some(s) && (try call.layout.artifact_path(s)).ok() is .Some(p) { call.layout.response_path(p) } else { "" }
+            "agentcad measure ${shlex.quote(path)} --no-daemon — inspect full geometry validation before delivery; keep intentional surfaces intermediate"
+        }
+        if (!seq.any(actions, { a => text.is(a.str(), action) })) { actions.push(.Str(action)) }
+        payload.set("next_actions", .Arr(actions))
+    }
+    if (seq.is(payload.at("artifact_created").bool(), false)
+        && (match payload.at("status").str() { .Some("validation_error") | .Some("failed") | .Some("invalid_geometry") => true, _ => false }) && !call.script.is_empty()) {
+        let recovery = call.recovery.clone()
+        let existing = (payload.at("message").str() ?? "").to_owned()
+        let inherited = payload.at("validation").at("inherited_from_input")
+        let (message, actions): (str, Vec<str>) = if inherited.is_obj() && inherited.at("path").truthy() {
+            let input = (inherited.at("path").str() ?? "").to_owned()
+            (
+                "No STEP was created. The loaded input ${input} already fails validation; repair or replace it, then rerun the command.",
+                ["agentcad inspect ${shlex.quote(input)} --ids", recovery],
+            )
+        } else { ("No STEP was created. Fix ${call.script} and rerun the command.", [recovery]) }
+        let message = if existing.is_empty() { message } else { "${existing} ${message}" }
+        payload.set("message", .Str(message))
+        if !payload.has("next_actions") { payload.set("next_actions", json.arr(actions)) }
+    }
+    if call.legacy_output { payload.set("deprecation", .Str(cmd_run.text.OUTPUT_DEPRECATION.clone())) }
+    payload
+}
+
+/// The finishing steps of `cli.py` and `format_response`: the retained change, the opt-in's decoration, the saved
+/// reply of a retry key, the paths, and `via`.
+pub fn finish(move payload: json.Json, call: Invocation, move change: Option<changes_core.retention.Change>, request: Option<view changes_core.requests.RunRequest>, open_view: bool) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    if change.take() is .Some(change) {
+        // A response without an attempt yet gets one, so that the failure is retained too.
+        if call.source is .Some((source, name)) { let _ = try cmd_run.script.begin_change(mut change, call, source, name, request) }
+        payload = change.attach(payload)
+        if change.attempt is .Some(attempt) {
+            payload = change_geometry.finish_response(call.layout, attempt.store.root, attempt.revision_id, open_view, payload)
+        }
+    }
+    if call.experimental { payload = changes_core.experimental.present(payload) }
+    if request is .Some(request) { payload = request.finish_response(payload) }
+    let shown = project.respond.format(payload, call.layout)
+    if call.warm { shown.set("via", .Str("daemon")) }
+    shown
+}

@@ -1,0 +1,344 @@
+// label_layout.py: where a region's number fits, and the drawing of the label.
+namespace render.labels
+
+pub const REGION_PALETTE: [[i64; 3]; 8] = [
+    [230, 25, 75],
+    [67, 99, 216],
+    [60, 180, 75],
+    [245, 130, 49],
+    [145, 30, 180],
+    [66, 212, 244],
+    [240, 50, 230],
+    [255, 225, 25],
+]
+
+pub fn hex_color(c: [i64; 3]) -> str {
+    "#${text.hex(c[0].to_u64(), 2)}${text.hex(c[1].to_u64(), 2)}${text.hex(c[2].to_u64(), 2)}"
+}
+
+priv fn even(v: f64) -> i64 { v.round_ties_even().to_i64() }
+
+pub fn label_font_size(width: i64, height: i64) -> i64 { std.num.max(std.num.min(even(std.num.min(width, height).to_f64() * 0.04), 72), 10) }
+
+/// A true/false image, rows from the top.
+pub struct Mask {
+    width: i64,
+    height: i64,
+    data: Vec<bool>,
+}
+
+pub fn Mask.new(width: i64, height: i64) -> Mask { Mask { width, height, data: Vec.filled((width * height).to_u64(), false) } }
+
+pub fn Mask.get(mask: Mask, x: i64, y: i64) -> bool { mask.data[(y * mask.width + x).to_u64()] }
+
+pub fn Mask.set(mut mask: Mask, x: i64, y: i64, v: bool) {
+    let at = (y * mask.width + x).to_u64()
+    mask.data[at] = v
+}
+
+/// Marks [x0, x1) by [y0, y1), cut to the image.
+priv fn Mask.fill(mut mask: Mask, x0: i64, x1: i64, y0: i64, y1: i64) {
+    for y in std.num.max(y0, 0)..std.num.min(y1, mask.height) { for x in std.num.max(x0, 0)..std.num.min(x1, mask.width) { mask.set(x, y, true) } }
+}
+
+priv fn Mask.any(mask: Mask, x0: i64, y0: i64, w: i64, h: i64) -> bool {
+    for y in y0..y0 + h { for x in x0..x0 + w { if mask.get(x, y) { return true } } }
+    false
+}
+
+priv fn Mask.count(mask: Mask, x0: i64, y0: i64, w: i64, h: i64) -> i64 {
+    let n = 0
+    for y in y0..y0 + h { for x in x0..x0 + w { if mask.get(x, y) { n += 1 } } }
+    n
+}
+
+priv struct Table {
+    width: i64,
+    height: i64,
+    data: Vec<i64>,
+}
+
+priv fn Table.of(mask: Mask) -> Table {
+    let (w, h) = (mask.width + 1, mask.height + 1)
+    let data = Vec.filled((w * h).to_u64(), 0i64)
+    for y in 1..h {
+        let run: i64 = 0
+        for x in 1..w {
+            run += (if mask.get(x - 1, y - 1) { 1i64 } else { 0 })
+            data[(y * w + x).to_u64()] = data[((y - 1) * w + x).to_u64()] + run
+        }
+    }
+    Table { width: mask.width, height: mask.height, data }
+}
+
+priv fn Table.at(table: Table, x: i64, y: i64) -> i64 { table.data[(y * (table.width + 1) + x).to_u64()] }
+
+priv fn Table.sum(table: Table, x: i64, y: i64, w: i64, h: i64) -> i64 { table.at(x + w, y + h) - table.at(x, y + h) - table.at(x + w, y) + table.at(x, y) }
+
+/// The top left corners of every w by h box that is wholly inside the mask, row by row.
+priv fn Table.fitting(table: Table, w: i64, h: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    if w < 1 || h < 1 || w > table.width || h > table.height { return out }
+    for y in 0..table.height - h + 1 {
+        for x in 0..table.width - w + 1 { if table.sum(x, y, w, h) == w * h { out.push((x, y)) } }
+    }
+    out
+}
+
+/// `_place_box`
+priv fn place_box(mask: Mask, w: i64, h: i64, max_clearance: i64, target: Option<(f64, f64)>) -> Option<(i64, i64)> {
+    let table = Table.of(mask)
+    if table.fitting(w, h).is_empty() { return .None }
+    if target is .Some((tx, ty)) {
+        let (x, y) = (even(tx - w.to_f64() / 2.0), even(ty - h.to_f64() / 2.0))
+        if 0 <= x && x <= mask.width - w && 0 <= y && y <= mask.height - h && table.sum(x, y, w, h) == w * h { return .Some((x, y)) }
+    }
+    let (low, high): (i64, i64) = (0, std.num.max(max_clearance, 0))
+    while low < high {
+        let mid = (low + high + 1) / 2
+        if table.fitting(w + 2 * mid, h + 2 * mid).is_empty() { high = mid - 1 } else { low = mid }
+    }
+    let clearance = low
+    let (outer_w, outer_h) = (w + 2 * clearance, h + 2 * clearance)
+    let (cx, cy): (f64, f64) = match target {
+        .Some(t) => t
+        .None => {
+            let (sx, sy, n): (f64, f64, f64) = (0.0, 0.0, 0.0)
+            for y in 0..mask.height {
+                for x in 0..mask.width {
+                    if mask.get(x, y) {
+                        sx += x.to_f64()
+                        sy += y.to_f64()
+                        n += 1.0
+                    }
+                }
+            }
+            (sx / n, sy / n)
+        }
+    }
+    let best: Option<(f64, i64, i64)> = .None
+    for (x, y) in table.fitting(outer_w, outer_h) {
+        let (dx, dy) = (x.to_f64() + outer_w.to_f64() / 2.0 - cx, y.to_f64() + outer_h.to_f64() / 2.0 - cy)
+        let distance = dx * dx + dy * dy
+        if (if best is .Some(b) { distance < b.0 } else { true }) { best = .Some((distance, x, y)) }
+    }
+    if best is .Some(b) { .Some((b.1 + clearance, b.2 + clearance)) } else { .None }
+}
+
+/// Label k (1-based) is `labels[y * width + x] == k`. The bounds (y0, y1, x0, x1) of each, as slice ends.
+pub fn label_bounds(labels: [i64], width: i64, count: u64) -> Vec<Option<(i64, i64, i64, i64)>> {
+    let out = Vec.filled(count, .None)
+    for at in 0..labels.len() {
+        if labels[at] < 1 || labels[at] > count.to_i64() { continue }
+        let (x, y) = (at.to_i64() % width, at.to_i64() / width)
+        out[(labels[at] - 1).to_u64()] = .Some(match out[(labels[at] - 1).to_u64()] {
+            .None => (y, y + 1, x, x + 1)
+            .Some((y0, y1, x0, x1)) => (std.num.min(y0, y), std.num.max(y1, y + 1), std.num.min(x0, x), std.num.max(x1, x + 1))
+        })
+    }
+    out
+}
+
+@derive(Eq)
+pub enum Fit {
+    Labeled(i64, i64),
+    TooSmall,
+    Hidden,
+}
+
+/// `fit_labels`
+pub fn fit_labels(labels: [i64], width: i64, box_sizes: [(i64, i64)], max_clearance: i64, targets: Option<[Option<(f64, f64)>]>) -> Vec<Fit> {
+    let bounds = label_bounds(labels, width, box_sizes.len())
+    let results: Vec<Fit> = []
+    for i in 0..box_sizes.len() {
+        let (y0, y1, x0, x1): (i64, i64, i64, i64) = match bounds[i] {
+            .Some(b) => b
+            .None => {
+                results.push(Fit.Hidden)
+                continue
+            }
+        }
+        let crop = Mask.new(x1 - x0, y1 - y0)
+        for y in y0..y1 {
+            for x in x0..x1 { crop.set(x - x0, y - y0, labels[(y * width + x).to_u64()] == i.to_i64() + 1) }
+        }
+        let target: Option<(f64, f64)> = if (if targets is .Some(t) { t[i] } else { Option<(f64, f64)>.None }) is .Some((x, y)) { .Some((x - x0.to_f64(), y - y0.to_f64())) } else { .None }
+        results.push(match place_box(crop, box_sizes[i].0, box_sizes[i].1, max_clearance, target) {
+            .Some((x, y)) => .Labeled(x + x0, y + y0)
+            .None => Fit.TooSmall
+        })
+    }
+    results
+}
+
+/// `leader_endpoint` (`_nearest_on_box`)
+pub fn leader_endpoint(anchor: (f64, f64), position: (i64, i64), size: (i64, i64)) -> (f64, f64) {
+    let (x, y) = position
+    (
+        anchor.0.max(x.to_f64()).min((x + size.0 - 1).to_f64()),
+        anchor.1.max(y.to_f64()).min((y + size.1 - 1).to_f64()),
+    )
+}
+
+priv fn length(a: (f64, f64), b: (f64, f64)) -> f64 { (b.0 - a.0).hypot(b.1 - a.1) }
+
+/// `_segment_hits`
+priv fn segment_hits(mask: Mask, start: (f64, f64), end: (f64, f64)) -> i64 {
+    let skip = 4.0
+    let long = length(start, end)
+    if long <= skip { return 0 }
+    let steps = (long / 2.0).to_i64() + 1
+    let hits = 0
+    for k in 0..steps + 1 {
+        let t = k.to_f64() / steps.to_f64()
+        if t * long < skip { continue }
+        let (x, y) = (even(start.0 + (end.0 - start.0) * t), even(start.1 + (end.1 - start.1) * t))
+        if x >= 0 && x < mask.width && y >= 0 && y < mask.height && mask.get(x, y) { hits += 1 }
+    }
+    hits
+}
+
+priv fn mark_segment(mut mask: Mask, start: (f64, f64), end: (f64, f64), radius: i64) {
+    let steps = (length(start, end) / 2.0).to_i64() + 1
+    for k in 0..steps + 1 {
+        let t = k.to_f64() / steps.to_f64()
+        let (x, y) = (even(start.0 + (end.0 - start.0) * t), even(start.1 + (end.1 - start.1) * t))
+        mask.fill(x - radius, x + radius + 1, y - radius, y + radius + 1)
+    }
+}
+
+pub struct Leader {
+    position: (i64, i64),
+    clear: bool,
+}
+
+/// `place_leader_labels`, with its defaults `gap=4, angles=24, extra_rings=3`.
+pub fn place_leader_labels(occupied: Mask, anchors: [(f64, f64)], box_sizes: [(i64, i64)], blocked: [(i64, i64, i64, i64)], away_from: Option<(f64, f64)>, prefer_angles: Option<[f64]>) -> Vec<Leader> {
+    let (gap, angles, extra_rings) = (4i64, 24i64, 3i64)
+    let (width, height) = (occupied.width, occupied.height)
+    let table = Table.of(occupied)
+    let boxes = Mask.new(width, height)
+    let lines = Mask.new(width, height)
+    for (x, y, w, h) in blocked { boxes.fill(x - gap, x + w + gap, y - gap, y + h + gap) }
+    let results: Vec<Leader> = []
+    let number: u64 = 0
+    for i in 0..std.num.min(anchors.len(), box_sizes.len()) {
+        let (anchor, w, h) = (anchors[i], box_sizes[i].0, box_sizes[i].1)
+        let base_ = match (prefer_angles, away_from) {
+            (.Some(a), _) => a[number]
+            (.None, .Some(from)) if anchor != from => (anchor.1 - from.1).atan2(anchor.0 - from.0)
+            _ => -std.f64.PI / 4.0
+        }
+        let offsets: Vec<i64> = [0i64]
+        for step in 1..angles / 2 + 1 {
+            offsets.push(step)
+            offsets.push(-step)
+        }
+        offsets.truncate(angles.to_u64())
+        let unit = {
+            let out: Vec<(f64, f64)> = []
+            for k in offsets {
+                let angle = base_ + 2.0 * std.f64.PI * k.to_f64() / angles.to_f64()
+                out.push((angle.cos(), angle.sin()))
+            }
+            out
+        }
+        let radius = std.num.max(w, h).to_f64() / 2.0 + gap.to_f64() + 4.0
+        let step = (h.to_f64() / 2.0).max(4.0)
+        let limit = width.to_f64().hypot(height.to_f64())
+        // (line crossings, ring, order, x, y) and (box crossings, on lines, overlap, ring, x, y)
+        let clear: Option<[i64; 5]> = .None
+        let fallback: Option<[i64; 6]> = .None
+        let stop: Option<i64> = .None
+        let ring = 0i64
+        while (radius <= limit && (if stop is .Some(s) { ring <= s } else { true })) {
+            for order in 0..unit.len() {
+                let x = even(anchor.0 + radius * unit[order].0 - w.to_f64() / 2.0)
+                let y = even(anchor.1 + radius * unit[order].1 - h.to_f64() / 2.0)
+                if x < 1 || y < 1 || x + w >= width || y + h >= height { continue }
+                if boxes.any(x, y, w, h) { continue }
+                let end = leader_endpoint(anchor, (x, y), (w, h))
+                let crossings = segment_hits(boxes, anchor, end)
+                let overlap = table.sum(x, y, w, h)
+                let on_lines = lines.count(x, y, w, h)
+                if overlap == 0 && crossings == 0 && on_lines == 0 {
+                    let key: [i64; 5] = [segment_hits(lines, anchor, end), ring, order.to_i64(), x, y]
+                    if (if clear is .Some(c) { seq.less(key, c) } else { true }) { clear = .Some(key) }
+                    if stop.is_none() { stop = .Some(ring + extra_rings) }
+                    if key[0] == 0 {
+                        stop = if stop is .Some(s) { .Some(std.num.min(s, ring)) } else { .None }
+                    }
+                } else {
+                    let key: [i64; 6] = [crossings, on_lines, overlap, ring, x, y]
+                    if (if fallback is .Some(f) { seq.less(key, f) } else { true }) { fallback = .Some(key) }
+                }
+            }
+            radius += step
+            ring += 1
+        }
+        let (x, y, is_clear): (i64, i64, bool) = match (clear, fallback) {
+            (.Some(c), _) => (c[3], c[4], true)
+            (.None, .Some(f)) => (f[4], f[5], false)
+            _ => (
+                (anchor.0 - w.to_f64() / 2.0).max(0.0).min(std.num.max((width - w), 0).to_f64()).to_i64(),
+                (anchor.1 - h.to_f64() / 2.0).max(0.0).min(std.num.max((height - h), 0).to_f64()).to_i64(),
+                false,
+            )
+        }
+        boxes.fill(x - gap, x + w + gap, y - gap, y + h + gap)
+        mark_segment(mut lines, anchor, leader_endpoint(anchor, (x, y), (w, h)), 1)
+        results.push(Leader { position: (x, y), clear: is_clear })
+        number += 1
+    }
+    results
+}
+
+/// `interior_point`: the deepest pixel of the mask.
+pub fn interior_point(mask: Mask) -> Option<(i64, i64)> {
+    let (x0, x1, y0, y1): (i64, i64, i64, i64) = (mask.width, -1, mask.height, -1)
+    for y in 0..mask.height {
+        for x in 0..mask.width {
+            if mask.get(x, y) {
+                x0 = std.num.min(x0, x)
+                x1 = std.num.max(x1, x)
+                y0 = std.num.min(y0, y)
+                y1 = std.num.max(y1, y)
+            }
+        }
+    }
+    if x1 < 0 { return .None }
+    let crop = Mask.new(x1 - x0 + 1, y1 - y0 + 1)
+    for y in y0..y1 + 1 { for x in x0..x1 + 1 { crop.set(x - x0, y - y0, mask.get(x, y)) } }
+    if place_box(crop, 1, 1, std.num.max(crop.width, crop.height), .None) is .Some((x, y)) { .Some((x + x0, y + y0)) } else { .None }
+}
+
+/// `LabelStyle`
+pub struct LabelStyle {
+    font_size: i64,
+    padding: i64,
+    border: i64,
+    radius: i64,
+}
+
+pub fn LabelStyle.new(width: i64, height: i64, font_size: Option<i64>) -> LabelStyle {
+    let size = if font_size is .Some(s) && s != 0 { s } else { label_font_size(width, height) }
+    LabelStyle {
+        font_size: size,
+        padding: std.num.max((size / 4), 2),
+        border: std.num.max((size / 12), 1),
+        radius: std.num.max((size / 4), 2),
+    }
+}
+
+pub fn LabelStyle.box_size(label_style: LabelStyle, text_: str) -> Result<(i64, i64), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let b = render.canvas.textbbox(text_, label_style.font_size)?
+    .Ok((b[2] - b[0] + 2 * label_style.padding, b[3] - b[1] + 2 * label_style.padding))
+}
+
+pub fn LabelStyle.draw(label_style: LabelStyle, image: render.canvas.Canvas, text_: str, position: (i64, i64)) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let b = render.canvas.textbbox(text_, label_style.font_size)?
+    let (w, h) = label_style.box_size(text_)?
+    let (x, y) = position
+    image.rounded([x, y, x + w - 1, y + h - 1], label_style.radius, label_style.border, [255, 255, 255], [25, 25, 25])?
+    image.text(x + label_style.padding - b[0], y + label_style.padding - b[1], text_, label_style.font_size, [20, 20, 20])
+}

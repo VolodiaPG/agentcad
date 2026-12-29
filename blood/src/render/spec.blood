@@ -1,0 +1,124 @@
+// view_spec.py, and `parse_section_spec` of viewer_config.py.
+namespace render.spec
+
+pub const ALL_VIEWS: [str; 4] = ["front", "right", "top", "iso"]
+
+pub const NAMED_VIEWS: [str; 8] = ["front", "back", "left", "right", "top", "bottom", "iso", "lower_iso"]
+
+/// `', '.join(sorted(NAMED_VIEWS))`
+priv const SORTED: str = "back, bottom, front, iso, left, lower_iso, right, top"
+
+priv fn named(word: str) -> bool { seq.any(NAMED_VIEWS, { v => v == word }) }
+
+/// Python's `float()`, without its underscores between digits, which the caller hands over.
+pub fn float(text_: str) -> Option<f64> { text.float(text_.trim_view()) }
+
+/// `parse_view_spec`. An angle that is not finite is refused: Python stops with a traceback when it names the file.
+pub fn parse_view_spec(spec: str) -> Result<Vec<render.scene.View>, str> {
+    let parts: Vec<str> = [p.trim_view().to_owned() for p in std.text.split_views(spec, ",")]
+    if parts.len() == 1 && parts[0] == "all" { return .Ok([render.scene.View.Named(v.clone()) for v in ALL_VIEWS]) }
+    if (seq.all(parts, { p => named(p) })) { return .Ok([render.scene.View.Named(p.clone()) for p in parts]) }
+    if (seq.any(parts, { p => p.contains(":") })) {
+        let result: Vec<render.scene.View> = []
+        for p in parts {
+            if named(p) {
+                result.push(.Named(p.clone()))
+                continue
+            }
+            match text.split_once(p, ":") {
+                .Some((a, e)) => match parse_view_spec_angle(a, e) {
+                    .Some(v) => result.push(v)
+                    .None => return .Err("Invalid angle spec '${p}'. Use 'azimuth:elevation'.")
+                }
+                .None => return .Err("Invalid view '${p}' in spec '${spec}'. Named views: ${SORTED}. Custom angles: 'azimuth:elevation'.")
+            }
+        }
+        return .Ok(result)
+    }
+    if parts.len() == 2 { if parse_view_spec_angle(parts[0], parts[1]) is .Some(v) { return .Ok([v]) } }
+    .Err("Invalid view spec '${spec}'. Use named views (${SORTED}), 'all', or 'azimuth:elevation'.")
+}
+
+priv fn parse_view_spec_angle(a: str, e: str) -> Option<render.scene.View> {
+    match (float(a), float(e)) {
+        (.Some(a), .Some(e)) if a.is_finite() && e.is_finite() => .Some(.Angle(a, e))
+        _ => .None
+    }
+}
+
+@derive(Eq)
+pub struct Section {
+    axis: u32,
+    flip: bool,
+    offset_mm: Option<f64>,
+}
+
+/// `(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?` after an optional sign, as a whole.
+priv fn is_number(text_: str) -> bool {
+    let b = text.bytes(text_)
+    let i: u64 = if (match seq.first(b) { .Some('+') | .Some('-') => true, _ => false }) { 1 } else { 0 }
+    let whole = is_number_digits(b, mut i)
+    let fraction: u64 = 0
+    if i < b.len() && b[i] == '.' {
+        i += 1
+        fraction = is_number_digits(b, mut i)
+    }
+    if whole == 0 && fraction == 0 { return false }
+    if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        if i < b.len() && (b[i] == '+' || b[i] == '-') { i += 1 }
+        if is_number_digits(b, mut i) == 0 { return false }
+    }
+    i == b.len()
+}
+
+priv fn is_number_digits(b: [u8], mut i: u64) -> u64 {
+    let start = i
+    while i < b.len() && std.text.is_ascii_digit(b[i]) { i += 1 }
+    i - start
+}
+
+/// `parse_section_spec` for ASCII text. None stands for `off`.
+pub fn parse_section_spec(spec: str, flip: Option<bool>) -> Result<Option<Section>, str> {
+    // Python's `\s` and `str.strip` also count these four controls.
+    let cleaned = text.trim_matches_by(spec, { c => parse_section_spec_blank(c) })
+    if cleaned.is_empty() {
+        return .Err("Section spec must be non-empty (e.g. 'x', 'y=0', 'z=12.5', '-x=5', or 'off').")
+    }
+    if (seq.any(["off", "none", "false", "disable", "disabled"], { w => w == cleaned.lower() })) {
+        if seq.is(flip, true) { return .Err("Cannot combine --section off with --section-flip.") }
+        return .Ok(.None)
+    }
+    let minus = cleaned.starts_with("-")
+    let rest: view str = if minus || cleaned.starts_with("+") { text.trim_start_matches_by(cleaned[1..], { c => parse_section_spec_blank(c) }) } else { cleaned }
+    let axis = match ({
+        let found: Option<u32> = .None
+        for item in rest.chars() {
+            found = .Some(item)
+            break
+        }
+        found
+    }) {
+        .Some(c) if "xyzXYZ".contains(text.of_char(c)) => text.lower_ascii(c)
+        _ => return .Err(parse_section_spec_invalid(spec))
+    }
+    let rest = text.trim_start_matches_by(rest[1..], { c => parse_section_spec_blank(c) })
+    let offset_mm: Option<f64> = if rest.is_empty() { .None } else {
+        let number: view str = match text.strip_prefix(rest, "=") {
+            .Some(n) => text.trim_start_matches_by(n, { c => parse_section_spec_blank(c) })
+            .None => return .Err(parse_section_spec_invalid(spec))
+        }
+        if !is_number(number) { return .Err(parse_section_spec_invalid(spec)) }
+        let value = match text.float(number) { .Some(v) => v, .None => return .Err(parse_section_spec_invalid(spec)) }
+        if !value.is_finite() { return .Err("Invalid section offset in '${spec}'. Expected a finite number in mm.") }
+        .Some(value)
+    }
+    let flip = match flip { .None => minus, .Some(f) => minus != f }
+    .Ok(.Some(Section { axis, flip, offset_mm }))
+}
+
+priv fn parse_section_spec_blank(c: u32) -> bool { text.is_space(c) || (c >= 28 && c <= 31) }
+
+priv fn parse_section_spec_invalid(spec: str) -> str {
+    "Invalid section spec '${spec}'. Expected AXIS[=OFFSET_MM] such as 'x', 'y=0', 'z=10.5', '-x=5', or 'off'."
+}

@@ -1,0 +1,89 @@
+# Native agentcad
+
+This folder holds a rewrite of agentcad in [Blood](https://github.com/anomalyco/blood), a compiled language. It builds a program for Macs with Apple silicon. The rewrite is experimental and is not part of the Python package. Blood itself is a very early release, so a new version of it can need changes here.
+
+The native program answers the commands that are ported. It starts the Python package for every other command, so `build/bin/agentcad` always accepts the full command line.
+
+| Folder | Contents |
+|---|---|
+| `base` | JSON, number formats, hashes, paths, time and file locks, with Python's behavior, and their tests |
+| `src/agentcad` | The program with its table of commands |
+| `src/cmdline` | The argument parser. It reads `data/texts/cli.json`, which comes from the Python CLI |
+| `src/project` | Project discovery, manifests, the printed response and the session log |
+| `src/cmd_*` | One folder for each command or group of commands |
+| `src/agentcad_mcp`, `src/mcp` | The MCP server |
+| `src/probes` | A program that calls library functions directly, for the comparison |
+| `native/kernel` | The geometry library: OpenCascade behind one JSON call, written in C++ |
+| `native/*.c` | System calls that Blood's library does not have |
+| `data` | The texts that the programs contain. `embed.sh` turns them into Blood source files in `texts` |
+| `parity` | The comparison with the Python CLI |
+| `tools` | Scripts that extract texts and options from the Python package |
+
+## Build and compare
+
+You need Blood 0.0.26, the version that `package.blood` names. Its `blood` command must be on `PATH`. You also need the command line tools of Xcode, cmake, ninja, and a Python that has agentcad's dependencies.
+
+```sh
+./opencascade.sh
+./build.sh
+parity/all.sh
+```
+
+Run `opencascade.sh` once. It downloads OpenCascade 7.8.1 and compiles it in `build/opencascade`, which takes about 10 minutes. After that, `build.sh` builds all programs in less than a minute.
+
+`parity/all.sh` runs every comparison with the Python CLI and prints what differs. It runs six comparisons at once and takes several minutes. To run only some of them, name them: `parity/all.sh run export`.
+
+`nix build` in the folder above does the same as `build.sh`. It downloads the compiler too, which `package.nix` names.
+
+## Test
+
+```sh
+./embed.sh
+blood check
+blood lint
+blood test
+```
+
+The tests are in `base/*_tests.blood`. Some of them draw random input and make sure that a rule holds for all of it:
+
+| Module | Rule |
+|---|---|
+| `json_text` | Whatever text is written into a JSON string, it is read back as the same text. The writer adds only printable ASCII |
+| `versions` | The number of a new version belongs to no version folder and to no record. A folder's name always shows its number again |
+| `voxels` | Each region of a grid has the cells that its definition says, and the cells at its surface are those with an open side |
+
+To draw more input, run `blood test --seeds 1000`.
+
+## Drawing
+
+The native program draws on the GPU. Its images differ from Python's in a few edge pixels, because Python draws in software. The `projection_comparison` values of `run` and `diff` are counted from such images, so their last digit can differ too. If there is no GPU, as on most virtual machines, the program also draws in software. Set `AGENTCAD_SOFTWARE_RENDERING=1` to ask for that, for example to get exactly Python's pixels.
+
+The comparisons set it. `parity/images.py` makes sure that the software images equal Python's, and that the GPU images are close to them.
+
+## Cached STEP files
+
+Reading a STEP file is often the slowest step of a command. So the program keeps each shape that it read in `~/.cache/agentcad/step`, and later commands load it from there in a few milliseconds. The name of a cache file is the SHA-256 of the STEP file's content, so a changed STEP file is always read again. You can delete the folder at any time.
+
+A shape is kept only if it loads exactly as it was, to the last digit. Shapes with offset surfaces can't be kept, so the program reads their STEP files each time. The cache has at most about 512 MB or 4,096 files, and the oldest files go first. Assemblies that are read with their part names and colors don't use it, and neither do the commands that Python answers.
+
+`parity/step_cache.py` makes sure that the answers, pictures and meshes are the same with and without the cache.
+
+## Port a command
+
+1. Read the Python source of the command and of every function that it calls. Never guess a file name, a key or a constant.
+2. Add a folder `src/cmd_NAME` with `pub fn run(mut ctx: project.Ctx, args: cmdline.Args)`. Put code that several commands need in a folder of its own.
+3. Write cases in `parity/cases/NAME.py` that cover each option, each error and each kind of project. Add projects to `parity/projects.py`.
+4. Add the command to `run_command` in `src/agentcad/main.blood`. Build, and compare it: `python parity/compare.py parity/cases/NAME.py --time`.
+5. Fail with `project.Stop.Defer` for a part that is not ported. Do it before the command prints or writes anything. Mark the case with `"defer": True`.
+
+A case may list keys in `ignore`, and needs a comment that says why the values differ. A case that passes for the wrong reason is worse than one that fails, so make sure that each setup really makes the state that its name says.
+
+## Notes on the language
+
+- `blood guide` prints the documentation, and `blood guide traps` lists common mistakes.
+- A file starts with its `namespace` and needs no imports. `blood map --sig 'json.*'` lists what a namespace offers.
+- A function lists what it uses of the system after `needs`, and its errors after `fails`.
+- `blood build` finds some errors that `blood check` does not find. So build before you commit.
+- Blood can't read a file into a program when it builds it. Put such a file in `data/NAMESPACE`, and `embed.sh` makes a constant of it.
+- Blood rounds an exact half away from zero in most number formats, and Python rounds it to the even digit. Use `pyfmt` for numbers that a user sees.
+- Blood's authors say that its cryptography is not audited. The program uses only its SHA-256. HTTPS goes through the libcurl of macOS.

@@ -1,0 +1,139 @@
+// What the geometry modules share: kernel calls on a shape, and Python's arithmetic where Blood's differs.
+namespace geom_base
+
+/// A shape held by the kernel.
+@derive(Copy)
+pub struct Shape {
+    at0: i64,
+}
+
+/// Runs a kernel operation on a shape, with more request fields.
+pub fn ask(op: str, shape: Shape, move more: Vec<(str, json.Json)>) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let items: Vec<(str, json.Json)> = [("shape", json.Json.Int(shape.at0))]
+    items.append_move(std.mem.take(mut more))
+    kernel.call(op, json.obj(items))
+}
+
+/// A number field of a kernel answer.
+pub fn num(row: json.Json, key: str) -> f64 { row.num_at(key) ?? std.f64.NAN }
+
+/// A list field of a kernel answer.
+pub fn list(row: json.Json, key: str, none: [json.Json] = []) -> [json.Json] from { row, none } {
+    match row.get(key) { .Some(v) => v.items(none), .None => none }
+}
+
+/// Three numbers from a kernel point.
+pub fn point(value: Option<view json.Json>) -> [f64; 3] {
+    let items = match value { .Some(v) => v.items(), .None => [] }
+    [point_at(items, 0), point_at(items, 1), point_at(items, 2)]
+}
+
+priv fn point_at(items: [json.Json], i: u64) -> f64 { (if seq.get(items, i) is .Some(v) { v.num() } else { Option<f64>.None }) ?? std.f64.NAN }
+
+/// `round(v, 4)`.
+pub fn round4(v: f64) -> f64 { pyfmt.round(v, 4) }
+
+/// `{"x": .., "y": .., "z": ..}`.
+pub fn xyz(p: [f64; 3]) -> json.Json { json.obj([("x", .Float(p[0])), ("y", .Float(p[1])), ("z", .Float(p[2]))]) }
+
+/// `{"x", "y", "z"}` rounded to 4 places.
+pub fn xyz4(p: [f64; 3]) -> json.Json { xyz([round4(p[0]), round4(p[1]), round4(p[2])]) }
+
+/// Python's `repr` of a list of numbers or strings.
+pub fn py_list(items: [json.Json]) -> str {
+    let shown: Vec<str> = [py_repr(v) for v in items]
+    "[${text.join(shown, ", ")}]"
+}
+
+/// Python's `str` of a JSON value as `f"{value}"` shows it inside a sentence.
+pub fn py_str(value: json.Json) -> str { match value { .Str(s) => s.clone(), other => py_repr(other) } }
+
+/// Python's `repr` of a JSON value.
+pub fn py_repr(value: json.Json) -> str {
+    match value {
+        .Null => "None"
+        .Bool(b) => if b { "True" } else { "False" }
+        .Str(s) => "'${s.replace("\\", "\\\\").replace("'", "\\'")}'"
+        .Arr(items) => py_list(items)
+        .Obj(items) => {
+            let shown: Vec<str> = ["${py_repr(.Str(k.clone()))}: ${py_repr(v)}" for (k, v) in items]
+            "{${text.join(shown, ", ")}}"
+        }
+        other => other.dumps()
+    }
+}
+
+priv fn two_product(x: f64, y: f64) -> (f64, f64) {
+    let z = x * y
+    (z, std.f64.fma(x, y, -z))
+}
+
+priv fn fast_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    (s, b - (s - a))
+}
+
+/// `math.dist` of two points, with CPython's compensated square root, so that limits compare alike.
+pub fn dist(a: [f64], b: [f64]) -> f64 {
+    let diffs: Vec<f64> = [(a[i] - b[i]).abs() for i in 0..std.num.min(a.len(), b.len())]
+    let max = 0.0
+    for d in diffs {
+        if d.is_nan() { return std.f64.NAN }
+        if d > max { max = d }
+    }
+    if max.is_infinite() || max == 0.0 { return max }
+    // 2 to the minus exponent of `max`, as frexp gives it.
+    let exponent = max.log2().floor().to_i32() + 1
+    let exponent: i32 = if max >= num.powi(2.0, exponent) { exponent + 1 } else if max < num.powi(2.0, exponent - 1) { exponent - 1 } else { exponent }
+    if exponent < -1000 || exponent > 1000 {
+        return {
+            let total: f64 = 0.0
+            for d in diffs { total += (d / max) * (d / max) }
+            total
+        }.sqrt() * max
+    }
+    let scale = num.powi(2.0, -exponent)
+    let sum = 1.0
+    let low1 = 0.0
+    let low2 = 0.0
+    for d in diffs {
+        let x = d * scale
+        let (hi, lo) = two_product(x, x)
+        let (s, e) = fast_sum(sum, hi)
+        sum = s
+        low1 += lo
+        low2 += e
+    }
+    let h = (sum - 1.0 + (low1 + low2)).sqrt()
+    let (hi, lo) = two_product(-h, h)
+    let (s, e) = fast_sum(sum, hi)
+    sum = s
+    low1 += lo
+    low2 += e
+    let x = sum - 1.0 + (low1 + low2)
+    h += x / (2.0 * h)
+    h / scale
+}
+
+/// Python's `round(x)` to a whole number: ties go to even. The result of -0.3 is 0, not -0.
+pub fn round_even(x: f64) -> f64 {
+    let down = x.floor()
+    let over = x - down
+    let whole = if over > 0.5 { down + 1.0 } else if over < 0.5 { down } else if (down / 2.0).floor() * 2.0 == down { down } else { down + 1.0 }
+    whole + 0.0
+}
+
+/// `sum(values)` of floats as CPython 3.12 adds them, with the lost low parts carried along.
+pub fn sum(values: [f64]) -> f64 {
+    let total = 0.0
+    let low = 0.0
+    for x in values {
+        let t = total + x
+        if total.abs() >= x.abs() { low += (total - t) + x } else { low += (x - t) + total }
+        total = t
+    }
+    if low != 0.0 && low.is_finite() { total + low } else { total }
+}
+
+/// SHA-256 as hex.
+pub fn sha256(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }

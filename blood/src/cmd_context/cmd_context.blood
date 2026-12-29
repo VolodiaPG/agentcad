@@ -1,0 +1,265 @@
+// `agentcad context` (commands/context.py, recovery.py, and the status half of instructions.py and skill.py).
+namespace cmd_context
+
+/// The fingerprint in the first complete guide marker.
+priv fn installed_fingerprint(text_: str) -> Option<view str> {
+    let rest: view str = text_
+    while text.find(rest, "<!-- agentcad-guide: ") is .Some(at) {
+        rest = rest[at + 21..]
+        let size = {
+            let count: u64 = 0
+            for b in text.bytes(rest) {
+                if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { break }
+                count += 1
+            }
+            count
+        }
+        if size > 0 && rest[size..].starts_with(" -->") { return .Some(rest[..size]) }
+    }
+    .None
+}
+
+priv fn instructions_status(root: str, runtime: str) -> json.Json needs { std.sys.Fs } fails { project.Stop } {
+    let files_: Vec<(str, json.Json)> = []
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let .Some(data) = (try files.read(paths.join(root, name))).ok() else { continue }
+        // Python falls back to the locale's encoding.
+        let text_ = match text.utf8(data) { .Some(v) => v, .None => fail project.Stop.Defer }
+        if !text_.contains("<!-- agentcad:start -->") { continue }
+        files_.push((
+            name.clone(),
+            .Str(if seq.is(installed_fingerprint(text_), texts.fingerprint(runtime)) { "current" } else { "stale" }),
+        ))
+    }
+    let state = if files_.is_empty() { "missing" } else if (seq.any(files_, { pair => text.is(pair.1.str(), "current") })) { "current" } else { "stale" }
+    json.obj([("state", .Str(state.clone())), ("files", .Obj(files_))])
+}
+
+priv fn skill_status(root: str, runtime: str) -> json.Json needs { std.sys.Fs } fails { project.Stop } {
+    let path = paths.join(root, ".claude/skills/agentcad/SKILL.md")
+    let state = match (try files.read(path)) {
+        .Err(_) => "missing"
+        .Ok(data) => if ((match text.utf8(data) { .Some(v) => v, .None => fail project.Stop.Defer }) == texts.skill(runtime)) { "current" } else { "stale" }
+    }
+    json.obj([("state", .Str(state.clone())), ("path", .Str(path.clone()))])
+}
+
+/// `v3_label` gives 3 and "label"; `v3` gives 3 and "v3".
+priv fn version_folder(name: str) -> Option<(i64, str)> {
+    let rest = text.strip_prefix(name, "v")?
+    let size = {
+        let count: u64 = 0
+        for b in text.bytes(rest) {
+            if !std.text.is_ascii_digit(b) { break }
+            count += 1
+        }
+        count
+    }
+    let number = text.int(rest[..size])?
+    if number < 1 { return .None }
+    let tail = rest[size..]
+    if tail.is_empty() { return .Some((number, text.copy(name))) }
+    let label = text.strip_prefix(tail, "_")?
+    if label.is_empty() || label.contains("\n") { .None } else { .Some((number, label.to_owned())) }
+}
+
+priv fn success(row: Option<view json.Json>) -> bool {
+    if row is .Some(r) && r.get("status") is .Some(s) { text.is(s.str(), "success") } else { true }
+}
+
+/// Version folders whose history is incomplete. It only reads.
+pub fn recovery_summary(root: str, manifest: json.Json) -> json.Json needs { std.sys.Fs } {
+    let versions_ = if manifest.get("versions") is .Some(v) { v.items().to_vec() } else { [] }
+    let folders: Vec<(i64, str, str)> = []
+    if (try std.sys.Fs.list(root)) is .Ok(entries) {
+        for entry in entries {
+            if !(entry.kind == .Dir) { continue }
+            let name = entry.name.clone()
+            if version_folder(name) is .Some((number, label)) { folders.push((number, name, label)) }
+        }
+    }
+    folders.sort()
+    let candidates: Vec<json.Json> = []
+    for (number, name, inferred) in folders {
+        // The last of two entries with one path wins, as in the dict that Python builds.
+        let entry: Option<view json.Json> = {
+            let found: Option<view json.Json> = .None
+            for back in 0..versions_.len() {
+                let v = versions_[versions_.len() - 1 - back]
+                if recovery_summary_trimmed(v) == name {
+                    found = .Some(versions_[versions_.len() - 1 - back])
+                    break
+                }
+            }
+            found
+        }
+        let step = paths.join(paths.join(root, name), "output.step")
+        let meta = paths.join(paths.join(root, name), "meta.json")
+        let (metadata, corrupt): (Option<json.Json>, bool) = if !files.exists(meta) { (.None, false) } else {
+            match project.read_json(meta) { .Ok(m) if m.is_obj() => (.Some(m), false), _ => (.None, true) }
+        }
+        let issues: Vec<str> = []
+        if entry.is_none() { issues.push("missing_manifest_entry") }
+        if corrupt { issues.push("corrupt_metadata") } else if metadata.is_none() { issues.push("missing_metadata") }
+        if (entry.is_none() || metadata.is_none() || success(entry) || success(seq.as_view(metadata)))
+            && !files.is_file(step) { issues.push("missing_core_step") }
+        if (seq.any(versions_, { v => seq.is(v.int_at("version"), number) && recovery_summary_trimmed(v) != name })) { issues.push("version_number_conflict") }
+        if ({
+            let count: u64 = 0
+            for f in folders { if f.0 == number { count += 1 } }
+            count
+        } > 1) { issues.push("duplicate_version_number") }
+        if (if entry is .Some(e) { !seq.is(e.int_at("version"), number) } else { false }) { issues.push("manifest_version_mismatch") }
+        if (if metadata is .Some(m) && m.get("version") is .Some(n) { !seq.is(n.int(), number) } else { false }) { issues.push("metadata_version_mismatch") }
+        if issues.is_empty() { continue }
+        let label = (if recovery_summary_named(entry) is .Some(first) { Option<json.Json>.Some(first) } else { recovery_summary_named(seq.as_view(metadata)) }) ?? .Str(inferred.clone())
+        let blocked = seq.any(issues, { i => text.among(i, [
+            "version_number_conflict",
+            "duplicate_version_number",
+            "manifest_version_mismatch",
+            "metadata_version_mismatch",
+        ]) })
+        let recoverable = files.is_file(step) && !corrupt && !blocked && success(entry) && success(seq.as_view(metadata))
+        let row = json.obj([
+            ("version", .Int(number)),
+            ("label", label),
+            ("path", .Str("${name}/")),
+            ("step", if files.is_file(step) { .Str("${name}/output.step") } else { json.Json.Null }),
+            ("issues", json.arr(issues)),
+            ("recoverable", .Bool(recoverable)),
+        ])
+        if recoverable { row.set("recovery_command", .Str("agentcad recover ${name}")) }
+        candidates.push(row)
+    }
+    let recoverable: u64 = {
+        let count: u64 = 0
+        for c in candidates { if seq.is(c.bool_at("recoverable"), true) { count += 1 } }
+        count
+    }
+    json.obj([
+        ("status", .Str(if candidates.is_empty() { "clean" } else { "needed" })),
+        ("candidate_count", .Int(candidates.len().to_i64())),
+        ("recoverable_count", .Int(recoverable.to_i64())),
+        ("candidates", .Arr(candidates)),
+    ])
+}
+
+priv fn recovery_summary_trimmed(v: json.Json) -> str { text.trim_end_matches(v.str_at("path") ?? "", "/").to_owned() }
+
+priv fn recovery_summary_named(row: Option<view json.Json>) -> Option<json.Json> {
+    (if ((if row is .Some(r) { r.get("label") } else { Option<view json.Json>.None })) is .Some(l) && l.truthy() { Option<view json.Json>.Some(l) } else { Option<view json.Json>.None }).cloned()
+}
+
+/// The delivery state of each version that has saved specification checks.
+priv fn artifact_readiness(ctx: project.Ctx, versions_: [json.Json]) -> Vec<json.Json> needs { std.sys.Fs } fails { versioning.Error } {
+    let rows: Vec<json.Json> = []
+    for v in versions_ {
+        let folder = ctx.layout.version_dir(v) catch { f => fail versioning.Error.value(f.message) }
+        let step = paths.join(folder, "output.step")
+        if !files.is_file(step) || changes_core.intent.read_checks(step).is_empty() { continue }
+        // Python stops with a traceback on corrupt metadata. Without it, there is no evidence that the geometry is ready.
+        let meta = project.read_json(paths.join(folder, "meta.json")).unwrap_or(json.Json.Null)
+        let geometry = (if artifact_readiness_saved(meta, "geometry_readiness") is .Some(first) { Option<json.Json>.Some(first) } else { artifact_readiness_saved(meta, "delivery_readiness") }) ?? json.obj([])
+        let digest = sha256.file(step) catch { e => fail versioning.Error.os(e, step) }
+        if !text.is(geometry.str_at("artifact_sha256"), digest) {
+            geometry.set("ready", .Bool(false))
+            geometry.set("blocking_reasons", json.arr(["geometry_evidence_stale"]))
+        }
+        let row = json.obj([
+            ("version", artifact_readiness_field(v, "version")),
+            ("label", artifact_readiness_field(v, "label")),
+            ("delivery_readiness", geometry),
+        ])
+        changes_core.intent.project_intent(mut row, step)?
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn artifact_readiness_saved(meta: json.Json, key: str) -> Option<json.Json> {
+    (if meta.get(key) is .Some(g) && g.truthy() { Option<view json.Json>.Some(g) } else { Option<view json.Json>.None }).cloned()
+}
+
+priv fn artifact_readiness_field(v: json.Json, key: str) -> json.Json { v.at(key).to_owned() }
+
+priv fn working_change(root: str) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+    let store = changes_core.store.ChangeStore.new(root)
+    let working = store.working_revision_id()?
+    let revision: view str = match working.str() { .Some(v) => v, .None => fail versioning.Error.value("no working revision is selected") }
+    let saved = store.read(revision)?
+    let checks = store.read_checks(revision)?
+    let request = versioning.need(saved, "request")?
+    let state = (if checks.some("receipt") is .Some(r) { r.get("validation_state") } else { Option<view json.Json>.None }).cloned() ?? .Str("pending")
+    json.obj([
+        ("revision_id", versioning.need(request, "revision_id")?.to_owned()),
+        ("promotion_mode", versioning.need(request, "promotion_mode")?.to_owned()),
+        ("status", versioning.need(saved, "status")?.to_owned()),
+        ("validation_state", state),
+    ])
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let opted_in = args.flag("experimental_changes")
+    let manifest = changes_core.experimental.manifest(mut ctx, opted_in)?
+    let root = ctx.layout.build_root.clone()
+    let versions_ = if manifest.get("versions") is .Some(v) { v.items().to_vec() } else { [] }
+    let runtime = ((if manifest.get("runtime") is .Some(r) && r.truthy() { r.str() } else { Option<view str>.None }) ?? "build123d").to_owned()
+    let instructions = instructions_status(ctx.layout.project_root, runtime)?
+    let skill = skill_status(ctx.layout.project_root, runtime)?
+    let option = if ctx.layout.configured() { " --build-dir ${shlex.quote(root.clone())}" } else { "" }
+    let actions: Vec<str> = []
+    if run_state(instructions) != "current" {
+        let what = if run_state(instructions) == "missing" { "install the agent guide into AGENTS.md/CLAUDE.md" } else { "refresh the outdated agent guide in AGENTS.md/CLAUDE.md" }
+        actions.push("agentcad instructions${option} install — ${what}")
+    }
+    if run_state(skill) != "current" {
+        let what = if run_state(skill) == "missing" { "install the Claude Code skill" } else { "refresh the outdated Claude Code skill" }
+        actions.push("agentcad skill${option} install — ${what}")
+    }
+    let rows = {
+        let out: Vec<json.Json> = []
+        for v in versions_ {
+            out.push(json.obj([
+                ("version", run_field(v, "version")),
+                ("label", run_field(v, "label")),
+                ("status", run_field(v, "status")),
+                ("path", run_field(v, "path")),
+                ("source", v.get("source").cloned() ?? .Str("script")),
+            ]))
+        }
+        out
+    }
+    let response = json.obj([
+        ("command", .Str("context")),
+        ("status", .Str("success")),
+        ("project", run_field(manifest, "name")),
+        ("tool_version", .Str(texts.version())),
+        ("current", run_field(manifest, "current")),
+        ("version_count", .Int(versions_.len().to_i64())),
+        ("versions", .Arr(rows)),
+        ("recovery", recovery_summary(root, manifest)),
+        (
+            "agent_setup",
+            json.obj([("guide_fingerprint", .Str(texts.fingerprint(runtime))), ("instructions", instructions), ("skill", skill)]),
+        ),
+    ])
+    let reviews_ = reviews.review_summary(root) catch { e => fail changes_core.experimental.stop(mut ctx, e, opted_in) }
+    let open = if reviews_.get("open_review_comments") is .Some(n) { n.truthy() } else { false }
+    response.update(reviews_)
+    let rows = artifact_readiness(ctx, versions_) catch { e => fail changes_core.experimental.stop(mut ctx, e, opted_in) }
+    if !rows.is_empty() { response.set("artifact_readiness", .Arr(rows)) }
+    if opted_in && files.exists(paths.join(root, ".agentcad/changes/working.json")) {
+        let working: json.Json = match move (try working_change(root)) {
+            .Ok(change) => change
+            .Err(e) => json.obj([("status", .Str("unavailable")), ("message", .Str(e.message))])
+        }
+        response.set("working_change", working)
+    }
+    if !actions.is_empty() { response.set("next_actions", json.arr(actions)) }
+    if open { response.set("review_next_action", .Str("agentcad review${option} list --status open")) }
+    changes_core.experimental.emit(mut ctx, response, opted_in)
+}
+
+priv fn run_state(report: json.Json) -> str { (report.str_at("state") ?? "").to_owned() }
+
+priv fn run_field(v: json.Json, key: str) -> json.Json { v.at(key).to_owned() }

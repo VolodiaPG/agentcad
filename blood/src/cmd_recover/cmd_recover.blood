@@ -1,0 +1,317 @@
+// `agentcad recover` (commands/recover.py).
+namespace cmd_recover
+
+/// A refusal that the command prints itself.
+priv fn refuse(mut ctx: project.Ctx, on: bool, status: str, reason: str, move fields: Vec<(str, json.Json)>) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    let out = json.obj([("command", .Str("recover")), ("status", .Str(text.copy(status))), ("reason", .Str(text.copy(reason)))])
+    out.update(json.obj(fields))
+    out.set("recovery_performed", .Bool(false))
+    changes_core.experimental.emit(mut ctx, out, on)
+    .Exit(1)
+}
+
+priv fn stop(mut ctx: project.Ctx, on: bool, move error: versioning.Error) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } { changes_core.experimental.stop(mut ctx, error, on) }
+
+priv fn entry_path(entry: json.Json) -> str {
+    text.trim_end_matches(if entry.get("path") is .Some(p) { versioning.py_str(p) } else { "" }, "/").to_owned()
+}
+
+priv fn number_is(value: json.Json, number: i64) -> bool { seq.is(value.num(), number.to_f64()) }
+
+priv fn first_truthy(a: Option<view json.Json>, b: Option<view json.Json>, name: str, move fallback: json.Json) -> json.Json {
+    for record in [a, b] {
+        if record is .Some(r) && r.get(name) is .Some(value) { if value.truthy() { return value.to_owned() } }
+    }
+    fallback
+}
+
+/// The names that match `source.*`.
+priv fn source_files(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = (try versioning.entries(path)).map { move e => [n for (n, _) in move e if n.starts_with("source.")] }.unwrap_or([])
+    names.sort()
+    names
+}
+
+priv fn modified(path: str) -> str needs { std.sys.Fs } {
+    let ns = match (try files.stat(path)) { .Ok(m) => m.modified.ns, .Err(_) => 0 }
+    // `fromtimestamp` rounds to microseconds.
+    clock.iso((ns + 500) / 1000 * 1000)
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let on = args.flag("experimental_changes")
+    if (try changes_core.experimental.guard_history(ctx.layout.build_root, on)) is .Err(e) { fail changes_core.experimental.stop(mut ctx, e, on) }
+    if ctx.layout.configured() {
+        if (try ctx.layout.read_manifest(false)) is .Err(f) { fail changes_core.experimental.fault(mut ctx, f, on) }
+    }
+    if (try ctx.layout.preflight()) is .Err(f) { fail changes_core.experimental.fault(mut ctx, f, on) }
+    let manifest = changes_core.experimental.manifest(mut ctx, on)?
+    let requested = (args.str("version_dir") ?? "").to_owned()
+    let parts: Vec<str> = [p.to_owned() for p in std.text.split_views(requested, "/") if !p.is_empty() && p != "."]
+    let parsed: Option<(i64, str)> = if !requested.starts_with("/") && parts.len() == 1 { versioning.parse_version_dir_name(parts[0]) } else { .None }
+    let (number, inferred): (i64, str) = match move parsed {
+        .Some(p) => p
+        .None => fail refuse(mut ctx, on, "error", "not_a_version_directory", [("message", .Str("Pass a direct project version directory such as v3_edit."))])
+    }
+    let name = parts[0].clone()
+    let project_dir = ctx.layout.build_root.clone()
+    let path = paths.join(project_dir, name)
+    let link = (try std.sys.Fs.stat(path)).map { move m => (m.kind == .Symlink) }.unwrap_or(false)
+    if !files.is_dir(path) || link {
+        let message = if link { "Version directory '${name}' must be a real direct project directory, not a symlink." } else { "Version directory '${name}' does not exist." }
+        fail refuse(mut ctx, on, "error", if link { "version_directory_symlink" } else { "version_directory_missing" }, [("message", .Str(message))])
+    }
+    if manifest.at("promotion_state").truthy() {
+        let state = changes_core.promotion.PromotionStore.new(project_dir).state(manifest) catch { e => {
+            let e = if e.kind is .Value | .Store {
+                versioning.Error.project(
+                    "promotion_history_unavailable",
+                    e.message,
+                    "Restore the promotion history before using legacy recovery.",
+                )
+            } else { e }
+            fail stop(mut ctx, on, e)
+        } }
+        for (_, operation) in state.at("operations").entries() {
+            if text.is(operation.at("materialization").at("dir_name").str(), name)
+                && !text.is(operation.at("result").at("outcome").str(), "promoted") {
+                let request = operation.at("request")
+                let out = json.obj([
+                    ("command", .Str("recover")),
+                    ("status", .Str("error")),
+                    ("reason", .Str("promotion_required")),
+                    ("request_key", request.at("request_key").to_owned()),
+                    ("revision_id", request.at("candidate").at("revision_id").to_owned()),
+                    (
+                        "message",
+                        .Str("These files belong to an unaccepted promotion operation; legacy recovery cannot accept them."),
+                    ),
+                    (
+                        "suggestion",
+                        .Str("Use promote with the original key to resume, or --status to inspect its refusal before a new attempt."),
+                    ),
+                ])
+                out.set("recovery_performed", .Bool(false))
+                out.set("current_advanced", .Bool(false))
+                changes_core.experimental.emit(mut ctx, out, on)
+                fail .Exit(1)
+            }
+        }
+    }
+    let relative = "${name}/"
+    let versions_ = manifest.at("versions").items()
+    let matching = seq.find(versions_, { e => entry_path(e) == name })
+    if (seq.find(versions_, { e => number_is(e.at("version"), number) && entry_path(e) != name }) is .Some(other)) {
+        let registered = other.at("path").to_owned()
+        let message = "Version ${number} already points to ${versioning.py_str(registered)}; no files were changed."
+        fail refuse(mut ctx, on, "conflict", "version_number_already_registered", [
+            ("version", .Int(number)),
+            ("path", .Str(relative)),
+            ("registered_path", registered),
+            ("message", .Str(message)),
+        ])
+    }
+    let matching_truthy = if matching is .Some(m) { m.truthy() } else { false }
+    if matching is .Some(entry) {
+        if matching_truthy && !number_is(entry.at("version"), number) {
+            fail refuse(mut ctx, on, "conflict", "manifest_version_mismatch", [
+                ("path", .Str(relative)),
+                ("directory_version", .Int(number)),
+                ("manifest_version", entry.at("version").to_owned()),
+                (
+                    "message",
+                    .Str("The directory and manifest disagree on the version number; no files were changed."),
+                ),
+            ])
+        }
+    }
+    let all = versioning.entries(project_dir) catch { e => fail stop(mut ctx, on, e) }
+    let duplicates = {
+        let out: Vec<str> = []
+        for pair in move all {
+            if files.is_dir(pair.1) && pair.0 != name
+                && seq.is(if versioning.parse_version_dir_name(pair.0) is .Some(v) { .Some(v.0) } else { .None }, number) { out.push(pair.0.clone()) }
+        }
+        out
+    }
+    duplicates.sort()
+    if !duplicates.is_empty() {
+        let listed: Vec<str> = [name.clone()]
+        listed.append_move(std.mem.take(mut duplicates))
+        fail refuse(mut ctx, on, "conflict", "duplicate_version_directories", [
+            ("version", .Int(number)),
+            ("paths", json.arr(listed)),
+            ("message", .Str("Multiple directories claim this version number; no files were changed.")),
+        ])
+    }
+    let meta_path = paths.join(path, "meta.json")
+    let existing: Option<json.Json> = .None
+    if files.exists(meta_path) {
+        match (try versioning.read_json(meta_path)) {
+            .Ok(v) if v.is_obj() => { existing = .Some(v) }
+            _ => fail refuse(mut ctx, on, "unrecoverable", "corrupt_metadata", [
+                ("path", .Str(relative)),
+                ("message", .Str("meta.json is corrupt; it was preserved and no history was changed.")),
+            ])
+        }
+    }
+    let present: Option<json.Json> = if existing is .Some(m) && m.truthy() { .Some(m.clone()) } else { .None }
+    if present is .Some(meta) {
+        if meta.get("version") is .Some(version) {
+            if !number_is(version, number) {
+                fail refuse(mut ctx, on, "conflict", "metadata_version_mismatch", [
+                    ("path", .Str(relative)),
+                    ("directory_version", .Int(number)),
+                    ("metadata_version", version.to_owned()),
+                    (
+                        "message",
+                        .Str("The directory and metadata disagree on the version number; no files were changed."),
+                    ),
+                ])
+            }
+        }
+        if (seq.any(["outputs", "core", "artifacts"], { k => (if meta.get(k) is .Some(v) { !v.is_obj() } else { false }) })) {
+            fail refuse(mut ctx, on, "unrecoverable", "corrupt_metadata", [
+                ("path", .Str(relative)),
+                (
+                    "message",
+                    .Str("meta.json has an invalid outputs/core/artifacts structure; it was preserved unchanged."),
+                ),
+            ])
+        }
+    }
+    if (matching_truthy && (if matching is .Some(m) { failed(m) } else { false })) {
+        fail refuse(mut ctx, on, "conflict", "manifest_status_not_success", [
+            ("path", .Str(relative)),
+            ("message", .Str("The existing history entry is not successful; no files were changed.")),
+        ])
+    }
+    if (if present is .Some(m) { failed(m) } else { false }) {
+        fail refuse(mut ctx, on, "conflict", "metadata_status_not_success", [("path", .Str(relative)), ("message", .Str("Existing metadata is not successful; no files were changed."))])
+    }
+    let step = paths.join(path, "output.step")
+    if matching is .Some(entry) {
+        if existing.is_some() && files.is_file(step) {
+            let out = json.obj([
+                ("command", .Str("recover")),
+                ("status", .Str("success")),
+                ("recovered", .Bool(false)),
+                ("reason", .Str("already_consistent")),
+                ("version", .Int(number)),
+                ("label", entry.at("label").to_owned()),
+                ("path", .Str(relative)),
+                (
+                    "message",
+                    .Str("This version already has metadata and a matching history entry; no files or current selection were changed."),
+                ),
+                ("recovery_performed", .Bool(false)),
+                ("current_advanced", .Bool(false)),
+            ])
+            changes_core.experimental.emit(mut ctx, out, on)
+            return
+        }
+    }
+    if !files.is_file(step) {
+        fail refuse(mut ctx, on, "unrecoverable", "missing_core_step", [("path", .Str(relative)), ("message", .Str("No output.step exists; the directory was preserved unchanged."))])
+    }
+    let (metrics, validation) = match change_geometry.validate(step) {
+        .Ok(found) => found
+        .Err(why) => fail refuse(mut ctx, on, "malformed", "core_step_unreadable", [("path", .Str(relative)), ("message", .Str("output.step could not be loaded: ${why}"))])
+    }
+    if !seq.is(metrics.at("is_valid").bool(), true) {
+        let detail = if validation.at("message").truthy() { versioning.py_str(validation.at("message")) } else { "output.step is not deliverable" }
+        fail refuse(mut ctx, on, "invalid_geometry", "invalid_core_geometry", [
+            ("path", .Str(relative)),
+            ("metrics", metrics),
+            ("validation", validation),
+            ("message", .Str("${detail} It was preserved but not registered.")),
+        ])
+    }
+    let label = first_truthy(matching, seq.as_view(existing), "label", .Str(inferred.clone()))
+    let scripted = files.is_file(paths.join(path, "script.py"))
+    let sources = source_files(path)
+    let inferred_source = if scripted { "script" } else if !sources.is_empty() { "import" } else { "recovered" }
+    let source = first_truthy(matching, seq.as_view(existing), "source", .Str(inferred_source.clone()))
+    let reconciled_at = clock.utc_iso()
+    let original = existing.is_some()
+    let meta = existing.clone() ?? .Obj([])
+    if !meta.has("command") { meta.set("command", .Str("recover")) }
+    meta.update(json.obj([
+        ("status", .Str("success")),
+        ("version", .Int(number)),
+        ("label", label.clone()),
+        ("source", source.clone()),
+        ("metrics", metrics.clone()),
+        ("validation", validation),
+        ("validation_profile", .Str("deliverable")),
+    ]))
+    if !meta.has("created") { meta.set("created", .Str(modified(step))) }
+    let outputs = object(meta, "outputs")
+    outputs.set("step", .Str("${name}/output.step"))
+    if scripted {
+        if !outputs.has("script") { outputs.set("script", .Str("${name}/script.py")) }
+        if !meta.has("script") { meta.set("script", .Str("${name}/script.py")) }
+    }
+    if seq.first(sources) is .Some(first) { if !outputs.has("source") { outputs.set("source", .Str("${name}/${first}")) } }
+    meta.set("outputs", outputs.clone())
+    let core = object(meta, "core")
+    core.set("status", .Str("success"))
+    core.set("recovered_at", .Str(reconciled_at.clone()))
+    meta.set("core", core)
+    let artifacts = object(meta, "artifacts")
+    artifacts.with_entries { mut items =>
+        for (_, state) in mut items {
+            if state.is_obj() && text.is(state.str_at("status"), "pending") {
+                state.set("status", .Str("unavailable"))
+                state.set("message", .Str("Completion was unknown after interruption; recovery did not rerun this optional artifact."))
+            }
+        }
+    }
+    if artifacts.truthy() { meta.set("artifacts", artifacts.clone()) }
+    meta.set("recovery", json.obj([
+        ("reconciled", .Bool(true)),
+        ("reconciled_at", .Str(reconciled_at.clone())),
+        ("original_metadata_present", .Bool(original)),
+    ]))
+    let text_ = match label.str() { .Some(s) => s.to_owned(), .None => versioning.py_str(label) }
+    let reservation = versioning.Reservation { number, label: text_, dir_name: name.clone(), path: path.clone() }
+    let entry = (if matching is .Some(m) && m.truthy() { Option<view json.Json>.Some(m) } else { Option<view json.Json>.None }).cloned() ?? .Obj([])
+    entry.update(json.obj([
+        ("version", .Int(number)),
+        ("label", label.clone()),
+        ("status", .Str("success")),
+        ("source", source.clone()),
+        ("path", .Str(relative.clone())),
+    ]))
+    let make_current = args.flag("make_current")
+    if (try changes_core.promotion.commit_version(reservation, mut meta, entry, make_current, on)) is .Err(e) {
+        if e.kind == versioning.Kind.Conflict {
+            let registered = e.data.clone() ?? json.Json.Null
+            fail refuse(mut ctx, on, "conflict", "version_number_already_registered", [
+                ("version", .Int(number)),
+                ("path", .Str(relative)),
+                ("registered_path", registered),
+                ("message", .Str(e.message)),
+            ])
+        }
+        fail stop(mut ctx, on, e)
+    }
+    let out = json.obj([
+        ("command", .Str("recover")),
+        ("status", .Str("success")),
+        ("recovered", .Bool(true)),
+        ("version", .Int(number)),
+        ("label", label),
+        ("source", source),
+        ("path", .Str(relative)),
+        ("outputs", outputs),
+        ("metrics", metrics),
+        ("current_advanced", .Bool(make_current)),
+    ])
+    if artifacts.truthy() { out.set("artifacts", artifacts) }
+    changes_core.experimental.emit(mut ctx, out, on)
+}
+
+priv fn failed(record: json.Json) -> bool { if record.get("status") is .Some(s) { !text.is(s.str(), "success") } else { false } }
+
+priv fn object(meta: json.Json, key: str) -> json.Json { if meta.at(key).truthy() { meta.at(key).to_owned() } else { .Obj([]) } }

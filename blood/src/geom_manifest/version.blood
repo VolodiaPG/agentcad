@@ -1,0 +1,43 @@
+// `importlib.metadata.version("cadquery-ocp")` of the Python that goes with this program.
+namespace geom_manifest.version
+
+priv fn in_site(site: str) -> Option<str> needs { std.sys.Fs } {
+    for entry in (try std.sys.Fs.list(site)).ok()? {
+        if text.strip_prefix(entry.name, "cadquery_ocp-") is .Some(rest) && text.strip_suffix(rest, ".dist-info") is .Some(version) {
+            return .Some(version.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn of_interpreter(program: str) -> Option<str> needs { std.sys.Fs } {
+    // A virtual environment keeps its packages beside its `bin`, which the link must not be followed out of.
+    let lib = paths.beside(paths.parent(program)?, "lib")
+    for entry in (try std.sys.Fs.list(lib)).ok()? {
+        if entry.name.starts_with("python") {
+            if in_site(paths.join(paths.join(lib, entry.name), "site-packages")) is .Some(version) { return .Some(version) }
+        }
+    }
+    .None
+}
+
+/// The packages that build.sh took OpenCascade from.
+priv fn of_build() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let here = paths.resolve((try std.sys.Process.self_path()).ok()?)
+    let done = (try files.read_text(paths.join(paths.beside(paths.parent(here)?, "occt"), "done"))).ok()?
+    in_site(done.trim_view())
+}
+
+priv fn asked() -> Option<str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let words: Vec<str> = match python.interpreter() { .Some(program) => [program], .None => ["/usr/bin/env", "python3"] }
+    words.append_move(python.arguments("import importlib.metadata as m; print(m.version('cadquery-ocp'))"))
+    let (status, out) = host.capture(words, []).ok()?
+    if status != 0 { return .None }
+    .Some(text.lossy(out).trim_view().to_owned())
+}
+
+pub fn kernel_version() -> Result<str, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if python.interpreter() is .Some(program) && of_interpreter(program) is .Some(found) { return .Ok(found) }
+    if of_build() is .Some(found) { return .Ok(found) }
+    asked().ok_or("No package metadata was found for cadquery-ocp")
+}

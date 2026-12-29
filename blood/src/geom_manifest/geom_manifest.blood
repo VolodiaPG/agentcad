@@ -1,0 +1,427 @@
+// geometry_manifest.py, geometry_notes.py and region_inventory.py: the issued IDs of a saved baseline.
+namespace geom_manifest
+
+pub const MANIFEST_NAME: str = "geometry_manifest.json"
+
+pub const SCHEMA_VERSION: i64 = 1
+
+pub const INVENTORY_REVISION: i64 = 2
+
+pub const NO_SOLID_BODY_NOTE: str = "No solid body was detected. volume, surface_area, and center_of_mass are not physical quantities for surface, shell, or wire geometry (reliable: false), and zero-thickness dimensions are expected. Solid-body operations such as fillet, chamfer, and boolean edits do not apply to this input; rebuild a solid from usable profiles or faces, for example by extruding or lofting sections, before editing."
+
+priv const EXISTS: str = "Geometry manifest already exists; issued identities cannot be overwritten."
+
+priv const KINDS: [str; 3] = ["solid", "face", "edge"]
+
+/// `_digest`: SHA-256 of the canonical JSON.
+pub fn digest(value: json.Json) -> str { geom_base.sha256(text.bytes(value.dumps_canonical())) }
+
+/// `str(OSError)` for a file that can't be read.
+pub fn os_text(error: std.sys.IoError, path: str) -> str {
+    let full = files.reason(error)
+    let why: view str = text.first_part(full, " (os error") ?? ""
+    "[Errno ${files.code(error) ?? 0}] ${why}: ${geom_base.py_repr(.Str(text.copy(path)))}"
+}
+
+/// `Path.with_name`.
+pub fn sibling(path: str, name: str) -> str {
+    let shown = geom_step.posix(path)
+    match text.rfind(shown, "/") { .Some(i) => "${shown[..i]}/${name}", .None => text.copy(name) }
+}
+
+priv fn inventory(shape: geom_base.Shape, legacy_normals: bool) -> Result<[Vec<json.Json>; 3], str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    .Ok([
+        geom_topo.solid_entries(shape, .None)?,
+        geom_topo.face_entries(shape, .None, legacy_normals)?,
+        geom_topo.edge_entries(shape, .None)?,
+    ])
+}
+
+/// `create_manifest`: issues the IDs of the STEP file and writes the manifest beside it.
+/// `source` is Python's dict (kind, filename, sha256, ...). The error text is Python's `ValueError`.
+pub fn create_manifest(step_path: str, version: i64, source: json.Json) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let step = geom_step.posix(text.copy(step_path))
+    if version < 1 { return .Err("Geometry version must be a positive integer.") }
+    let destination = sibling(step, MANIFEST_NAME).clone()
+    if files.exists(destination) { return .Err(EXISTS.clone()) }
+    let document = geom_step.assembly.read(step)?
+    let listed = inventory(document.shape, false)?
+    let origin = source.at("assembly_metadata").to_owned()
+    let entities: Vec<(str, json.Json)> = []
+    let position: Map<str, u64> = Map.new()
+    for i in 0..std.num.min(KINDS.len(), listed.len()) {
+        for entry in listed[i] {
+            let index = entry.at("id").to_owned()
+            let object_id = "${KINDS[i]}_v${version}_${index.int() ?? 0}"
+            let record = entry.clone()
+            record.set("id", .Str(object_id.clone()))
+            record.set("kind", .Str(KINDS[i]))
+            record.set("index", index)
+            record.set("units", .Str("mm"))
+            record.set("coordinate_frame", .Str("assembly"))
+            record.set("occurrence_ids", .Arr([]))
+            create_manifest_add(mut position, mut entities, object_id, record)
+        }
+    }
+    let definitions: Vec<(str, str)> = []
+    for i in 0..std.num.min(document.definitions.len(), document.definition_shapes.len()) {
+        let object_id = "part_v${version}_${i + 1}"
+        definitions.push((document.definitions[i].text("source_id").to_owned(), object_id.clone()))
+        let tight = geom_base.ask("geom_tight_box", document.definition_shapes[i], [])?
+        let limits = geom_base.list(tight, "box")
+        let bbox = json.obj([
+            ("x", json.arr([create_manifest_at(limits, 0), create_manifest_at(limits, 3)])),
+            ("y", json.arr([create_manifest_at(limits, 1), create_manifest_at(limits, 4)])),
+            ("z", json.arr([create_manifest_at(limits, 2), create_manifest_at(limits, 5)])),
+        ])
+        let volume = geom_base.num(geom_base.ask("geom_volume", document.definition_shapes[i], [])?, "volume")
+        let record = json.obj([
+            ("id", .Str(object_id.clone())),
+            ("kind", .Str("part")),
+            ("definition_kind", document.definitions[i].at("kind").to_owned()),
+            ("document_label", document.definitions[i].at("source_id").to_owned()),
+            ("name", document.definitions[i].at("name").to_owned()),
+            ("name_status", document.definitions[i].at("name_status").to_owned()),
+            ("metadata_origin", origin.clone()),
+            ("bbox", bbox),
+            ("volume", .Float(volume)),
+            ("units", .Str("mm")),
+            ("coordinate_frame", .Str("definition_local")),
+            ("occurrence_ids", .Arr([])),
+        ])
+        create_manifest_add(mut position, mut entities, object_id, record)
+        i += 1
+    }
+    let occurrences = {
+        let out: Map<str, str> = Map.new()
+        for i in 0..document.occurrences.len() {
+            let (key, value) = (document.occurrences[i].text("source_id").to_owned(), "occurrence_v${version}_${i + 1}")
+            out.insert(key, value)
+        }
+        out
+    }
+    let order: Vec<str> = []
+    for occurrence in document.occurrences {
+        let object_id = seq.sure(occurrences.get_view(occurrence.text("source_id"))).to_owned()
+        order.push(object_id.clone())
+        let members: [Vec<str>; 3] = [
+            create_manifest_ids(occurrence, version, "solid_ids", "solid"),
+            create_manifest_ids(occurrence, version, "face_ids", "face"),
+            create_manifest_ids(occurrence, version, "edge_ids", "edge"),
+        ]
+        let definition = occurrence.text("definition_id")
+        let part_id = if (seq.find(definitions, { d => d.0 == definition })) is .Some(d) { d.1.clone() } else { "" }
+        let status = occurrence.text("mapping_status").to_owned()
+        let parent: Option<str> = if occurrence.str_at("parent_id") is .Some(p) { occurrences.get_view(p).cloned() } else { .None }
+        let record = json.obj([
+            ("id", .Str(object_id.clone())),
+            ("kind", .Str("occurrence")),
+            ("part_id", .Str(part_id.clone())),
+            ("parent_id", json.of(parent)),
+            ("document_path", occurrence.at("source_id").to_owned()),
+            ("name", occurrence.at("name").to_owned()),
+            ("name_status", occurrence.at("name_status").to_owned()),
+            ("placement", occurrence.at("placement").to_owned()),
+            ("units", .Str("mm")),
+            ("coordinate_frame", .Str("assembly")),
+            (
+                "mapping_status",
+                .Str((if status == "source_exact" { "baseline_exact" } else { status }).clone()),
+            ),
+            (
+                "members",
+                json.obj([
+                    ("solid", json.arr(members[0].clone())),
+                    ("face", json.arr(members[1].clone())),
+                    ("edge", json.arr(members[2].clone())),
+                ]),
+            ),
+            ("metadata_origin", origin.clone()),
+            ("children", .Arr([])),
+        ])
+        create_manifest_add(mut position, mut entities, object_id.clone(), record)
+        let own: Vec<str> = [part_id]
+        for item in members { own.append_move(item.clone()) }
+        for owner in own {
+            if position.get_view(owner) is .Some(at) {
+                entities[at].1.edit_at("occurrence_ids") { mut list => list.push(.Str(object_id.clone())) }
+            }
+        }
+    }
+    for object_id in order {
+        let parent: Option<str> = if entities[seq.sure(position.get_view(object_id))].1.str_at("parent_id") is .Some(p) { .Some(p.to_owned()) } else { .None }
+        if parent is .Some(parent) {
+            entities[seq.sure(position.get_view(parent))].1.edit_at("children") { mut children => children.push(.Str(object_id.clone())) }
+        }
+    }
+    let data = match (try files.read(step)) { .Ok(v) => v, .Err(e) => return .Err(os_text(e, step)) }
+    let counts = json.obj([
+        ("solids", .Int(listed[0].len().to_i64())),
+        ("faces", .Int(listed[1].len().to_i64())),
+        ("edges", .Int(listed[2].len().to_i64())),
+        ("part_definitions", .Int(create_manifest_count(document, false).to_i64())),
+        ("assembly_definitions", .Int(create_manifest_count(document, true).to_i64())),
+        ("part_occurrences", .Int(create_manifest_placed(document, false).to_i64())),
+        ("assembly_occurrences", .Int(create_manifest_placed(document, true).to_i64())),
+    ])
+    let payload = json.obj([
+        ("schema_version", .Int(SCHEMA_VERSION)),
+        ("inventory_revision", .Int(INVENTORY_REVISION)),
+        ("version", .Int(version)),
+        (
+            "baseline",
+            json.obj([("file", .Str(geom_step.name(step))), ("sha256", .Str(geom_base.sha256(data)))]),
+        ),
+        ("kernel_version", .Str(geom_manifest.version.kernel_version()?)),
+        ("source", source.clone()),
+        ("hierarchy_status", .Str(document.hierarchy_status.clone())),
+        ("recognition", json.obj([("status", .Str("not_available"))])),
+        ("counts", counts),
+        ("entities", .Obj(entities)),
+    ])
+    let manifest_id = digest(payload)
+    payload.set("manifest_id", .Str(manifest_id))
+    let data = versioning.json_bytes(payload)
+    let published = versioning.publish_new(destination, data) catch { e => return .Err(e.message.clone()) }
+    if published { .Ok(payload) } else { .Err(EXISTS.clone()) }
+}
+
+priv fn create_manifest_add(mut position: Map<str, u64>, mut entities: Vec<(str, json.Json)>, move id: str, move entry: json.Json) {
+    position.insert(id.clone(), entities.len())
+    entities.push((id, entry))
+}
+
+priv fn create_manifest_at(limits: [json.Json], i: u64) -> f64 {
+    geom_base.round4((if seq.get(limits, i) is .Some(v) { v.num() } else { Option<f64>.None }) ?? std.f64.NAN)
+}
+
+priv fn create_manifest_ids(occurrence: json.Json, version: i64, key: str, kind: str) -> Vec<str> { ["${kind}_v${version}_${i.int() ?? 0}" for i in geom_base.list(occurrence, key)] }
+
+priv fn create_manifest_count(document: geom_step.assembly.Assembly, assembly: bool) -> u64 {
+    {
+        let count: u64 = 0
+        for d in document.definitions { if (d.text("kind") == (if assembly { "assembly" } else { "part" })) { count += 1 } }
+        count
+    }
+}
+
+priv fn create_manifest_placed(document: geom_step.assembly.Assembly, assembly: bool) -> u64 {
+    {
+        let count: u64 = 0
+        for o in document.occurrences { if (o.text("mapping_status") == "assembly") == assembly { count += 1 } }
+        count
+    }
+}
+
+/// The checks of `read_manifest` inside its `try`. The first of the pair is true for errors that Python words as
+/// "Cannot read geometry manifest".
+priv fn checked(step: str, path: str) -> Result<json.Json, (bool, str)> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw = match (try files.read(path)) { .Ok(v) => v, .Err(e) => return .Err(checked_cannot(os_text(e, path))) }
+    let content = match move usage.py.utf8(raw) { .Ok(v) => v, .Err(e) => return .Err((false, e)) }
+    let payload = match json.parse(content) { .Ok(v) => v, .Err(e) => return .Err(checked_cannot(e)) }
+    if !payload.is_obj() { return .Err(checked_cannot("list indices must be integers or slices, not str")) }
+    if !seq.is(checked_need(payload, "schema_version")?.num(), SCHEMA_VERSION.to_f64()) { return .Err((false, "Unsupported geometry manifest schema; re-import the source.")) }
+    let revision = payload.get("inventory_revision").cloned() ?? .Int(1)
+    if (!(match revision { .Int(1) | .Int(2) => true, _ => false })) {
+        return .Err((false, "Unsupported geometry inventory revision; re-import before selecting."))
+    }
+    let manifest_id = match payload.remove("manifest_id") { .Some(v) => v, .None => return .Err(checked_cannot("'manifest_id'")) }
+    if !text.is(manifest_id.str(), digest(payload)) {
+        return .Err((false, "Geometry manifest integrity check failed; restore the original manifest."))
+    }
+    payload.set("manifest_id", manifest_id)
+    let baseline = checked_need(payload, "baseline")?
+    if !text.is(checked_need(baseline, "file")?.str(), geom_step.name(step)) { return .Err(checked_mismatch()) }
+    let data = match (try files.read(step)) { .Ok(v) => v, .Err(e) => return .Err(checked_cannot(os_text(e, step))) }
+    if !text.is(checked_need(baseline, "sha256")?.str(), geom_base.sha256(data)) { return .Err(checked_mismatch()) }
+    if (!text.is(checked_need(payload, "kernel_version")?.str(), match geom_manifest.version.kernel_version() { .Ok(v) => v, .Err(e) => return .Err(checked_cannot(e)) })) {
+        return .Err((false, "Geometry manifest uses another CAD kernel version; re-import before using its selectors."))
+    }
+    .Ok(payload)
+}
+
+priv fn checked_cannot(move why: str) -> (bool, str) { (true, why) }
+
+priv fn checked_need(row: json.Json, key: str) -> Result<json.Json, (bool, str)> { row.get(key).cloned().ok_or(checked_cannot("'${key}'")) }
+
+priv fn checked_mismatch() -> (bool, str) {
+    (false, "Baseline does not match its geometry manifest; use the original version or re-import.")
+}
+
+/// `read_manifest`: the checked payload.
+pub fn read_manifest(step_path: str) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let step = geom_step.posix(text.copy(step_path))
+    checked(step, sibling(step, MANIFEST_NAME)).map_err { move lost =>
+        let (wrapped, why) = lost
+        if wrapped {
+            "Cannot read geometry manifest for ${geom_step.name(step)}: ${why}. Import the geometry to issue IDs."
+        } else { why }
+    }
+}
+
+/// The kind, version digits and number of a typed ID such as `face_v1_1`.
+pub fn parse_id(object_id: str) -> Option<(str, str, str)> {
+    let (kind, rest) = text.split_once(object_id, "_v")?
+    if (!seq.any(["part", "occurrence", "solid", "face", "edge"], { k => k == kind })) { return .None }
+    let (version, number) = text.split_once(rest, "_")?
+    if parse_id_whole(version) && parse_id_whole(number) { .Some((kind, version, number)) } else { .None }
+}
+
+priv fn parse_id_whole(s: str) -> bool {
+    !s.is_empty() && !s.starts_with("0") && seq.all(text.bytes(s), { b => std.text.is_ascii_digit(b) })
+}
+
+/// `record`.
+pub fn record(payload: json.Json, object_id: str) -> Result<json.Json, str> {
+    let (_, version, _): (str, str, str) = match parse_id(object_id) { .Some(v) => v, .None => return .Err("Use a typed ID from this version's geometry manifest, such as face_v1_1.") }
+    let own = geom_base.py_str(payload.at("version").to_owned())
+    if version != own { return .Err("ID ${object_id} belongs to another version; this baseline is v${own}.") }
+    let result = match ((if payload.get("entities") is .Some(e) { e.get(object_id) } else { Option<view json.Json>.None }).cloned()) { .Some(v) => v, .None => return .Err("Unknown geometry ID ${object_id}; inspect this baseline's geometry manifest.") }
+    if result.text("kind") == "face" && (payload.int_at("inventory_revision") ?? 1) == 1 { result.set("normal_coordinate_frame", .Str("surface_local")) }
+    .Ok(result)
+}
+
+/// The entities of a manifest, in its order.
+pub fn entities(payload: json.Json, none: [(str, json.Json)] = []) -> [(str, json.Json)] from { payload, none } {
+    match payload.get("entities") { .Some(e) => e.entries(none), .None => none }
+}
+
+/// `summary`. `step_path` is the path as the examples show it.
+pub fn summary(step_path: str, payload: json.Json) -> json.Json {
+    let step = geom_step.posix(step_path)
+    let roots = {
+        let out: Vec<str> = []
+        for pair in entities(payload) {
+            if pair.1.text("kind") == "occurrence" && (if pair.1.get("parent_id") is .Some(p) { p.is_null() } else { true }) { out.push(pair.1.text("id").to_owned()) }
+        }
+        out
+    }
+    roots.sort_by_key { id => (if text.last_part(id, "_") is .Some(n) { text.int(n) } else { Option<i64>.None }) ?? 0 }
+    let face = summary_first(payload, "face")
+    let example = seq.first(roots).cloned() ?? geom_base.py_str(face)
+    let total = roots.len()
+    roots.truncate(10)
+    json.obj([
+        ("path", .Str(sibling(step, MANIFEST_NAME))),
+        ("manifest_id", payload.at("manifest_id").to_owned()),
+        ("version", payload.at("version").to_owned()),
+        (
+            "baseline_sha256",
+            if payload.get("baseline") is .Some(b) { b.at("sha256").to_owned() } else { json.Json.Null },
+        ),
+        ("counts", payload.at("counts").to_owned()),
+        ("recognition", payload.at("recognition").to_owned()),
+        ("root_occurrence_ids", json.arr(roots)),
+        ("root_occurrences_total", .Int(total.to_i64())),
+        ("sample_ids", json.obj([("face", face), ("edge", summary_first(payload, "edge"))])),
+        ("id_scope", .Str("version_local")),
+        ("cross_version_correspondence", .Str("not_available")),
+        ("lookup_example", .Str("agentcad inspect ${shlex.quote(step)} --id ${example}")),
+        ("image_example", .Str("agentcad inspect ${shlex.quote(step)} --image")),
+    ])
+}
+
+priv fn summary_first(payload: json.Json, kind: str) -> json.Json {
+    if (seq.find(entities(payload), { pair => pair.1.text("kind") == kind })) is .Some(pair) { pair.1.at("id").to_owned() } else { json.Json.Null }
+}
+
+priv fn matches_issued(listed: [Vec<json.Json>; 3], expected: [Vec<json.Json>; 3]) -> bool {
+    {
+        let whole = true
+        for i in 0..std.num.min(listed.len(), expected.len()) {
+            if !(listed[i].len() == expected[i].len() && {
+                let whole = true
+                for j in 0..std.num.min(listed[i].len(), expected[i].len()) {
+                    let x = listed[i][j]
+                    let y = expected[i][j]
+                    if !json.same(x, y) {
+                        whole = false
+                        break
+                    }
+                }
+                whole
+            }) {
+                whole = false
+                break
+            }
+        }
+        whole
+    }
+}
+
+/// `BaselineGeometry`: a verified baseline whose typed IDs name its topology.
+pub struct Baseline {
+    manifest: json.Json,
+    shape: geom_base.Shape,
+}
+
+pub fn Baseline.load(step_path: str) -> Result<Baseline, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let step = geom_step.posix(text.copy(step_path))
+    let manifest = read_manifest(step_path)?
+    let document = geom_step.assembly.read(step)?
+    let expected: [Vec<json.Json>; 3] = [[], [], []]
+    for (_, entry) in entities(manifest) {
+        let .Some(kind) = (seq.position(KINDS, { k => k == entry.text("kind") })) else { continue }
+        let row = entry.clone()
+        for key in ["kind", "units", "coordinate_frame", "occurrence_ids"] { let _ = row.remove(key) }
+        let index = match row.remove("index") { .Some(v) => v, .None => return .Err("'index'") }
+        row.set("id", index)
+        expected[kind].push(row)
+    }
+    for entries in mut expected { entries.sort_by_key { e => e.int_at("id") ?? 0 } }
+    let legacy = (manifest.int_at("inventory_revision") ?? 1) == 1
+    if !matches_issued(inventory(document.shape, legacy)?, expected) {
+        return .Err("Reloaded geometry no longer matches the issued ID mapping; re-import before selecting.")
+    }
+    let flat = geom_base.ask("insp_flat", document.shape, [])?
+    let shape = geom_base.Shape { at0: (flat.int_at("shape") ?? 0) }
+    // The same members in the same order measure the same, so only a difference is worth a second pass.
+    if !seq.is(flat.bool_at("same"), true) && !matches_issued(inventory(shape, legacy)?, expected) {
+        return .Err("Build123d baseline container changed the issued ID mapping; re-import before selecting.")
+    }
+    .Ok(Baseline { manifest, shape })
+}
+
+pub fn Baseline.manifest(baseline: Baseline) -> view json.Json { baseline.manifest }
+
+pub fn Baseline.manifest_id(baseline: Baseline) -> view str { baseline.manifest.text("manifest_id") }
+
+pub fn Baseline.shape(baseline: Baseline) -> geom_base.Shape { baseline.shape }
+
+/// `image_shape`: a kernel handle of the ID's geometry in assembly coordinates.
+pub fn Baseline.image_shape(baseline: Baseline, object_id: str) -> Result<geom_base.Shape, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let entry = record(baseline.manifest, object_id)?
+    let kind = entry.text("kind").to_owned()
+    if (seq.any(KINDS, { k => k == kind })) {
+        let answer = geom_base.ask("insp_member", baseline.shape, [("kind", .Str(kind.clone())), ("index", entry.at("index").to_owned())])?
+        return .Ok(geom_base.Shape { at0: (answer.int_at("shape") ?? 0) })
+    }
+    let all = baseline.manifest.get("entities")
+    let pending: Vec<str> = if kind == "occurrence" { [text.copy(object_id)] } else {
+        [found for v in geom_base.list(entry, "occurrence_ids") if v.str().cloned() is .Some(found)]
+    }
+    let members: [Set<i64>; 3] = [std.Default.default(), std.Default.default(), std.Default.default()]
+    let visited: Set<str> = Set.new()
+    while pending.try_pop() is .Some(current) {
+        if !visited.insert(current.clone()) { continue }
+        let occurrence: view json.Json = match image_shape_entity(all, current) { .Some(v) => v, .None => return .Err("'${current}'") }
+        for v in geom_base.list(occurrence, "children") { if v.str().cloned() is .Some(found) { pending.push(found) } }
+        for at in 0..KINDS.len() {
+            for value in geom_base.list(occurrence.at("members"), KINDS[at]) {
+                let id: view str = value.str() ?? ""
+                let member: view json.Json = match image_shape_entity(all, id) { .Some(v) => v, .None => return .Err("'${id}'") }
+                let _ = members[at].insert((member.int_at("index") ?? 0))
+            }
+        }
+    }
+    let answer = geom_base.ask("insp_compound", baseline.shape, [
+        ("solids", image_shape_list(members, 0)),
+        ("faces", image_shape_list(members, 1)),
+        ("edges", image_shape_list(members, 2)),
+    ])?
+    .Ok(geom_base.Shape { at0: (answer.int_at("shape") ?? 0) })
+}
+
+priv fn image_shape_entity(all: Option<view json.Json>, id: str) -> Option<view json.Json> { if all is .Some(e) { e.get(id) } else { .None } }
+
+priv fn image_shape_list(members: [Set<i64>; 3], at: u64) -> json.Json { json.arr(seq.sorted(members[at])) }

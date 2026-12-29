@@ -1,0 +1,273 @@
+// `agentcad view` (commands/view.py).
+namespace cmd_viewer.view
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let file = (args.str("file") ?? "").to_owned()
+    let file_b = args.str("file_b").cloned()
+    // Retained revisions and the change workflow are experimental and stay in Python.
+    if args.flag("experimental_changes") || (file.starts_with("r_") && !files.exists(file)) { fail project.Stop.Defer }
+    if ctx.layout.configured() { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
+    let overlay = args.flag("overlay")
+    let with_validation = args.flag("with_validation")
+    let spec_file = args.str("spec_file").cloned()
+    let built = viewer.config.build(cmd_viewer.flags(args))
+    // A new project's manifest and agent guide are written by `init`, which is not this program's to do.
+    let bootstrap = !files.exists(ctx.layout.manifest_path()) && !ctx.layout.configured()
+    if (bootstrap && built.is_ok() && resolves(file) && (if file_b is .Some(f) { resolves(f) } else { true })) { fail project.Stop.Defer }
+    ctx.layout.preflight() catch { e => fail project.Stop.from_fault(e) }
+    let viewer_config: Option<json.Json> = match move built { .Ok(c) => c, .Err(e) => fail cmd_viewer.refuse(mut ctx, "view", e, []) }
+    if with_validation && file_b.is_some() {
+        fail cmd_viewer.refuse(mut ctx, "view", "--validation accepts one STEP/BREP file; omit the second file.", [])
+    }
+    let review: Option<json.Json> = match cmd_viewer.models.review(file, args.flag("with_measure"), seq.as_view(spec_file), with_validation) {
+        .Ok(r) => r
+        .Err(e) => fail cmd_viewer.refuse(mut ctx, "view", e, [])
+    }
+    let selected = cmd_viewer.selected_entities(viewer_config)
+    let home = viewer.live.Home.for_layout(ctx.layout) catch { e => fail project.Stop.from_fault(e) }
+    match file_b {
+        .None => {
+            if overlay { fail cmd_viewer.refuse(mut ctx, "view", "--overlay requires two files", []) }
+            viewer.canonical.validate_project_for_view(ctx.layout) catch { e => fail project.Stop.from_fault(e) }
+            let glb = match (cmd_viewer.models.resolve(ctx.layout, file, false, .None) catch { e => fail project.Stop.from_fault(e) }) {
+                .Ok(model) => model.glb
+                .Err(e) => fail cmd_viewer.refuse(mut ctx, "view", e, [])
+            }
+            single(mut ctx, args, home, file, glb, viewer_config, selected, review)?
+        }
+        .Some(other) => {
+            viewer.canonical.validate_project_for_view(ctx.layout) catch { e => fail project.Stop.from_fault(e) }
+            diff(mut ctx, args, home, file, other, viewer_config, selected, review)?
+        }
+    }
+}
+
+priv fn resolves(file: str) -> bool needs { std.sys.Fs } {
+    let path = paths.resolve(file)
+    files.exists(path)
+        && seq.any([".glb", ".step", ".stp", ".brep"], { s => s == viewer.util.suffix(path).lower() })
+}
+
+/// An unexpected failure to write a page, which in Python is a traceback.
+priv fn failed(mut ctx: project.Ctx, move message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } { cmd_viewer.refuse(mut ctx, "view", message, []) }
+
+priv fn single(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home, file: str, move glb: str, move viewer_config: Option<json.Json>, selected: [str], move review: Option<json.Json>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let recorded = viewer.canonical.resolve_recorded_version_assets(ctx.layout, file)
+    let source = ctx.layout.response_path(viewer.util.pure(file))
+    let label = if ((if recorded is .Some(r) { Option<json.Json>.Some(r.label.clone()) } else { Option<json.Json>.None })) is .Some(l) && l.truthy() { l } else { json.Json.Str(viewer.util.file_name(glb)) }
+    let shown = viewer.util.str_of(label)
+    let view_id = viewer.live.make_view_id()
+    let version = if recorded is .Some(r) { r.version.clone() } else { json.Json.Null }
+    let context = viewer.canonical.build_viewer_context(home, viewer.canonical.Context {
+        root: .Some(ctx.layout.build_root.clone()),
+        label: .Some(label.clone()),
+        kind: if recorded.is_some() { "version" } else { "view" },
+        version: if version.is_null() { .None } else { .Some(version.clone()) },
+        view_id: .Some(view_id.clone()),
+        source: .Some(source.clone()),
+        ensure_live_url: true,
+        ..viewer.canonical.Context.empty(),
+    })
+    let context = match move context { .Ok(c) => c, .Err(e) => fail failed(mut ctx, e) }
+    let html = paths.join(viewer.render.derived_dir(ctx.layout, "view", [glb.clone()]) catch { e => fail project.Stop.from_fault(e) }, "${viewer.util.stem(glb)}_viewer.html")
+    let page = viewer.render.Page {
+        glb_a: .Some(glb.clone()),
+        label_a: .Some(shown.clone()),
+        preview_png: single_asset(recorded, { r => r.preview_png.clone() }),
+        diff_side_png: single_asset(recorded, { r => r.diff_side_png.clone() }),
+        diff_overlay_png: single_asset(recorded, { r => r.diff_overlay_png.clone() }),
+        diff_volume_png: single_asset(recorded, { r => r.diff_volume_png.clone() }),
+        parts: if recorded is .Some(r) { r.parts.clone() } else { [] },
+        groups: if recorded is .Some(r) { r.groups.clone() } else { [] },
+        viewer_context: .Some(context),
+        viewer_config: viewer_config.clone(),
+        review: review.clone(),
+        default_mode: if review.is_some() { "spec" } else { "" },
+        ..viewer.render.Page.empty(),
+    }
+    if viewer.render.render_unified(html, page) is .Err(e) { fail failed(mut ctx, e) }
+    let metadata = json.obj([("version", version.clone()), ("revision_id", json.Json.Null), ("source", .Str(source.clone()))])
+    if viewer_config is .Some(c) { metadata.set("viewer_config", c.clone()) }
+    let open = args.flag("open_browser")
+    let project_viewer = viewer.live.handoff_view(home, ctx.layout.build_root, html, shown, "view", .Some(view_id), metadata, open, false)
+    let snapshot_url = viewer.util.as_uri(html)
+    let canonical_url: Option<json.Json> = if project_viewer.at("url").truthy() { project_viewer.get("url").cloned() } else { .None }
+    if open && canonical_url.is_none() { let _ = viewer.proc.open_browser(snapshot_url) }
+    let capabilities = viewer.canonical.viewer_capabilities(
+        project_viewer,
+        false,
+        single_has(recorded, { r => !r.parts.is_empty() }),
+        single_has(recorded, { r => r.preview_png.is_some() }),
+        review.is_some(),
+    )
+    let handoff = viewer.canonical.viewer_handoff_context(ctx.layout, version, .None, label, .Some(source), selected)
+    let response = json.obj([
+        ("command", .Str("view")),
+        ("status", .Str("success")),
+        ("url", canonical_url ?? .Str(snapshot_url.clone())),
+        ("snapshot_url", .Str(snapshot_url)),
+        ("snapshot", .Str(html.clone())),
+        ("model", .Str(glb.clone())),
+        ("project_viewer", project_viewer),
+        ("viewer_capabilities", capabilities),
+        ("context", handoff),
+    ])
+    if viewer_config is .Some(c) { response.set("viewer_config", c) }
+    if review is .Some(review) {
+        response.set("mode", .Str(if args.flag("with_validation") { "validation" } else { "spec" }))
+        response.set("review", .Bool(true))
+        if args.flag("with_validation") {
+            let report = review.at("validation").to_owned()
+            let valid = report.at("is_valid").to_owned()
+            response.set("validation", report)
+            response.set("is_valid", valid)
+        }
+    }
+    ctx.emit(response)
+}
+
+priv fn single_asset(recorded: Option<viewer.canonical.Recorded>, pick: (viewer.canonical.Recorded) -> Option<str>) -> Option<str> { if recorded is .Some(r) { pick(r) } else { .None } }
+
+priv fn single_has(recorded: Option<viewer.canonical.Recorded>, check: (viewer.canonical.Recorded) -> bool) -> bool { if recorded is .Some(r) { check(r) } else { false } }
+
+priv fn diff(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home, file: str, file_b: str, move viewer_config: Option<json.Json>, selected: [str], move review: Option<json.Json>) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let recorder = compare.Recorder.new()
+    let loading = recorder.start("source_loading")
+    let found: Vec<cmd_viewer.models.Model> = []
+    for name in [file.clone(), file_b.clone()] {
+        match (cmd_viewer.models.resolve(ctx.layout, name, true, .None) catch { e => fail project.Stop.from_fault(e) }) {
+            .Ok(model) => found.push(model)
+            .Err(e) => fail cmd_viewer.refuse(mut ctx, "view", e, [])
+        }
+    }
+    recorder.finish(loading, "success", "")
+    let (glb_a, glb_b) = (found[0].glb.clone(), found[1].glb.clone())
+    let out_dir = if ctx.layout.configured() {
+        viewer.render.derived_dir(ctx.layout, "view", [viewer.util.pure(file).clone(), viewer.util.pure(file_b).clone()]) catch { e => fail project.Stop.from_fault(e) }
+    } else { (paths.parent(glb_a) ?? "/").to_owned() }
+    let images: Option<cmd_viewer.models.Images> = .None
+    let comparison: Option<compare.Comparison> = .None
+    let volume: Option<(str, str)> = .None
+    if found[0].shape is .Some(a) && found[1].shape is .Some(b) {
+        images = .Some(match cmd_viewer.models.images(mut recorder, a, b, glb_a, glb_b, out_dir) {
+            .Ok(i) => i
+            .Err(e) => fail failed(mut ctx, e)
+        })
+        let compared = compare.compare_with_fallback(a, b, mut recorder)
+        volume = cmd_viewer.models.volume_files(mut recorder, .Some(compared), glb_a, glb_b, out_dir)
+        comparison = .Some(compared)
+    } else {
+        for name in [
+            "comparison_rendering",
+            "projection_comparison",
+            "exact_3d_comparison",
+            "approximate_3d_comparison",
+            "difference_artifact_export",
+        ] { recorder.skip(name, "Loaded inputs did not include B-rep shapes.") }
+    }
+    let recorded_a = viewer.canonical.resolve_recorded_version_assets(ctx.layout, file)
+    let recorded_b = viewer.canonical.resolve_recorded_version_assets(ctx.layout, file_b)
+    let (default_a, default_b) = viewer.render.diff_display_labels(glb_a, glb_b)
+    let label_a = diff_named(recorded_a, default_a)
+    let label_b = diff_named(recorded_b, default_b)
+    let both = "${viewer.util.str_of(label_a)} vs ${viewer.util.str_of(label_b)}"
+    let source_a = ctx.layout.response_path(viewer.util.pure(file))
+    let source_b = ctx.layout.response_path(viewer.util.pure(file_b))
+    let view_id = viewer.live.make_view_id()
+    let version_b = diff_version_of(recorded_b)
+    let context = viewer.canonical.build_viewer_context(home, viewer.canonical.Context {
+        root: .Some(ctx.layout.build_root.clone()),
+        label: .Some(.Str(both.clone())),
+        kind: "diff",
+        version: if version_b.is_null() { .None } else { .Some(version_b.clone()) },
+        view_id: .Some(view_id.clone()),
+        models: .Some(json.obj([
+            ("a", diff_model(diff_version_of(recorded_a), label_a, source_a)),
+            ("b", diff_model(version_b.clone(), label_b, source_b)),
+        ])),
+        ensure_live_url: true,
+        ..viewer.canonical.Context.empty(),
+    })
+    let context = match move context { .Ok(c) => c, .Err(e) => fail failed(mut ctx, e) }
+    let generating = recorder.start("viewer_generation")
+    let page = viewer.render.Page {
+        label_a: .Some(viewer.util.str_of(label_a)),
+        label_b: .Some(viewer.util.str_of(label_b)),
+        parts: diff_parts(recorded_b),
+        groups: if recorded_b is .Some(r) { r.groups.clone() } else { [] },
+        previous_parts: diff_parts(recorded_a),
+        diff_side_png: if images is .Some(i) { .Some(i.side.clone()) } else { .None },
+        diff_overlay_png: if images is .Some(i) { .Some(i.overlay.clone()) } else { .None },
+        diff_volume_png: if volume is .Some(v) { .Some(v.1.clone()) } else { .None },
+        review: review.clone(),
+        viewer_context: .Some(context),
+        viewer_config: viewer_config.clone(),
+        ..viewer.render.Page.empty(),
+    }
+    let (html, mode): (str, str) = match viewer.render.render_diff(glb_a, glb_b, args.flag("overlay"), .Some(out_dir), page) {
+        .Ok(v) => v
+        .Err(e) => fail failed(mut ctx, e)
+    }
+    recorder.finish(generating, "success", "")
+    let metadata = json.obj([("mode", .Str(mode.clone())), ("source_a", .Str(source_a.clone())), ("source_b", .Str(source_b.clone()))])
+    if viewer_config is .Some(c) { metadata.set("viewer_config", c.clone()) }
+    let open = args.flag("open_browser")
+    let project_viewer = viewer.live.handoff_view(home, ctx.layout.build_root, html, both, "diff", .Some(view_id), metadata, open, false)
+    let snapshot_url = viewer.util.as_uri(html)
+    let canonical_url: Option<json.Json> = if project_viewer.at("url").truthy() { project_viewer.get("url").cloned() } else { .None }
+    if open && canonical_url.is_none() { let _ = viewer.proc.open_browser(snapshot_url) }
+    let capabilities = viewer.canonical.viewer_capabilities(
+        project_viewer,
+        true,
+        !diff_parts(recorded_b).is_empty() || !diff_parts(recorded_a).is_empty(),
+        images.is_some() || volume.is_some(),
+        review.is_some(),
+    )
+    let handoff = viewer.canonical.viewer_handoff_context(
+        ctx.layout,
+        version_b,
+        .None,
+        .Str(both.clone()),
+        .None,
+        selected,
+    )
+    let response = json.obj([
+        ("command", .Str("view")),
+        ("status", .Str("success")),
+        ("mode", .Str(mode)),
+        ("url", canonical_url ?? .Str(snapshot_url.clone())),
+        ("snapshot_url", .Str(snapshot_url)),
+        ("snapshot", .Str(html.clone())),
+        ("model_a", .Str(glb_a.clone())),
+        ("model_b", .Str(glb_b.clone())),
+        ("project_viewer", project_viewer),
+        ("viewer_capabilities", capabilities),
+        ("context", handoff),
+        ("comparison_phases", recorder.entries.clone()),
+    ])
+    if viewer_config is .Some(c) { response.set("viewer_config", c) }
+    if review.is_some() { response.set("review", .Bool(true)) }
+    if images is .Some(i) {
+        response.set("png", .Str(i.side.clone()))
+        response.set("overlay_png", .Str(i.overlay.clone()))
+        response.set("projection_comparison", i.projection)
+    }
+    if comparison is .Some(c) { response.set("comparison_3d", c.data) }
+    if volume is .Some((glb, png)) {
+        response.set("volume_glb", .Str(glb.clone()))
+        response.set("volume_png", .Str(png.clone()))
+    }
+    ctx.emit(response)
+}
+
+priv fn diff_named(recorded: Option<viewer.canonical.Recorded>, move default: str) -> json.Json {
+    if ((if recorded is .Some(r) { Option<json.Json>.Some(r.label.clone()) } else { Option<json.Json>.None })) is .Some(l) && l.truthy() { l } else { .Str(default) }
+}
+
+priv fn diff_version_of(r: Option<viewer.canonical.Recorded>) -> json.Json { if r is .Some(r) { r.version.clone() } else { json.Json.Null } }
+
+priv fn diff_model(move version: json.Json, label: json.Json, source: str) -> json.Json {
+    json.obj([("version", version), ("label", label.clone()), ("source", .Str(text.copy(source)))])
+}
+
+priv fn diff_parts(r: Option<viewer.canonical.Recorded>) -> Vec<json.Json> { if r is .Some(r) { r.parts.clone() } else { [] } }

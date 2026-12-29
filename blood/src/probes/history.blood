@@ -1,0 +1,163 @@
+// The library calls of parity/cases/history_interop.py.
+namespace probes.history
+
+/// Between two turns of a writer, so that waiting processes get theirs.
+priv fn pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(30)) }
+
+priv fn count(word: str) -> i64 { text.int(word) ?? 0 }
+
+priv fn layout_of(root: str) -> project.layout.Layout needs { std.sys.Fs } fails { versioning.Error } {
+    project.layout.resolve(.None, .Some(root)) catch { fault => fail versioning.Error.value(fault.message) }
+}
+
+/// The record of one accepted version in the project file.
+priv fn entry(reservation: versioning.Reservation, label: str) -> json.Json {
+    json.obj([
+        ("version", .Int(reservation.number)),
+        ("label", .Str(text.copy(label))),
+        ("status", .Str("success")),
+        ("path", .Str("${reservation.dir_name}/")),
+    ])
+}
+
+priv fn reserve(root: str, times: i64, label: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let numbers: Vec<json.Json> = []
+    for _ in 0..times {
+        let reservation = versioning.reserve_version(root, label, "")?
+        let meta = json.obj([("version", .Int(reservation.number))])
+        changes_core.promotion.commit_version(reservation, mut meta, entry(reservation, label), false, false)?
+        numbers.push(.Int(reservation.number))
+        pause()
+    }
+    .Arr(numbers)
+}
+
+priv fn comment(root: str, times: i64) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
+    let ids: Vec<json.Json> = []
+    for _ in 0..times {
+        let payload = json.obj([("text", .Str("native")), ("anchor", json.obj([("kind", .Str("view"))]))])
+        ids.push(reviews.create_comment(root, payload, "human", .None)?.taken("id"))
+        pause()
+    }
+    .Arr(ids)
+}
+
+/// attempt ROOT SPEC.json: begin, prepare and finish.
+priv fn attempt(root: str, spec: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let store = changes_core.store.ChangeStore.new(root)
+    let attempt = store.begin(changes_core.store.Begin {
+        command: "run",
+        label: spec.text("label").to_owned(),
+        source: std.bytes.of_str(spec.text("source")),
+        source_name: "part.PY",
+        model: spec.at("model").to_owned(),
+        legacy_baseline: spec.at("baseline").to_owned(),
+        staged: spec.at("staged").truthy(),
+        requirements: spec.at("requirements").to_owned(),
+        defer_checks: spec.at("defer").truthy(),
+        recovery: .Null,
+        expected_selection: .Null,
+        recovery_policy: .Null,
+    })?
+    let response = spec.at("response")
+    attempt.prepare(response, spec.at("geometry").str())?
+    let reference = attempt.finish(response, .None)?
+    if spec.at("complete").truthy() { reference = store.complete_checks(attempt.revision_id)? }
+    reference
+}
+
+/// change ROOT SPEC.json: the calls that `run` makes, from begin to attach.
+priv fn change(root: str, spec: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let layout = layout_of(root)?
+    let build_root = layout.build_root.clone()
+    let change = changes_core.retention.Change.new(move layout, true)
+    change.stage = spec.at("staged").truthy()
+    change.defer_checks = spec.at("defer").truthy()
+    change.requirements = spec.at("requirements").to_owned()
+    let (label, geometry) = (text.copy(spec.text("label")), text.copy(spec.text("geometry")))
+    let source = std.bytes.of_str(spec.text("source"))
+    change.begin("run", label, source, "part.PY", spec.at("model"), .None)?
+    change.capture_geometry(geometry)?
+    let response = spec.at("response").to_owned()
+    if change.assess(mut response, geometry)? is .Some(blocked) { return change.attach(blocked.clone()) }
+    let reservation = versioning.reserve_version(build_root, label, "")?
+    let delivered = "${reservation.path}/output.step"
+    let _ = files.copy(geometry, delivered) catch { e => fail versioning.Error.value(files.reason(e)) }
+    files.write("${reservation.path}/script.py", source) catch { e => fail versioning.Error.value(files.reason(e)) }
+    let meta = response.clone()
+    meta.set("version", .Int(reservation.number))
+    meta.set("outputs", json.obj([("step", .Str("${reservation.dir_name}/output.step"))]))
+    change.prepare(mut meta, .Some(delivered))?
+    changes_core.promotion.commit_version(reservation, mut meta, entry(reservation, label), true, true)?
+    change.attach(response)
+}
+
+/// NAME ROOT KEY FILE: claim the key and, for new work, save the response of a finished call.
+priv fn request(command: str, root: str, key: str, file: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let layout = layout_of(root)?
+    let semantic = json.obj([("label", .Str("x")), ("scale", .Float(1.5)), ("note", .Str("é"))])
+    let response = json.obj([("command", .Str(text.copy(command))), ("status", .Str("success")), ("outputs", json.obj([("step", json.Json.Null)]))])
+    if command == "run" {
+        let request = changes_core.requests.RunRequest.new(move layout, key, .Some((text.copy(file), semantic)))?
+        match move request.begin()?.lock() {
+            .Err(reply) => reply.payload
+            .Ok(lock) => {
+                defer host.Lock.release(move lock)
+                request.complete(response)?.payload
+            }
+        }
+    } else {
+        let request = changes_core.requests.ImportRequest.new(move layout, key, file, semantic, false)?
+        match move request.begin()?.lock() {
+            .Err(reply) => reply.payload
+            .Ok(lock) => {
+                defer host.Lock.release(move lock)
+                request.complete(response, 0)?
+            }
+        }
+    }
+}
+
+priv fn answer(args: [str]) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let root = args[1]
+    match args[0] {
+        "reserve" => reserve(root, count(args[2]), args[3])?
+        "comment" => comment(root, count(args[2]))?
+        "review" => {
+            let updated = reviews.update_draft_comment(root, args[3], versioning.read_json(args[4])?)?
+            if args[2] == "delete" { reviews.delete_draft_comment(root, args[3])? } else { updated }
+        }
+        "summary" => reviews.review_summary(root)?
+        "attempt" => attempt(root, versioning.read_json(args[2])?)?
+        "change" => change(root, versioning.read_json(args[2])?)?
+        "complete" => changes_core.store.ChangeStore.new(root).complete_checks(args[2])?
+        "read" => changes_core.store.ChangeStore.new(root).read(args[2])?
+        "evaluate" => {
+            // evaluate ROOT INPUT.json: the receipt of the pinned records and measurements.
+            let input = versioning.read_json(args[2])?
+            let (candidate, policy) = (input.at("candidate"), input.at("policy"))
+            let results = changes_core.checks.evaluate(candidate, policy, .Some(input.at("measurements")), input.at("baselines").entries(), .None)?
+            changes_core.contract.make_change_receipt(candidate, policy, results, .Null)?
+        }
+        "compile" => {
+            let input = versioning.read_json(args[2])?
+            changes_core.checks.compile_policy(input.at("declaration"), .Some(input.at("previous")), true, .Str("deliverable"))? ?? .Null
+        }
+        "run-request" => request("run", root, args[2], args[3])?
+        "import-request" => request("import", root, args[2], args[3])?
+        "status" => {
+            let request = changes_core.requests.RunRequest.new(layout_of(root)?, args[2], .None)?
+            request.lookup()?.payload
+        }
+        other => fail versioning.Error.value(other)
+    }
+}
+
+/// Runs a probe and gives the status of the process.
+pub fn run(args: [str]) -> i32 needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ran = try answer(args)
+    match ran {
+        .Ok(found) => { project.say(found.dumps()); 0 }
+        .Err(e) => { project.say(json.obj([("error", .Str(e.message.clone())), ("reason", .Str(e.reason.clone()))]).dumps()); 1 }
+    }
+}

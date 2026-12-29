@@ -1,0 +1,101 @@
+// JSON as pydantic writes it: UTF-8 as it is, and floats in the form of Rust's `ryu`.
+namespace mcp.wire
+
+priv fn write_text(value: str, mut out: str) {
+    out.push("\"")
+    let start: u64 = 0
+    let data = text.bytes(value)
+    for i in 0..data.len() {
+        let c = data[i]
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push(value[start..i])
+        start = i + 1
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            8 => out.push("\\b")
+            12 => out.push("\\f")
+            _ => out.push("\\u${text.hex(c.to_u64(), 4)}")
+        }
+    }
+    out.push(value[start..])
+    out.push("\"")
+}
+
+priv fn number(v: f64, constants: bool) -> str {
+    if !v.is_finite() { return if !constants { "null" } else if v.is_nan() { "NaN" } else if v > 0.0 { "Infinity" } else { "-Infinity" } }
+    if v == 0.0 { return if std.f64.to_bits(v) >> 63 == 1 { "-0.0" } else { "0.0" } }
+    let shown = pyfmt.exponent(v)
+    let (mantissa, power) = text.split_once(shown, "e") ?? (shown.clone(), "0")
+    let power = text.int(power) ?? 0
+    if power >= -5 && power < 16 {
+        let plain = pyfmt.shortest(v)
+        return if plain.contains(".") { plain } else { "$plain.0" }
+    }
+    if power < 0 { "${mantissa}e$power" } else { "${mantissa}e+$power" }
+}
+
+/// How to write a value.
+priv struct Style {
+    /// 0 writes one line.
+    indent: u64,
+    /// Keeps NaN and the infinities, as `to_json` does. The protocol's writer makes them null.
+    constants: bool,
+}
+
+priv fn new_line(mut out: str, width: u64) { out.push("\n${" ".repeat(width)}") }
+
+priv fn write(value: json.Json, mut out: str, style: Style, depth: u64) {
+    match value {
+        .Str(s) => write_text(s, mut out)
+        .Float(v) => out.push(number(v, style.constants))
+        .Arr(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                if style.indent > 0 { new_line(mut out, style.indent * (depth + 1)) }
+                write(items[i], mut out, style, depth + 1)
+            }
+            if style.indent > 0 && !items.is_empty() { new_line(mut out, style.indent * depth) }
+            out.push("]")
+        }
+        .Obj(items) => {
+            out.push("{")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                if style.indent > 0 { new_line(mut out, style.indent * (depth + 1)) }
+                write_text(items[i].0, mut out)
+                out.push(if style.indent > 0 { ": " } else { ":" })
+                write(items[i].1, mut out, style, depth + 1)
+            }
+            if style.indent > 0 && !items.is_empty() { new_line(mut out, style.indent * depth) }
+            out.push("}")
+        }
+        other => out.push(other.dumps())
+    }
+}
+
+pub fn line(value: json.Json) -> str {
+    let out = ""
+    write(value, mut out, Style { indent: 0, constants: false }, 0)
+    out.push("\n")
+    out
+}
+
+pub fn pretty(value: json.Json) -> str {
+    let out = ""
+    write(value, mut out, Style { indent: 2, constants: true }, 0)
+    out
+}
+
+/// `exclude_none` on a dictionary.
+pub fn without_nulls(value: json.Json) -> json.Json {
+    match value {
+        .Obj(items) => .Obj([(k.clone(), without_nulls(v)) for (k, v) in items if !v.is_null()])
+        .Arr(items) => .Arr([without_nulls(v) for v in items])
+        other => other.clone()
+    }
+}

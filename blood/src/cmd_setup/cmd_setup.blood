@@ -1,0 +1,208 @@
+// `agentcad init`, `agentcad instructions show|install` and `agentcad skill show|install`.
+namespace cmd_setup
+
+/// `_preferred_cad_input`: a STEP before a BREP, then by name.
+priv fn preferred_input(root: str) -> Option<str> needs { std.sys.Fs } {
+    let found: Vec<(i32, str, str)> = []
+    for entry in (try std.sys.Fs.list(root)).ok()? {
+        let name = entry.name.clone()
+        let lower = name.lower()
+        let rank: i32 = match text.rfind(lower, ".") {
+            .Some(at) if at > 0 => match lower[at..] { ".step" | ".stp" => 0, ".brep" => 1, _ => continue }
+            _ => continue
+        }
+        if files.is_file(paths.join(root, entry.name)) { found.push((rank, lower, name)) }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0).then_with { => text.bytes(a.1).cmp(text.bytes(b.1)) }.then_with { => text.bytes(a.2).cmp(text.bytes(b.2)) } }
+    if seq.first(found) is .Some(f) { .Some(f.2.clone()) } else { .None }
+}
+
+/// Whether CadQuery is in the site-packages of the interpreter that goes with this program. False: ask Python.
+priv fn has_cadquery() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let python_ = match std.sys.Env.var("AGENTCAD_PYTHON") {
+        .Some(p) => p.clone()
+        .None => match (try std.sys.Process.self_path()) {
+            .Ok(here) => paths.beside(paths.resolve(here), "python")
+            .Err(_) => return false
+        }
+    }
+    let lib = match (if paths.parent(python_) is .Some(bin) { paths.parent(bin) } else { Option<view str>.None }) {
+        .Some(p) => paths.join(p, "lib")
+        .None => return false
+    }
+    seq.any(["python3.10", "python3.11", "python3.12"], { v => files.is_file(paths.join(paths.join(lib, v), "site-packages/cadquery/__init__.py")) })
+}
+
+/// `atomic_write_json`, whose temporary file only the owner can read.
+priv fn write_manifest(path: str, value: json.Json) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let temporary = paths.beside(path, ".agentcad.json.${std.sys.Process.pid()}.${clock.now_ns()}.tmp")
+    let result = try write_beside(path, temporary, "${value.dumps_indent(2)}\n")
+    if result.is_err() { let _ = try std.sys.Fs.remove(temporary) }
+    result?
+}
+
+/// `_version_lock`. Ok(false): the manifest appeared while waiting.
+priv fn create_manifest(ctx: project.Ctx, manifest: json.Json, force: bool) -> bool needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { project.Stop } {
+    let state = paths.join(ctx.layout.build_root, ".agentcad")
+    let _held = match host.Lock.acquire(paths.join(state, "version-write.lock"), true) { .Ok(v) => v, .Err(_) => fail project.Stop.Defer }
+    defer host.Lock.release(move _held)
+    let folder = paths.join(state, "version.lock")
+    let marker = paths.join(folder, "os-owned")
+    if files.is_file(marker) {
+        let _ = try std.sys.Fs.remove(marker)
+        let _ = try files.remove_dir(folder)
+    }
+    // An older writer holds the empty folder; Python knows when that claim is stale.
+    if (try files.make_dir(folder)).is_err() { fail project.Stop.Defer }
+    let _ = try files.write(marker, "${std.sys.Process.pid()}")
+    let path = ctx.layout.manifest_path()
+    let result: Result<bool, std.sys.IoError> = if files.exists(path) && !force { .Ok(false) } else { (try write_manifest(path, manifest)).map { move _ => true } }
+    let _ = try std.sys.Fs.remove(marker)
+    let _ = try files.remove_dir(folder)
+    match result { .Ok(v) => v, .Err(_) => fail project.Stop.Defer }
+}
+
+pub fn init(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let manifest_path = ctx.layout.manifest_path()
+    let force = args.flag("force")
+    if files.is_dir(manifest_path) { fail project.Stop.Defer }
+    agent_setup.preflight(ctx)?
+    if files.exists(manifest_path) && !force {
+        fail ctx.fail_(json.obj([
+            ("command", .Str("init")),
+            ("status", .Str("error")),
+            ("message", .Str("agentcad.json already exists")),
+            (
+                "suggestion",
+                .Str("The project is already initialized. Run `agentcad context` to see its state and agent-guide status, or `agentcad instructions install` to refresh the agent guide. Pass --force only to recreate agentcad.json and start over."),
+            ),
+        ]))
+    }
+    let chosen = args.str("runtime")
+    if text.is(chosen, "cadquery") && !has_cadquery() { fail project.Stop.Defer }
+    let skip = args.flag("no_agent_setup")
+    let root = ctx.layout.project_root.clone()
+    if !skip && agent_setup.needs_python(root) { fail project.Stop.Defer }
+    let name = match args.str("name") {
+        .Some(n) if !n.is_empty() => n.to_owned()
+        _ => if paths.name(root) is .Some(n) { n.to_owned() } else { "" }
+    }
+    let runtime = (chosen ?? "build123d").to_owned()
+    let manifest = json.obj([
+        ("name", .Str(name.clone())),
+        ("version", .Str(texts.version())),
+        ("created", .Str(clock.utc_iso())),
+        ("runtime", .Str(runtime.clone())),
+        ("versions", .Arr([])),
+    ])
+    if ctx.layout.configured() { manifest.set("project_root", .Str(root.clone())) }
+    if !create_manifest(ctx, manifest, force)? {
+        fail project.Stop.from_fault(project.layout.Fault.new(
+            "already_initialized",
+            "${manifest_path.clone()} already exists",
+            "Run agentcad context to inspect the existing history.",
+        ))
+    }
+    let setup = if skip { json.obj([("status", .Str("skipped"))]) } else {
+        match (try agent_setup.install_all(root, runtime)) {
+            .Ok(report) => report
+            .Err(.Fault(fault)) => fail project.Stop.from_fault(fault)
+            .Err(_) => fail project.Stop.Defer
+        }
+    }
+    let response = json.obj([
+        ("command", .Str("init")),
+        ("status", .Str("success")),
+        ("project", .Str(name)),
+        ("runtime", .Str(runtime.clone())),
+        ("agent_setup", setup),
+    ])
+    let build = if ctx.layout.configured() { " --build-dir ${shlex.quote(ctx.layout.build_root.clone())}" } else { "" }
+    match preferred_input(root) {
+        .Some(file) => {
+            response.set("next_actions", json.arr([
+                "agentcad import ${shlex.quote(file)}${build} — adopt the existing CAD as a versioned baseline and create edit.py",
+            ]))
+            response.set("more_at", .Str("agentcad docs editing"))
+        }
+        .None => {
+            response.set("next_actions", json.arr([
+                "agentcad docs quickstart${build} — follow the first-script workflow for this project",
+                "agentcad docs preamble${build} — see the names available in ${runtime} scripts",
+            ]))
+            response.set("more_at", .Str("agentcad docs quickstart"))
+        }
+    }
+    if force { response.set("overwrote_existing", .Bool(true)) }
+    ctx.emit(response)
+}
+
+priv fn show(mut ctx: project.Ctx, args: cmdline.Args, command: str, content: (str) -> str) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    agent_setup.group_gate(ctx)?
+    let runtime = agent_setup.runtime(ctx, args.str("runtime"))
+    ctx.emit(json.obj([
+        ("command", .Str(text.copy(command))),
+        ("status", .Str("success")),
+        ("runtime", .Str(runtime.clone())),
+        ("guide_fingerprint", .Str(texts.fingerprint(runtime))),
+        ("content", .Str(content(runtime.clone()))),
+    ]))
+}
+
+pub fn instructions_show(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } { show(mut ctx, args, "instructions show", texts.instructions)? }
+
+pub fn skill_show(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } { show(mut ctx, args, "skill show", texts.skill)? }
+
+/// A guide file that can't be written. Python stops with a traceback here; this answers in JSON.
+priv fn failed(mut ctx: project.Ctx, command: str, move failure: agent_setup.Failure) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    match move failure {
+        .Fault(fault) => project.Stop.from_fault(fault)
+        .Python => project.Stop.Defer
+        .Io(why) => {
+            ctx.quiet = true
+            ctx.fail_(json.obj([
+                ("command", .Str(text.copy(command))),
+                ("status", .Str("error")),
+                ("message", .Str("agent guide install failed: ${why}")),
+            ]))
+        }
+    }
+}
+
+pub fn instructions_install(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    agent_setup.group_gate(ctx)?
+    let runtime = agent_setup.runtime(ctx, args.str("runtime"))
+    let target: view str = args.str("target") ?? "auto"
+    let files_ = agent_setup.install_instructions(ctx.layout.project_root, target, runtime) catch { failure => fail failed(mut ctx, "instructions install", failure) }
+    ctx.emit(json.obj([
+        ("command", .Str("instructions install")),
+        ("status", .Str("success")),
+        ("runtime", .Str(runtime.clone())),
+        ("target", .Str(target.to_owned())),
+        ("paths", json.arr(files_)),
+        ("guide_fingerprint", .Str(texts.fingerprint(runtime))),
+        (
+            "message",
+            .Str("agentcad guide installed. Future agents in this project receive it automatically from their instruction file."),
+        ),
+    ]))
+}
+
+pub fn skill_install(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    agent_setup.group_gate(ctx)?
+    let runtime = agent_setup.runtime(ctx, args.str("runtime"))
+    let path = agent_setup.install_skill(ctx.layout.project_root, runtime) catch { failure => fail failed(mut ctx, "skill install", failure) }
+    ctx.emit(json.obj([
+        ("command", .Str("skill install")),
+        ("status", .Str("success")),
+        ("runtime", .Str(runtime.clone())),
+        ("path", .Str(path)),
+        ("guide_fingerprint", .Str(texts.fingerprint(runtime))),
+        ("message", .Str("Skill installed. Claude Code will auto-discover it in this project.")),
+    ]))
+}
+
+priv fn write_beside(path: str, temporary: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    files.create_new(temporary, data, 0o600)?
+    std.sys.Fs.rename(temporary, path)?
+}

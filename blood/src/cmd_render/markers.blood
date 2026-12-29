@@ -1,0 +1,91 @@
+// validation_guidance.py `validation_markers`.
+namespace cmd_render.markers
+
+/// A point as the renderer takes it: [x, y, z].
+priv fn triple(point: json.Json) -> json.Json {
+    match point {
+        .Obj(_) => .Arr([point.at(a).to_owned() for a in ["x", "y", "z"]])
+        other => other.clone()
+    }
+}
+
+priv fn ids(row: json.Json, key: str) -> Vec<i64> { [found for v in geom_base.list(row, key) if v.int() is .Some(found)] }
+
+/// The points and polylines, in model coordinates, that show a report's defects.
+pub fn validation_markers(shape: geom_base.Shape, report: json.Json) -> Result<Vec<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let empty = json.obj([])
+    let layers: view json.Json = report.get("layers") ?? empty
+    let closure: view json.Json = layers.get("shell_closure") ?? empty
+    let edges = {
+        let out: Set<i64> = Set.new()
+        for item in ids(closure, "free_edge_ids") { let _ = out.insert(item) }
+        out
+    }
+    let mesh: view json.Json = layers.get("mesh_manifold") ?? empty
+    let defects: Vec<json.Json> = match mesh.get("defects") {
+        .Some(d) => d.items().to_vec()
+        .None => if mesh.some("defect") is .Some(d) && d.truthy() { [d.to_owned()] } else { [] }
+    }
+    let faces = {
+        let out: Set<i64> = Set.new()
+        for item in ids(closure, "loose_face_ids") { let _ = out.insert(item) }
+        out
+    }
+    let vertices: Set<i64> = Set.new()
+    for entity in geom_base.list(layers.get("brep_check") ?? empty, "entities") {
+        let id = (entity.int_at("id") ?? 0)
+        match entity.str_at("kind") {
+            .Some("face") => {
+                let _ = faces.insert(id)
+            }
+            .Some("edge") => {
+                let _ = edges.insert(id)
+            }
+            .Some("vertex") => {
+                let _ = vertices.insert(id)
+            }
+            _ => {}
+        }
+    }
+    let out: Vec<json.Json> = []
+    if !vertices.is_empty() {
+        for vertex in move geom_topo.vertex_entries(shape, .None)? {
+            let id = (vertex.int_at("id") ?? 0)
+            if !vertices.contains(id) { continue }
+            let at = triple(vertex.at("location"))
+            out.push(json.obj([("kind", .Str("point")), ("points", .Arr([at])), ("vertex_ids", json.arr([id]))]))
+        }
+    }
+    for defect in defects {
+        for item in ids(defect, "edge_ids") { let _ = edges.insert(item) }
+        if !validation_markers_filled(defect, "location") && !validation_markers_filled(defect, "endpoints") { for item in ids(defect, "face_ids") { let _ = faces.insert(item) } }
+    }
+    for face in seq.sorted(faces) {
+        geom_topo.check_face_id(shape, face)?
+        for item in ids(geom_base.ask("geom_face_edges", shape, [("face", .Int(face))])?, "edges") { let _ = edges.insert(item) }
+    }
+    for edge in seq.sorted(edges) {
+        geom_topo.check_edge_id(shape, edge)?
+        let answer = geom_base.ask("geom_edge_points", shape, [("edge", .Int(edge)), ("segments", .Int(64))])?
+        let points: Vec<json.Json> = [json.Json.Arr([json.Json.Float(geom_base.round4(v.num() ?? std.f64.NAN)) for v in p.items()]) for p in geom_base.list(answer, "points")]
+        out.push(json.obj([("kind", .Str("edge")), ("edge_id", .Int(edge)), ("points", .Arr(points))]))
+    }
+    for defect in defects {
+        let faces = defect.get("face_ids").cloned() ?? .Arr([])
+        if validation_markers_filled(defect, "endpoints") {
+            let points: Vec<json.Json> = [triple(item) for item in geom_base.list(defect, "endpoints")]
+            out.push(json.obj([("kind", .Str("mesh_edge")), ("points", .Arr(points)), ("face_ids", faces)]))
+        } else if validation_markers_filled(defect, "location") {
+            let at = triple(defect.at("location"))
+            out.push(json.obj([
+                ("kind", .Str("point")),
+                ("points", .Arr([at])),
+                ("vertex_ids", defect.get("vertex_ids").cloned() ?? .Arr([])),
+                ("face_ids", faces),
+            ]))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn validation_markers_filled(d: json.Json, key: str) -> bool { if d.get(key) is .Some(v) { v.truthy() } else { false } }

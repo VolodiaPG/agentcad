@@ -1,0 +1,20 @@
+// Timestamps as Python writes them.
+namespace clock
+
+pub fn now_ns() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }
+
+/// `datetime.now(timezone.utc).isoformat()`.
+pub fn utc_iso() -> str needs { std.sys.Clock } { iso(now_ns()) }
+
+pub fn iso(ns: i64) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns })
+    let base = "${std.time.format_date(t.date)}T${text.zeros(t.time.hour.to_i64(), 2)}:${text.zeros(t.time.minute.to_i64(), 2)}:${text.zeros(t.time.second.to_i64(), 2)}"
+    let micros = ns.div_floor(1000).rem_floor(1000000)
+    // `isoformat` leaves out a fraction of zero.
+    if micros == 0 { "$base+00:00" } else { "$base.${text.zeros(micros, 6)}+00:00" }
+}
+
+/// The seconds from a reading of `std.sys.Clock.now` until now.
+pub fn since(start: u64) -> f64 needs { std.sys.Clock } { seconds(std.sys.Clock.now() - start) }
+
+pub fn seconds(ns: u64) -> f64 { ns.to_f64() / 1.0e9 }

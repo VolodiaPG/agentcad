@@ -54,7 +54,7 @@
           # agentcad with its Python commands, and a Python that has agentcad and build123d. Nobody can add an extra to it
           # later, so it has `mcp`, which includes what `cloud` needs.
           environment = pythonSet.mkVirtualEnv "agentcad" { agentcad = [ "mcp" ]; };
-          native = pkgs.callPackage ./rattle/package.nix {
+          native = pkgs.callPackage ./blood/package.nix {
             inherit (pkgs.darwin) sigtool;
             inherit (pythonSet) pillow;
             python3 = python;

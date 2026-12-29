@@ -1,0 +1,177 @@
+// Installing the agent guide, shared by `init`, `skill` and `instructions` (commands/init.py, skill.py, instructions.py).
+namespace agent_setup
+
+priv const START: str = "<!-- agentcad:start -->"
+
+priv const END: str = "<!-- agentcad:end -->"
+
+pub enum Failure {
+    /// Python's text for the `OSError`.
+    Io(str),
+    Fault(project.layout.Fault),
+    /// Only Python can decode this file.
+    Python,
+}
+
+/// `effective_runtime`: the flag, else the project's, else build123d.
+pub fn runtime(ctx: project.Ctx, chosen: Option<view str>) -> str needs { std.sys.Fs } {
+    if chosen is .Some(r) { return r.to_owned() }
+    let pinned: Option<str> = if (try ctx.layout.read_manifest(false)).ok() is .Some(m) { m.str_at("runtime").cloned() } else { .None }
+    match move pinned { .Some(r) if r == "cadquery" => r, _ => "build123d" }
+}
+
+/// What the `skill` and `instructions` groups do before their subcommand.
+pub fn group_gate(ctx: project.Ctx) needs { std.sys.Fs } fails { project.Stop } {
+    if ctx.layout.configured() && files.exists(ctx.layout.manifest_path()) { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
+}
+
+/// `Path.mkdir(parents=True, exist_ok=True)`, with Python's error text.
+pub fn make_dirs(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let error = match (try files.make_dir(path)) { .Ok(_) => return .Ok(()), .Err(e) => e }
+    if error.kind == std.sys.IoKind.NotFound {
+        if paths.parent(path) is .Some(parent) {
+            make_dirs(parent)?
+            return (try files.make_dir(path)).map_err { move e => usage.py.os_error(e, text.copy(path)) }
+        }
+    }
+    if files.is_dir(path) { return .Ok(()) }
+    .Err(usage.py.os_error(error, text.copy(path)))
+}
+
+/// The write probe of `project_options`.
+pub fn preflight(ctx: project.Ctx) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { project.Stop } {
+    let state = ctx.layout.artifact_path(".agentcad") catch { e => fail project.Stop.from_fault(e) }
+    if ((match make_dirs(ctx.layout.build_root) { .Ok(_) => make_dirs(state), .Err(e) => Result<(), str>.Err(e) }) is .Err(why)) {
+        let root = ctx.layout.build_root.clone()
+        fail project.Stop.from_fault(project.layout.Fault.new(
+            "build_root_unwritable",
+            "Cannot write build directory ${root}: ${why}",
+            "Choose a writable directory with --build-dir or fix its permissions.",
+        ))
+    }
+    ctx.layout.preflight() catch { e => fail project.Stop.from_fault(e) }
+}
+
+/// Whether Python's "locale" encoding can differ from UTF-8 here.
+priv fn legacy_locale() -> bool needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        let value = std.sys.Env.var(name) ?? ""
+        if value.is_empty() { continue }
+        let value = value.lower()
+        return !(value == "c" || value == "posix" || value.contains("utf"))
+    }
+    false
+}
+
+/// `read_text_file` of an existing file.
+priv fn read_text(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let bytes = files.read(path) catch { e => fail Failure.Io(usage.py.os_error(e, text.copy(path))) }
+    match text.utf8(bytes) {
+        .Some(text_) => usage.py.newlines(text_)
+        .None => {
+            if legacy_locale() { fail Failure.Python }
+            let name = if paths.name(path) is .Some(n) { n.to_owned() } else { "" }
+            fail .Fault(
+                project.layout.Fault.new(
+                    "instructions_encoding_error",
+                    "Cannot decode ${name} as UTF-8 or the current locale encoding.",
+                    "Convert ${text.copy(path)} from its original encoding to UTF-8, then retry.",
+                ),
+            )
+        }
+    }
+}
+
+priv fn replace_or_append(content: str, block: str) -> str {
+    let block = usage.py.rstrip(block)
+    if text.find(content, START) is .Some(start) && text.find(content, END) is .Some(end) {
+        if start < end {
+            let prefix = usage.py.rstrip(content[..start]).to_owned()
+            if !prefix.is_empty() { prefix.push("\n\n") }
+            let updated = "${prefix}${block}${content[end + END.len()..]}"
+            return "${usage.py.rstrip(updated)}\n"
+        }
+    }
+    if pyfmt.strip(content).is_empty() { return "${block}\n" }
+    "${usage.py.rstrip(content)}\n\n${block}\n"
+}
+
+priv fn targets(target: str, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let agents = paths.join(root, "AGENTS.md")
+    let claude = paths.join(root, "CLAUDE.md")
+    match target {
+        "agents" => [agents]
+        "claude" => [claude]
+        "all" => [agents, claude]
+        _ => {
+            let found: Vec<str> = []
+            if files.exists(agents) { found.push(agents.clone()) }
+            if files.exists(claude) { found.push(claude) }
+            if found.is_empty() { found.push(agents) }
+            found
+        }
+    }
+}
+
+/// Whether a guide file needs Python to decode it. `init` asks before it writes anything.
+pub fn needs_python(root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    legacy_locale()
+        && seq.any(targets("auto", root), { p => (try files.read(p)).map { move b => text.utf8(b).is_none() }.unwrap_or(false) })
+}
+
+/// `install_instructions`: every target is read before one is written.
+pub fn install_instructions(root: str, target: str, runtime: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let block = texts.instructions(runtime)
+    let originals: Vec<(str, str)> = []
+    for path in move targets(target, root) {
+        let original = if files.exists(path) { read_text(path)? } else { "" }
+        originals.push((path, original))
+    }
+    let written: Vec<str> = []
+    for (path, original) in move originals {
+        let name = path.clone()
+        files.write(path, replace_or_append(original, block)) catch { e => fail Failure.Io(usage.py.os_error(e, name)) }
+        written.push(name)
+    }
+    written
+}
+
+/// `install_skill`: the path that it wrote.
+pub fn install_skill(root: str, runtime: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let folder = paths.join(paths.join(paths.join(root, ".claude"), "skills"), "agentcad")
+    match make_dirs(folder) { .Ok(v) => v, .Err(e) => fail Failure.Io(e) }
+    let path = paths.join(folder, "SKILL.md")
+    let name = path.clone()
+    files.write(path, texts.skill(runtime)) catch { e => fail Failure.Io(usage.py.os_error(e, name)) }
+    name
+}
+
+/// `install_agent_setup`: an OS error is reported in the status, any other failure ends the command.
+pub fn install_all(root: str, runtime: str) -> json.Json needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let installed: Result<(str, Vec<str>), Failure> = match (try install_skill(root, runtime)) { .Ok(skill) => (try install_instructions(root, "auto", runtime)).map { move files_ => (skill, files_) }, .Err(e) => .Err(e) }
+    let (skill, files_) = match move installed {
+        .Ok(x) => x
+        .Err(.Io(why)) => return json.obj([
+            ("status", .Str("error")),
+            ("message", .Str("agent guide install failed: ${why}")),
+            (
+                "suggestion",
+                .Str("Run `agentcad instructions install` and `agentcad skill install` once the underlying issue is fixed."),
+            ),
+        ])
+        .Err(other) => fail other
+    }
+    json.obj([
+        ("status", .Str("ready")),
+        ("guide_fingerprint", .Str(texts.fingerprint(runtime))),
+        (
+            "targets",
+            .Arr(
+                [
+                    json.obj([("name", .Str("claude-skill")), ("paths", json.arr([skill])), ("activation", .Str("skill-discovery"))]),
+                    json.obj([("name", .Str("project-instructions")), ("paths", json.arr(files_)), ("activation", .Str("always-loaded"))]),
+                ],
+            ),
+        ),
+    ])
+}

@@ -1,0 +1,257 @@
+// solid_compare.py, comparison_phases.py and the two comparison workers.
+namespace compare
+
+/// `COMPARISON_PHASES`
+pub const PHASES: [str; 7] = [
+    "source_loading",
+    "comparison_rendering",
+    "projection_comparison",
+    "exact_3d_comparison",
+    "approximate_3d_comparison",
+    "difference_artifact_export",
+    "viewer_generation",
+]
+
+/// A phase that is being timed.
+pub struct Phase {
+    name: str,
+    previous: json.Json,
+    started: u64,
+}
+
+/// `ComparisonPhaseRecorder`: status and elapsed time of each phase, in `entries`.
+pub struct Recorder { entries: json.Json }
+
+/// Takes over `entries`, such as those of a `meta.json`, and adds the missing phases as pending.
+pub fn Recorder.new(move entries: json.Json = .Obj([])) -> Recorder {
+    if !entries.is_obj() { entries = .Obj([]) }
+    for name in PHASES { if !entries.has(name) { entries.set(name, pending()) } }
+    Recorder { entries }
+}
+
+priv fn Recorder.entry(recorder: Recorder, name: str) -> json.Json { recorder.entries.at(name).to_owned() }
+
+priv fn Recorder.status(recorder: Recorder, name: str) -> str { (recorder.entry(name).str_at("status") ?? "").to_owned() }
+
+pub fn Recorder.start(mut recorder: Recorder, name: str) -> Phase needs { compare.Watch, std.sys.Clock } {
+    let previous = recorder.entry(name)
+    recorder.entries.set(name, pending())
+    Watch.changed(name, false, recorder.entries)
+    Phase { name: text.copy(name), previous, started: std.sys.Clock.now() }
+}
+
+/// `message` is left out when empty.
+pub fn Recorder.finish(mut recorder: Recorder, move phase: Phase, status: str, message: str) needs { compare.Watch, std.sys.Clock } {
+    let duration = ((std.sys.Clock.now() - phase.started).to_f64() / 1.0e9 * 1000.0).round_ties_even().to_i64()
+    if text.is(phase.previous.str_at("status"), "success") { duration += phase.previous.int_at("duration_ms") ?? 0 }
+    let entry = json.obj([("status", .Str(text.copy(status))), ("duration_ms", .Int(duration))])
+    if !message.is_empty() { entry.set("message", .Str(text.copy(message))) }
+    recorder.entries.set(phase.name, entry)
+    Watch.changed(phase.name, true, recorder.entries)
+}
+
+pub fn Recorder.skip(mut recorder: Recorder, name: str, message: str) needs { compare.Watch } {
+    recorder.entries.set(name, json.obj([("status", .Str("skipped")), ("message", .Str(text.copy(message)))]))
+    Watch.changed(name, true, recorder.entries)
+}
+
+pub fn Recorder.finalize_pending(mut recorder: Recorder, message: str) needs { compare.Watch } {
+    for name in PHASES { if recorder.status(name) == "pending" { recorder.skip(name, message) } }
+}
+
+priv fn pending() -> json.Json { json.obj([("status", .Str("pending"))]) }
+
+/// `SolidComparison`
+pub struct Comparison {
+    data: json.Json,
+    shared: Option<geom_base.Shape>,
+    reference_only: Option<geom_base.Shape>,
+    candidate_only: Option<geom_base.Shape>,
+}
+
+pub fn Comparison.available(comparison: Comparison) -> bool { text.is(comparison.data.str_at("status"), "success") }
+
+/// `compare_solid_volumes_with_fallback`
+pub fn compare_with_fallback(reference: geom_base.Shape, candidate: geom_base.Shape, mut recorder: Recorder) -> Comparison needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let phase = recorder.start("exact_3d_comparison")
+    let exact = compare.worker.exact(reference, candidate)
+    recorder.finish_with(phase, exact)
+    if exact.available() {
+        recorder.skip("approximate_3d_comparison", "Exact 3D comparison succeeded; approximation was not needed.")
+        return exact
+    }
+    let phase = recorder.start("approximate_3d_comparison")
+    let approximate = compare.worker.approximate(reference, candidate)
+    recorder.finish_with(phase, approximate)
+    if approximate.available() {
+        approximate.data.set("exact_attempt", exact.data)
+        return approximate
+    }
+    exact.data.set("approximate_attempt", approximate.data)
+    exact
+}
+
+priv const COLORS: [str; 3] = ["#d2d6dc", "#0072b2", "#e69f00"]
+
+/// `colored_parts`: the id, color and shape of each region that holds volume.
+priv fn colored(comparison: Comparison) -> Vec<(str, str, geom_base.Shape)> {
+    if !comparison.available() { return [] }
+    let prefix = if text.is(comparison.data.str_at("accuracy"), "approximate") { "approximate_" } else { "" }
+    let regions: [(str, Option<geom_base.Shape>); 3] = [
+        ("shared", comparison.shared),
+        ("reference_only", comparison.reference_only),
+        ("candidate_only", comparison.candidate_only),
+    ]
+    let parts: Vec<(str, str, geom_base.Shape)> = []
+    let right = COLORS
+    for i in 0..std.num.min(regions.len(), right.len()) {
+        let volume = (if comparison.data.get("volumes") is .Some(v) && v.get(regions[i].0) is .Some(v) { v.num() } else { Option<f64>.None }) ?? 0.0
+        if regions[i].1 is .Some(shape) {
+            if volume > 0.0 { parts.push(("${prefix}${regions[i].0}_volume", right[i].clone(), shape)) }
+        }
+    }
+    parts
+}
+
+/// `write_solid_comparison_artifacts`: Ok(false) for a comparison with nothing to show.
+pub fn write_artifacts(comparison: Comparison, glb: str, png: str) -> Result<bool, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let parts = colored(comparison)
+    if parts.is_empty() { return .Ok(false) }
+    let shapes: Vec<json.Json> = [json.Json.Int(p.2.at0) for p in parts]
+    let compound = (kernel.call("compare_compound", json.obj([("shapes", .Arr(shapes))]))?.int_at("shape") ?? 0)
+    let exported: Vec<geom_export.Part> = [geom_export.Part { shape, name: id.clone(), color: .Some(.Str(color.clone())) } for (id, color, shape) in parts]
+    geom_export.glb(geom_base.Shape { at0: compound }, text.copy(glb), geom_export.LINEAR_DEFLECTION, exported)?
+    let shown: Vec<render.scene.Part> = [render.scene.Part { shape: .Some(shape.at0), color: .Str(color.clone()), material: .Some("matte") } for (_, color, shape) in parts]
+    render.compose.render_solid_comparison(compound, shown, png, 512, comparison.data)?
+    .Ok(true)
+}
+
+/// What the automatic comparison of `run` and `import` works on.
+pub struct Automatic {
+    /// None when the prior version's STEP couldn't be loaded.
+    previous: Option<geom_base.Shape>,
+    current: geom_base.Shape,
+    previous_parts: [render.scene.Part],
+    current_parts: [render.scene.Part],
+    previous_label: view str,
+    label: view str,
+    version_dir: view str,
+    dir_name: view str,
+    /// The warnings of `import` add "core STEP remains successful".
+    imported: bool,
+    /// When `run` started, for its progress lines on standard error. None shows no progress.
+    progress_since: Option<u64>,
+}
+
+/// The comparison with the prior version, after its source was loaded: the images, the volumes and their files.
+/// It ends every pending phase, and adds the warnings for the response. The result is `meta["diff"]`, and Null without
+/// a prior shape.
+pub fn automatic(input: Automatic, mut recorder: Recorder, mut warnings: Vec<str>) -> json.Json needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let diff = json.Json.Null
+    if input.previous is .Some(previous) {
+        diff = json.obj([("against", .Str(input.previous_label.to_owned()))])
+        compare_with_prior(input, previous, mut recorder, mut warnings, mut diff)
+    }
+    recorder.finalize_pending("Skipped because an earlier comparison phase was unavailable.")
+    diff
+}
+
+priv fn compare_with_prior(input: Automatic, previous: geom_base.Shape, mut recorder: Recorder, mut warnings: Vec<str>, mut diff: json.Json) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let (a, b) = (previous.at0, input.current.at0)
+    let views: Option<render.compose.SourceViews> = .None
+    let made = false
+    input.show_progress("rendering side-by-side comparison…")
+    let phase = recorder.start("comparison_rendering")
+    let drawn: Result<render.compose.SourceViews, str> = match move render.compose.render_comparison_source_views(a, b, 512, input.previous_parts, input.current_parts) {
+        .Ok(source) => {
+            made = true
+            render.compose.render_diff_side_by_side(a, b, input.previous_label, input.label, paths.join(input.version_dir, "diff_side.png"), 512, 512, input.previous_parts, input.current_parts, .Some(source))
+        }
+        .Err(why) => .Err(why)
+    }
+    match move drawn {
+        .Ok(source) => {
+            views = .Some(source)
+            recorder.finish(phase, "success", "")
+            diff.set("side_by_side", compare_with_prior_named(input, "diff_side.png"))
+        }
+        .Err(why) => {
+            recorder.finish(phase, "failed", "RuntimeError: ${why}")
+            warnings.push(input.warning("Could not render the side-by-side comparison", why))
+        }
+    }
+    input.show_progress("computing 2D projection comparison…")
+    if !made {
+        warnings.push(input.warning("Could not compute the 2D projection comparison", "Comparison source views were unavailable."))
+    } else {
+        let phase = recorder.start("projection_comparison")
+        match render.compose.render_diff_overlay(a, b, input.previous_label, input.label, paths.join(input.version_dir, "diff_overlay.png"), 1024, 1024, input.previous_parts, input.current_parts, seq.as_view(views)) {
+            .Ok(found) => {
+                recorder.finish(phase, "success", "")
+                diff.set("overlay", compare_with_prior_named(input, "diff_overlay.png"))
+                diff.set("projection_comparison", found)
+            }
+            .Err(why) => {
+                recorder.finish(phase, "failed", "RuntimeError: ${why}")
+                warnings.push(input.warning("Could not compute the 2D projection comparison", why))
+            }
+        }
+    }
+    if views is .Some(used) { used.free() }
+    input.show_progress("computing exact 3D comparison…")
+    let found = compare_with_fallback(previous, input.current, mut recorder)
+    diff.set("comparison_3d", found.data.clone())
+    if !found.available() {
+        recorder.skip("difference_artifact_export", "Exact 3D comparison produced no exportable geometry.")
+        return
+    }
+    input.show_progress("exporting 3D difference artifacts…")
+    let phase = recorder.start("difference_artifact_export")
+    match write_artifacts(
+        found,
+        paths.join(input.version_dir, "diff_volume.glb"),
+        paths.join(input.version_dir, "diff_volume.png"),
+    ) {
+        .Ok(true) => {
+            recorder.finish(phase, "success", "")
+            diff.set("volume_glb", compare_with_prior_named(input, "diff_volume.glb"))
+            diff.set("volume_png", compare_with_prior_named(input, "diff_volume.png"))
+        }
+        .Ok(false) => recorder.finish(phase, "unavailable", "3D difference artifacts were not available.")
+        .Err(why) => {
+            recorder.finish(phase, "failed", "RuntimeError: ${why}")
+            warnings.push(input.warning("Could not write 3D volume comparison artifacts", why))
+        }
+    }
+}
+
+priv fn compare_with_prior_named(input: Automatic, file: str) -> json.Json { .Str("${input.dir_name}/${file}") }
+
+/// `useful_diff`: whether `automatic` produced anything to keep.
+pub fn useful(diff: json.Json) -> bool {
+    seq.any(["side_by_side", "overlay", "projection_comparison", "comparison_3d"], { key => diff.has(key) })
+}
+
+/// Hears about the phases of a comparison as they start and end. Its owner may keep the entries.
+pub service Watch default Quiet {
+    /// `entries` has all the phases, not only the one with this name.
+    fn changed(name: str, ended: bool, entries: json.Json)
+}
+
+/// For a comparison that nobody follows.
+pub layer Quiet: Watch {
+    fn changed(name: str, ended: bool, entries: json.Json) {}
+}
+
+/// Ends a phase with the outcome of a comparison.
+priv fn Recorder.finish_with(mut recorder: Recorder, move phase: Phase, found: Comparison) needs { compare.Watch, std.sys.Clock } {
+    recorder.finish(phase, found.data.str_at("status") ?? "success", found.data.at("reason").str_at("message") ?? "")
+}
+
+priv fn Automatic.show_progress(input: Automatic, message: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if input.progress_since is .Some(start) { std.sys.Stdio.eprintln("[agentcad] $message (+${pyfmt.fixed(clock.since(start), 1)}s)") }
+}
+
+priv fn Automatic.warning(input: Automatic, what: str, why: str) -> str {
+    "$what${if input.imported { "; core STEP remains successful" } else { "" }}: RuntimeError: $why"
+}

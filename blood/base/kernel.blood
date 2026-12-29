@@ -1,0 +1,26 @@
+namespace kernel
+
+/// The library beside the executable, or `AGENTCAD_KERNEL`.
+priv fn library() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("AGENTCAD_KERNEL") is .Some(path) { return path.clone() }
+    let here = paths.resolve((try std.sys.Process.self_path()).unwrap_or(""))
+    paths.beside(here, "libagentcad_kernel.${if std.os.macos() { "dylib" } else { "so" }}")
+}
+
+/// Runs one kernel operation. An OpenCascade exception comes back as an error with its text.
+pub fn call(name: str, input: json.Json) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let error: Vec<u8> = Vec.filled(2048, 0)
+    if host.C.kernel_open(host.terminated(library()), mut error) != 0 {
+        let end = seq.position(error, { b => b == 0 }) ?? 0
+        return .Err("cannot load the geometry kernel: ${text.lossy(error[0..end])}")
+    }
+    let answer: u64 = 0
+    let size: u64 = 0
+    let status = host.C.kernel_call(name, input.dumps_compact(), mut answer, mut size)
+    if answer == 0 { return .Err("the geometry kernel gave no answer to $name") }
+    let data: Vec<u8> = Vec.filled(size, 0)
+    host.C.kernel_take(answer, mut data)
+    let shown = text.lossy(data)
+    if status != 0 { return .Err(shown) }
+    json.parse(shown).map_err { move e => "bad answer from the geometry kernel: $e" }
+}

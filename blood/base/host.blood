@@ -1,0 +1,165 @@
+// Calls into native/host.c.
+namespace host
+
+pub shareable extern service C {
+    fn kernel_open(@ptr path: [u8], mut error: [u8]) -> i32 = "ac_kernel_open"
+    fn kernel_call(name: [u8], input: [u8], mut answer: u64, mut size: u64) -> i32 = "ac_kernel_call"
+    fn kernel_take(answer: u64, mut out: [u8]) = "ac_kernel_take"
+    fn take(answer: u64, mut out: [u8]) = "ac_take"
+    fn exec(@ptr program: [u8], @ptr words: [u8], count: u64) -> i32 = "ac_exec"
+    fn lock(@ptr path: [u8], wait: i32) -> i32 = "ac_lock"
+    fn unlock(file: i32) = "ac_unlock"
+    fn readable(@ptr path: [u8]) -> i32 = "ac_readable"
+    fn setenv(@ptr name: [u8], @ptr value: [u8]) -> i32 = "ac_setenv"
+    fn fork_process() -> i32 = "ac_fork"
+    fn leave(status: i32) = "ac_leave"
+    fn kill(child: i32) = "ac_kill"
+    fn running(child: i32, mut status: i32) -> i32 = "ac_running"
+
+    // native/programs.c
+    fn spawn_detached(@ptr words: [u8], count: u64, @ptr folder: [u8], @ptr log: [u8]) -> i32 = "ac_spawn_detached"
+    fn alive(child: i32) -> i32 = "ac_alive"
+    fn terminate(child: i32) = "ac_terminate"
+    fn capture(@ptr words: [u8], count: u64, input: [u8], mut answer: u64, mut size: u64) -> i32 = "ac_capture"
+    fn run(@ptr words: [u8], count: u64, @ptr folder: [u8], input: [u8], mut status: i32, mut answer: u64, mut size: u64, mut errors: u64, mut errors_size: u64) -> i32 = "ac_run"
+
+    // native/worker.c
+    fn user() -> i32 = "ac_user"
+    fn worker_open(@ptr folder: [u8], @ptr path: [u8]) -> i32 = "ac_worker_open"
+    fn worker_close(file: i32) = "ac_worker_close"
+    fn worker_send(file: i32, data: [u8], milliseconds: i32) -> i32 = "ac_worker_send"
+    fn worker_receive(file: i32, milliseconds: i32, mut answer: u64, mut size: u64) -> i32 = "ac_worker_receive"
+    fn socket_wait(file: i32, write: i32, milliseconds: i32) -> i32 = "ac_socket_wait"
+
+    // native/cloud_http.c
+    fn http_open(@ptr method: [u8], @ptr url: [u8], @ptr headers: [u8], count: u64, body: [u8], has_body: i32, timeout_ms: i64) -> u64 = "ac_http_open"
+    fn http_status(handle: u64) -> i32 = "ac_http_status"
+    fn http_read(handle: u64, mut out: [u8]) -> i64 = "ac_http_read"
+    fn http_headers(handle: u64, mut out: [u8]) -> u64 = "ac_http_headers"
+    fn http_close(handle: u64) = "ac_http_close"
+    fn random(mut out: [u8]) = "ac_random"
+    fn temporary(@ptr mut path: [u8]) -> i32 = "ac_temporary"
+    fn write(file: i32, data: [u8]) -> i32 = "ac_write"
+    fn sync(file: i32) -> i32 = "ac_sync"
+    fn close(file: i32) = "ac_close"
+    fn link(@ptr from: [u8], @ptr to: [u8]) -> i32 = "ac_link"
+    fn private_read(@ptr path: [u8], mut out: [u8]) -> i64 = "ac_private_read"
+    fn account_lock(@ptr path: [u8]) -> i32 = "ac_account_lock"
+    fn mkdir_private(@ptr path: [u8]) -> i32 = "ac_mkdir_private"
+    fn hostname(mut out: [u8]) -> i32 = "ac_hostname"
+    fn loopback(@ptr host: [u8]) -> i32 = "ac_loopback"
+    fn stdout_is_terminal() -> i32 = "ac_stdout_is_terminal"
+}
+
+/// The text with a NUL at its end, as C reads it.
+pub fn terminated(s: str) -> Vec<u8> {
+    let out = text.to_bytes(s)
+    out.push(0)
+    out
+}
+
+/// Texts that each end with a NUL, one after the other.
+pub fn packed(words: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in words {
+        seq.append(mut out, text.bytes(word))
+        out.push(0)
+    }
+    out
+}
+
+/// Takes over an answer that a C helper allocated.
+pub fn taken(answer: u64, size: u64) -> Vec<u8> needs { C } {
+    let out: Vec<u8> = Vec.filled(size, 0)
+    C.take(answer, mut out)
+    out
+}
+
+/// Replaces this process with `program`. It returns only if that fails, with errno.
+pub fn exec(program: str, args: [str]) -> i32 needs { C } {
+    let words: Vec<u8> = packed([program.clone()])
+    seq.append(mut words, packed(args))
+    C.exec(terminated(program), words, args.len() + 1)
+}
+
+/// An exclusive `flock`. The Python code takes the same locks. `release` ends it, and so does the end of the process.
+pub linear struct Lock { priv file: i32 }
+
+/// Takes the lock, or gives errno, or `BUSY`.
+pub fn Lock.acquire(path: str, wait: bool) -> Result<Lock, i32> needs { C } {
+    let file = C.lock(terminated(path), if wait { 1 } else { 0 })
+    if file == std.i32.MIN { .Err(BUSY) } else if file < 0 { .Err(-file) } else { .Ok(Lock { file }) }
+}
+
+/// Stands for errno where another process has the lock, because its number differs between systems.
+pub const BUSY: i32 = -1
+
+/// Lets go of a lock, if there is one.
+pub fn Lock.release_some(move lock: Option<Lock>) needs { C } {
+    match move lock {
+        .Some(held) => Lock.release(move held)
+        .None => {}
+    }
+}
+
+pub fn Lock.release(move lock: Lock) needs { C } {
+    let Lock { file } = move lock
+    C.unlock(file)
+}
+
+/// Text for standard output, without a newline of its own.
+pub fn print(shown: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(shown) }
+pub fn println(shown: str) needs { std.sys.Stdio } { print("$shown\n") }
+/// Text for standard error, without a newline of its own.
+pub fn complain(shown: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(shown) }
+
+/// Runs a program to its end: its exit status and standard output, or errno if it can't start.
+pub fn capture(words: [str], input: [u8]) -> Result<(i32, Vec<u8>), i32> needs { C } {
+    let answer: u64 = 0
+    let size: u64 = 0
+    let status = C.capture(packed(words), words.len(), input, mut answer, mut size)
+    if status < 0 { .Err(-status) } else { .Ok((status, taken(answer, size))) }
+}
+
+/// What a program left: its exit status (or the negative number of the signal that ended it) and its two outputs.
+pub struct Ran {
+    status: i32,
+    out: Vec<u8>,
+    errors: Vec<u8>,
+}
+
+/// Runs a program to its end in `folder`, or here if that is empty. It gives errno if the program can't start.
+pub fn run(words: [str], folder: str, input: [u8]) -> Result<Ran, i32> needs { C } {
+    let status: i32 = 0
+    let (answer, size, errors, errors_size): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let error = C.run(packed(words), words.len(), terminated(folder), input, mut status, mut answer, mut size, mut errors, mut errors_size)
+    if error != 0 { .Err(error) } else { .Ok(Ran { status, out: taken(answer, size), errors: taken(errors, errors_size) }) }
+}
+
+/// A program that runs on after this one, in a session of its own.
+pub struct Child { priv pid: i32 }
+
+/// Starts a program whose output goes to the end of `log`. It gives errno if that fails.
+pub fn spawn_detached(words: [str], folder: str, log: str) -> Result<Child, i32> needs { C } {
+    let pid = C.spawn_detached(packed(words), words.len(), terminated(folder), terminated(log))
+    if pid < 0 { .Err(-pid) } else { .Ok(Child { pid }) }
+}
+
+pub fn Child.running(child: Child) -> bool needs { C } { C.alive(child.pid) != 0 }
+pub fn Child.terminate(child: Child) needs { C } { C.terminate(child.pid) }
+
+/// Bytes from the system's random source.
+pub fn random(count: u64) -> Vec<u8> needs { C } {
+    let out: Vec<u8> = Vec.filled(count, 0)
+    C.random(mut out)
+    out
+}
+
+/// Ends the process at once. The result only exists so that a branch of any type can end with this call.
+pub fn leave<T>(status: i32) -> T needs { std.sys.Process } {
+    std.sys.Process.exit(status.to_u8())
+    seq.sure(.None)
+}
+
+/// The environment's variables whose names start with `prefix`.
+pub fn settings(prefix: str) -> Vec<(str, str)> needs { std.sys.Env } { [(name, value) for (name, value) in move std.sys.Env.vars() if name.starts_with(prefix)] }

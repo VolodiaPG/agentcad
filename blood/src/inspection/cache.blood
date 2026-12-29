@@ -1,0 +1,695 @@
+// inspection_cache.py: retention of analysis, catalogues and image pairs, for one project.
+namespace inspection.cache
+
+priv const MAX_INDEX_BYTES: i64 = 4 * 1024 * 1024
+
+pub fn unavailable(move message: str) -> inspection.Failure { inspection.Failure.of("CacheUnavailable", message, "inspection_cache_unavailable") }
+
+pub fn over(move message: str) -> inspection.Failure { inspection.Failure.of("CacheResourceLimit", message, "inspection_cache_resource_limit") }
+
+/// `_IMAGE`: `{target}_{mode}_{16 hex}`.
+pub fn is_image_stem(stem: str) -> bool {
+    let (head, hex): (str, str) = match text.rsplit_once(stem, "_") { .Some(p) => p, .None => return false }
+    if !inspection.util.is_hex(hex, 16) { return false }
+    let (target, mode): (str, str) = match text.rsplit_once(head, "_") { .Some(p) => p, .None => return false }
+    if mode != "overall" && mode != "highlighted" && mode != "isolated" { return false }
+    if target == "overall" { return true }
+    let (kind, rest): (str, str) = match text.split_once(target, "_v") { .Some(p) => p, .None => return false }
+    seq.any(["part", "occurrence", "solid", "face", "edge", "feature"], { k => k == kind })
+        && (if text.split_once(rest, "_") is .Some((a, b)) { is_image_stem_whole(a) && is_image_stem_whole(b) } else { false })
+}
+
+priv fn is_image_stem_whole(s: str) -> bool {
+    !s.is_empty() && !s.starts_with("0") && seq.all(text.bytes(s), { b => std.text.is_ascii_digit(b) })
+}
+
+/// `_GROUP`: a file of the cache.
+pub fn is_group(name: str) -> bool {
+    let (stem, suffix): (str, str) = match text.rsplit_once(name, ".") { .Some(p) => p, .None => return false }
+    if suffix != "json" && suffix != "png" { return false }
+    if (seq.any(["report_", "bundle_"], { p => (if text.strip_prefix(stem, p) is .Some(h) { inspection.util.is_hex(h, 16) } else { false }) })) { return true }
+    is_image_stem(stem)
+}
+
+priv fn is_result(name: str) -> bool {
+    if text.strip_prefix(name, "result_") is .Some(r) && text.strip_suffix(r, ".json") is .Some(h) { inspection.util.is_hex(h, 16) } else { false }
+}
+
+priv struct Group {
+    paths: Vec<str>,
+    created: json.Json,
+    expires: f64,
+    expires_json: json.Json,
+    pinned: bool,
+    released: Option<f64>,
+}
+
+priv fn Group.to_json(group: Group) -> json.Json {
+    let out = json.obj([
+        ("paths", json.arr(group.paths.clone())),
+        ("created_at", group.created.clone()),
+        ("expires_at", group.expires_json.clone()),
+        ("pinned", .Bool(group.pinned)),
+    ])
+    if group.released is .Some(r) { out.set("released_at", .Float(r)) }
+    out
+}
+
+priv fn Group.read(value: json.Json) -> Option<Group> {
+    .Some(Group {
+        paths: [p.str().cloned()? for p in value.get("paths")?.items()],
+        created: value.get("created_at")?.to_owned(),
+        expires: value.get("expires_at")?.num()?,
+        expires_json: value.get("expires_at")?.to_owned(),
+        pinned: value.get("pinned")?.bool()?,
+        released: value.num_at("released_at"),
+    })
+}
+
+priv fn Group.created_at(group: Group) -> f64 { group.created.num() ?? 0.0 }
+
+priv fn Group.expire_at(mut group: Group, value: f64) {
+    group.expires = value
+    group.expires_json = .Float(value)
+}
+
+priv fn group_key(paths_: [str]) -> str { geom_manifest.digest(json.arr(paths_.to_vec())) }
+
+/// The cache of one project while its locks are held. `close` gives the locks back. An unmanaged one only coordinates
+/// the files beside an input.
+pub linear struct Lease {
+    project_root: str,
+    build_root: str,
+    /// `<output root>/inspection`
+    root: Option<str>,
+    managed: bool,
+    max_age: i64,
+    max_bytes: i64,
+    directory: str,
+    used: Set<str>,
+    pins: Set<str>,
+    job_bytes: i64,
+    roots: Vec<str>,
+    groups: Vec<(str, Group)>,
+    sizes: Map<str, i64>,
+    mtimes: Map<str, f64>,
+    ready: bool,
+    locks: Vec<host.Lock>,
+}
+
+priv fn utc(value: f64) -> str fails { inspection.Failure } {
+    match inspection.util.utc(value) { .Some(v) => v, .None => fail unavailable("inspection.cache.max_age_seconds produces an unsupported expiry.") }
+}
+
+/// The checked state of a job folder, or the reason it can't be trusted. None means that it has no state yet.
+priv fn job_state(directory: str) -> Result<Option<json.Json>, str> needs { std.sys.Fs } {
+    let path = paths.join(directory, "state.json")
+    let text_ = match (try files.read_text(path)) {
+        .Ok(t) => t
+        .Err(e) => if e.kind == std.sys.IoKind.NotFound { return .Ok(.None) } else { return .Err(geom_manifest.os_text(e, path.clone())) }
+    }
+    let state = json.parse(text_)?
+    let checksum = match state.remove("checksum") { .Some(v) => v, .None => return .Err("'checksum'") }
+    let name = if paths.name(directory) is .Some(n) { n.to_owned() } else { "" }
+    if !text.is(checksum.str(), geom_manifest.digest(state)) || !text.is(state.str_at("job_id"), name) { return .Err("job state identity or checksum mismatch") }
+    .Ok(.Some(state))
+}
+
+priv fn artifacts(state: json.Json) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, stage) in state.at("stages").entries() {
+        for artifact in geom_base.list(stage, "artifacts") { if artifact.str_at("path") is .Some(path) { out.push(path.to_owned()) } }
+    }
+    if state.get("result") is .Some(r) && r.truthy() && r.get("path") is .Some(p) && p.str() is .Some(path) { out.push(path.to_owned()) }
+    out
+}
+
+priv fn job_folders(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let jobs = paths.join(root, "jobs")
+    [paths.join(jobs, n) for n in move inspection.util.names(jobs) if n.starts_with("inspection_")]
+}
+
+/// `cache_lease(output_root, protect=...)`.
+pub fn Lease.open(layout: project.layout.Layout, output_root: Option<view str>, protect: [str]) -> Lease needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let root: Option<str> = if output_root is .Some(r) { .Some(inspection.util.join(inspection.util.resolve(r), "inspection")) } else { .None }
+    let managed = if root is .Some(r) { paths.is_relative_to(r, layout.build_root) } else { true }
+    let (max_age, max_bytes) = match inspection.limits.retention(layout.project_root, "cache", 30 * 24 * 60 * 60, 512 * 1024 * 1024) { .Ok(v) => v, .Err(e) => fail unavailable(e) }
+    let _ = utc(inspection.util.now() + max_age.to_f64())?
+    let directory = layout.artifact_path(".agentcad/inspection_cache") catch { e => fail inspection.Failure.from_fault(e) }
+    let lease = Lease {
+        project_root: layout.project_root.clone(),
+        build_root: layout.build_root.clone(),
+        root,
+        managed,
+        max_age,
+        max_bytes,
+        directory,
+        used: Set.new(),
+        pins: Set.new(),
+        job_bytes: 0,
+        roots: [],
+        groups: [],
+        sizes: Map.new(),
+        mtimes: Map.new(),
+        ready: false,
+        locks: Vec.new_linear(),
+    }
+    match (try lease.prepare(protect)) {
+        .Ok(_) => lease
+        .Err(e) => {
+            Lease.close(move lease)
+            fail e
+        }
+    }
+}
+
+/// Saves the index if the cache was opened completely, and then gives the locks back.
+pub fn Lease.close(move lease: Lease) needs { host.C, std.sys.Fs } {
+    if lease.ready && lease.managed { let _ = try lease.save() }
+    let Lease { locks, .. } = move lease
+    locks.drain_with { move lock => host.Lock.release(move lock) }
+}
+
+priv fn Lease.prepare(mut lease: Lease, protect: [str]) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    if !lease.managed {
+        let root = (lease.root.clone() ?? "").clone()
+        inspection.util.mkdirs(root)?
+        let access = paths.join(root, "access.lock")
+        if inspection.util.is_link(access) { fail unavailable("Inspection cache access lock must not be a symlink.") }
+        let held = match inspection.util.locked(access, inspection.util.LOCK_WAIT_MS)? { .Some(v) => v, .None => fail over("Source-side inspection cache is busy; retry or use --build-dir.") }
+        lease.locks.push_linear(held)
+        return
+    }
+    inspection.util.mkdirs(lease.directory)?
+    let lock = paths.join(lease.directory, "retention.lock")
+    let index = paths.join(lease.directory, "index.json")
+    if inspection.util.is_link(lock) || inspection.util.is_link(index) { fail unavailable("Inspection retention records must not be symlinks.") }
+    let held = match inspection.util.locked(lock, inspection.util.LOCK_WAIT_MS)? { .Some(v) => v, .None => fail over("Inspection cache is busy; retry the same inspection request.") }
+    lease.locks.push_linear(held)
+    for name in move inspection.util.names(lease.directory) {
+        if name.starts_with(".index.json.") && name.ends_with(".tmp") {
+            let path = paths.join(lease.directory, name)
+            if files.is_file(path) || inspection.util.is_link(path) { std.sys.Fs.remove(path) catch { e => fail inspection.util.io(e, path) } }
+        }
+    }
+    lease.read_index()?
+    lease.collect_roots()?
+    for root in move lease.roots.clone() {
+        let folder = lease.path(root)?
+        inspection.util.mkdirs(folder)?
+        let access = paths.join(folder, "access.lock")
+        if inspection.util.is_link(access) { fail unavailable("Inspection cache access lock must not be a symlink.") }
+        let held = match inspection.util.locked(access, inspection.util.LOCK_WAIT_MS)? { .Some(v) => v, .None => fail over("Inspection cache is busy; retry the same request.") }
+        lease.locks.push_linear(held)
+    }
+    lease.discover()?
+    lease.use_paths(protect)?
+    lease.enforce(0)?
+    lease.ready = true
+}
+
+priv fn Lease.path(lease: Lease, value: str) -> str needs { std.sys.Fs } fails { inspection.Failure } {
+    let resolved = paths.resolve(paths.join(lease.build_root, value))
+    if !paths.is_relative_to(resolved, lease.build_root) {
+        fail inspection.Failure.of("ProjectError", "Artifact path escapes build directory: ${value}", "artifact_path_escape")
+    }
+    let item = paths.join(lease.build_root, value)
+    while item != lease.build_root {
+        if inspection.util.is_link(item) { fail unavailable("Inspection cache must not follow symlinks: ${item.clone()}") }
+        match paths.parent(item) { .Some(up) => item = up.to_owned(), .None => break }
+    }
+    resolved
+}
+
+priv fn Lease.relative(lease: Lease, path: str) -> str needs { std.sys.Fs } fails { inspection.Failure } {
+    let resolved = paths.resolve(path)
+    let value = match paths.relative_to(resolved, lease.build_root) { .Some(v) => v, .None => fail inspection.Failure.new("ValueError", "'${resolved.clone()}' is not in the subpath of '${lease.build_root.clone()}'") }
+    if lease.path(value)? != resolved { fail unavailable("Inspection cache path changed.") }
+    value
+}
+
+priv fn Lease.read_index(mut lease: Lease) needs { std.sys.Fs } fails { inspection.Failure } {
+    let index = paths.join(lease.directory, "index.json")
+    if !files.exists(index) { return }
+    let text_ = files.read_text(index) catch { e => fail read_index_fail(index, files.reason(e)) }
+    let value = match json.parse(text_) { .Ok(v) => v, .Err(e) => fail read_index_fail(index, e) }
+    let checksum = match value.remove("checksum") { .Some(v) => v, .None => fail read_index_fail(index, "'checksum'") }
+    if !text.is(checksum.str(), geom_manifest.digest(value)) || !seq.is(value.num_at("schema_version"), 1.0)
+        || !seq.is(value.str_at("project_root"), lease.project_root.clone()) || !seq.is(value.str_at("build_root"), lease.build_root.clone()) { fail read_index_mismatch(index) }
+    lease.roots = match value.get("roots") {
+        .Some(.Arr(r)) => [(v.str() ?? "").to_owned() for v in r]
+        _ => fail read_index_mismatch(index)
+    }
+    let groups: view json.Json = match value.get("groups") { .Some(g) if g.is_obj() => g, _ => fail read_index_mismatch(index) }
+    for (key, entry) in groups.entries() {
+        lease.groups.push((key.clone(), match Group.read(entry) { .Some(v) => v, .None => fail read_index_mismatch(index) }))
+    }
+}
+
+priv fn read_index_fail(index: str, move why: str) -> inspection.Failure { unavailable("Inspection cache index unavailable; restore ${text.copy(index)}: ${why}") }
+
+priv fn read_index_mismatch(index: str) -> inspection.Failure { read_index_fail(index, "identity or checksum mismatch") }
+
+priv fn Lease.state(lease: Lease) -> json.Json {
+    json.obj([
+        ("schema_version", .Int(1)),
+        ("project_root", .Str(lease.project_root.clone())),
+        ("build_root", .Str(lease.build_root.clone())),
+        ("roots", json.arr(lease.roots.clone())),
+        ("groups", .Obj([(k.clone(), g.to_json()) for (k, g) in lease.groups])),
+    ])
+}
+
+priv fn Lease.save(lease: Lease) needs { host.C, std.sys.Fs } fails { inspection.Failure } {
+    let document = lease.state()
+    let checksum = geom_manifest.digest(document)
+    document.set("checksum", .Str(checksum))
+    if inspection.util.json_size(document) > MAX_INDEX_BYTES { fail over("Inspection cache index exceeds its 4 MiB metadata allowance.") }
+    inspection.util.write_json(paths.join(lease.directory, "index.json"), document)?
+}
+
+priv fn Lease.collect_roots(mut lease: Lease) needs { std.sys.Fs } fails { inspection.Failure } {
+    let roots = {
+        let out: Set<str> = Set.new()
+        for item in lease.roots { let _ = out.insert(item.clone()) }
+        out
+    }
+    if lease.root is .Some(root) { let _ = roots.insert(lease.relative(root)?) }
+    let build = lease.build_root.clone()
+    let candidates: Vec<str> = [inspection.util.join(build, "inspection")]
+    for name in move inspection.util.names(lease.build_root) {
+        if name.starts_with("v") && name.contains("_") { candidates.push(inspection.util.join(build, "${name}/inspection")) }
+    }
+    for name in move inspection.util.names(paths.join(lease.build_root, "derived/inspect")) { candidates.push(inspection.util.join(build, "derived/inspect/${name}/inspection")) }
+    for candidate in move candidates { if files.is_dir(candidate) { let _ = roots.insert(lease.relative(candidate)?) } }
+    lease.roots = seq.sorted(roots)
+}
+
+priv fn Lease.previous(lease: Lease, key: str) -> Option<view Group> {
+    if (seq.find(lease.groups, { g => g.0 == key })) is .Some(g) { .Some(g.1) } else { .None }
+}
+
+priv fn Lease.discover(mut lease: Lease) needs { std.sys.Fs } fails { inspection.Failure } {
+    lease.sizes.clear()
+    lease.mtimes.clear()
+    let known = {
+        let out: Map<str, u64> = Map.new()
+        for i in 0..lease.groups.len() {
+            let (key, value) = (lease.groups[i].0.clone(), i)
+            out.insert(key, value)
+        }
+        out
+    }
+    let groups: Vec<(str, Group)> = []
+    let added: Set<str> = Set.new()
+    let max_age = lease.max_age.to_f64()
+    for root in move lease.roots.clone() {
+        let directory = lease.path(root)?
+        let leftovers: Vec<str> = []
+        for name in move inspection.util.names(directory) {
+            if name.starts_with(".render-") {
+                let path = paths.join(directory, name)
+                if inspection.util.is_link(path) { std.sys.Fs.remove(path) catch { e => fail inspection.util.io(e, path) } } else if files.is_dir(path) { files.remove_all(path) catch { e => fail inspection.util.io(e, path) } }
+            } else if name.starts_with(".") && name.ends_with(".tmp") { leftovers.push(paths.join(directory, name)) }
+        }
+        for folder in move job_folders(directory) {
+            for name in move inspection.util.names(folder) {
+                if name.starts_with(".result_") && name.ends_with(".tmp") && name.contains(".json.") { leftovers.push(paths.join(folder, name)) }
+            }
+        }
+        for path in move leftovers {
+            let name = if paths.name(path) is .Some(n) { n.to_owned() } else { "" }
+            // name[1:].rsplit(".", 2)[0]
+            let body = name[1..]
+            let original = if text.rsplit_once(body, ".") is .Some((head, _)) && text.rsplit_once(head, ".") is .Some(p) { p.0 } else { body.clone() }
+            if is_group(original) || is_result(original) { std.sys.Fs.remove(path) catch { e => fail inspection.util.io(e, path) } }
+        }
+        let files_: Vec<(str, Vec<str>)> = []
+        if files.is_dir(directory) {
+            let canonical = paths.relative_to(directory, lease.build_root) ?? ""
+            for name in move inspection.util.names(directory) {
+                if !is_group(name) { continue }
+                let path = paths.join(directory, name)
+                let meta = std.sys.Fs.stat(path) catch { e => fail inspection.util.io(e, path) }
+                if (meta.kind == .Symlink) || !(meta.kind == .File) { fail unavailable("Inspection cache artifact must be a regular file: ${path.clone()}") }
+                let value = "${canonical}/${name}"
+                let (time, size) = inspection.util.modified(path)?
+                lease.sizes.insert(value.clone(), size)
+                lease.mtimes.insert(value.clone(), time)
+                let stem = (if text.rsplit_once(name, ".") is .Some(p) { p.0 } else { name.clone() }).clone()
+                match seq.position(files_, { f => f.0 == stem }) {
+                    .Some(i) => files_[i].1.push(value)
+                    .None => files_.push((stem, [value]))
+                }
+            }
+        }
+        for (stem, members) in move files_ {
+            members.sort()
+            let key = group_key(members)
+            if is_image_stem(stem) {
+                let head = (if text.rsplit_once(members[0], ".") is .Some(p) { p.0 } else { members[0].clone() }).clone()
+                members = ["${head}.json", "${head}.png"]
+                key = group_key(members)
+            }
+            let group = match known.get_view(key) {
+                .Some(at) => {
+                    let previous = lease.groups[at].1.clone()
+                    if previous.paths != members { fail unavailable("Inspection cache group identity changed.") }
+                    previous
+                }
+                .None => {
+                    let created = {
+                        let a = std.f64.INFINITY
+                        for p in members { if lease.mtimes.get_view(p) is .Some(found) { a = a.min(found) } }
+                        a
+                    }
+                    Group {
+                        paths: members,
+                        created: .Float(created),
+                        expires: created + max_age,
+                        expires_json: .Float((created + max_age)),
+                        pinned: false,
+                        released: .None,
+                    }
+                }
+            }
+            if added.insert(key.clone()) { groups.push((key, group)) }
+        }
+        for folder in move job_folders(directory) {
+            for name in move inspection.util.names(folder) {
+                if !is_result(name) { continue }
+                let path = paths.join(folder, name)
+                let value = lease.relative(path.clone())?
+                let (time, size) = inspection.util.modified(path)?
+                lease.sizes.insert(value.clone(), size)
+                lease.mtimes.insert(value.clone(), time)
+                let members: Vec<str> = [value]
+                let key = group_key(members)
+                let group = lease.previous(key).cloned() ?? Group {
+                    paths: members,
+                    created: .Float(time),
+                    expires: time + max_age,
+                    expires_json: .Float((time + max_age)),
+                    pinned: false,
+                    released: .None,
+                }
+                if added.insert(key.clone()) { groups.push((key, group)) }
+            }
+        }
+    }
+    // Known groups keep their order, so that an unchanged cache gives an unchanged index.
+    groups.sort_by_key { g => known.get(g.0) ?? known.len() }
+    lease.groups = groups
+}
+
+priv fn Lease.protection(mut lease: Lease) needs { std.sys.Fs } fails { inspection.Failure } {
+    lease.pins.clear()
+    lease.job_bytes = 0
+    let completed: Map<str, f64> = Map.new()
+    let releasing: Map<str, str> = Map.new()
+    for (_, entry) in lease.groups {
+        if !entry.pinned { continue }
+        for p in entry.paths { releasing.insert(lease.path(p)?.clone(), p.clone()) }
+    }
+    for root in move lease.roots.clone() {
+        for directory in move job_folders(lease.path(root)?) {
+            if inspection.util.is_link(directory) { fail unavailable("Inspection job directory must not be a symlink.") }
+            let at = directory.clone()
+            let .Some(state) = (match job_state(directory) { .Ok(v) => v, .Err(e) => fail protection_fail(at, e) }) else {
+                lease.job_bytes += protection_count(directory, false)
+                continue
+            }
+            if text.is(state.str_at("status"), "complete") {
+                let finished = state.num_at("completed_at") ?? inspection.util.modified(paths.join(directory, "state.json"))?.0
+                for path in move artifacts(state) {
+                    if releasing.get_view(inspection.util.absolute(path)) is .Some(value) {
+                        let latest = completed.get_view(value) ?? finished
+                        completed.insert(value.to_owned(), if finished > latest { finished } else { latest })
+                    }
+                }
+                continue
+            }
+            for path in move artifacts(state) {
+                let value = lease.relative(path)?
+                let _ = lease.pins.insert(value)
+            }
+            lease.job_bytes += protection_count(directory, true)
+        }
+    }
+    for i in 0..lease.groups.len() {
+        let entry = lease.groups[i].1.clone()
+        let pinned = seq.any(entry.paths, { p => lease.pins.contains(p) })
+        if entry.pinned && !pinned {
+            let released = {
+                let a: Option<f64> = .None
+                for p in entry.paths {
+                    if completed.get_view(p) is .Some(found) { a = .Some(if a is .Some(a) { a.max(found) } else { found }) }
+                }
+                a
+            } ?? entry.created.num() ?? 0.0
+            entry.released = .Some(released)
+            entry.expire_at(released + lease.max_age.to_f64())
+        }
+        entry.pinned = pinned
+        lease.groups[i].1 = entry
+    }
+}
+
+priv fn protection_count(folder: str, skip_results: bool) -> i64 needs { std.sys.Fs } {
+    {
+        let total: i64 = 0
+        for n in inspection.util.names(folder) {
+            if n.ends_with(".json") && !n.starts_with(".") && !(skip_results && n.starts_with("result_")) {
+                if (try files.stat(paths.join(folder, n))).ok() is .Some(found) { if (found.kind == .File) { total += found.len.to_i64() } }
+            }
+        }
+        total
+    }
+}
+
+priv fn protection_fail(at: str, move why: str) -> inspection.Failure { unavailable("Cannot establish protected inspection checkpoints at ${at}: ${why}") }
+
+priv fn Lease.expiry(lease: Lease, entry: Group) -> f64 { entry.expires.min((entry.released ?? entry.created_at()) + lease.max_age.to_f64()) }
+
+priv fn Lease.bytes(lease: Lease, entry: Group) -> i64 {
+    {
+        let total: i64 = 0
+        for p in entry.paths { total += lease.sizes.get_view(p) ?? 0 }
+        total
+    }
+}
+
+priv fn Lease.in_use(lease: Lease, entry: Group) -> bool { seq.any(entry.paths, { p => lease.used.contains(p) }) }
+
+pub fn Lease.enforce(mut lease: Lease, reserve: i64) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    lease.protection()?
+    let protected = lease.job_bytes + reserve + {
+        let total: i64 = 0
+        for g in lease.groups { if g.1.pinned || lease.in_use(g.1) { total += lease.bytes(g.1) } }
+        total
+    }
+    if protected > lease.max_bytes {
+        lease.save()?
+        fail enforce_needs(protected, lease.max_bytes)
+    }
+    let now = inspection.util.now()
+    let expired: Vec<str> = [g.0.clone() for g in lease.groups if !g.1.pinned && !lease.in_use(g.1) && lease.expiry(g.1) <= now]
+    for key in move expired { lease.evict(key)? }
+    let size = {
+        let total: i64 = 0
+        for g in lease.groups { total += lease.bytes(g.1) }
+        total
+    } + lease.job_bytes + reserve
+    let order: Vec<(f64, str)> = [(g.1.created_at(), g.0.clone()) for g in lease.groups]
+    order.sort_by { a, b => seq.order(a.0, b.0).then_with { => a.1.cmp(b.1) } }
+    for (_, key) in move order {
+        if size <= lease.max_bytes { break }
+        let entry = match lease.previous(key) { .Some(g) => g.to_owned(), .None => continue }
+        if entry.pinned || lease.in_use(entry) { continue }
+        size -= lease.bytes(entry)
+        lease.evict(key)?
+    }
+    lease.save()?
+    if size > lease.max_bytes { fail enforce_needs(size, lease.max_bytes) }
+}
+
+priv fn enforce_needs(bytes: i64, limit: i64) -> inspection.Failure {
+    over(
+        "Inspection cache needs ${bytes} bytes with protected work, above inspection.cache.max_bytes=${limit}. Increase the quota and resume the same inspection job; no geometry was discarded.",
+    )
+}
+
+priv fn Lease.evict(mut lease: Lease, key: str) needs { std.sys.Fs } fails { inspection.Failure } {
+    let .Some(at) = (seq.position(lease.groups, { g => g.0 == key })) else { return }
+    for value in move lease.groups[at].1.paths.clone() {
+        let path = lease.path(value)?
+        if (try std.sys.Fs.remove(path)) is .Err(e) { if e.kind != std.sys.IoKind.NotFound { fail inspection.util.io(e, path) } }
+        let _ = lease.sizes.remove(value)
+    }
+    let _ = seq.remove(mut lease.groups, at)
+}
+
+/// `use`
+pub fn Lease.use_paths(mut lease: Lease, list: [str]) needs { std.sys.Fs } fails { inspection.Failure } {
+    if !lease.managed { return }
+    for p in list {
+        let value = lease.relative(p)?
+        let _ = lease.used.insert(value)
+    }
+}
+
+/// A caller that doesn't own the cache must still respect the owner's checkpoints.
+priv fn Lease.check_source_publication(lease: Lease, list: [str]) needs { std.sys.Fs } fails { inspection.Failure } {
+    let wanted = {
+        let out: Set<str> = Set.new()
+        for p in list { let _ = out.insert(inspection.util.absolute(p)) }
+        out
+    }
+    let root = (lease.root.clone() ?? "").clone()
+    for directory in move job_folders(root) {
+        let at = directory.clone()
+        if inspection.util.is_link(directory) || inspection.util.is_link(paths.join(directory, "state.json")) { fail check_source_publication_fail(at, "job state must not be a symlink") }
+        let .Some(state) = (match job_state(directory) { .Ok(v) => v, .Err(e) => fail check_source_publication_fail(at, e) }) else { continue }
+        if text.is(state.str_at("status"), "complete") { continue }
+        if (seq.any(artifacts(state), { p => wanted.contains(inspection.util.absolute(p)) })) {
+            fail unavailable(
+                "Protected inspection checkpoint belongs to another project; restore its original bytes there or use --build-dir for a separate cache.",
+            )
+        }
+    }
+}
+
+priv fn check_source_publication_fail(at: str, move why: str) -> inspection.Failure {
+    unavailable("Cannot establish source-side checkpoint protection at ${at}; use --build-dir for a separate cache: ${why}")
+}
+
+priv fn Lease.corrupt() -> inspection.Failure {
+    unavailable("Protected inspection checkpoint is missing or corrupt; restore its original bytes before resuming.")
+}
+
+pub fn Lease.publish_json(mut lease: Lease, path: str, body: json.Json) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    lease.use_paths([text.copy(path)])?
+    let encoded = versioning.json_bytes(body)
+    if (files.is_file(path) && (try files.read(path)).map { move d => d == encoded }.unwrap_or(false)) { return }
+    if !lease.managed {
+        lease.check_source_publication([text.copy(path)])?
+        return inspection.util.write_json(path, body)?
+    }
+    lease.protection()?
+    if lease.pins.contains(lease.relative(path)?) { fail Lease.corrupt() }
+    lease.enforce(encoded.len().to_i64())?
+    inspection.util.write_json(path, body)?
+    let value = lease.relative(path)?
+    lease.sizes.insert(value, encoded.len().to_i64())
+    lease.register([text.copy(path)])?
+    lease.save()?
+}
+
+pub fn Lease.publish_image(mut lease: Lease, temporary: str, png: str, metadata: str, body: json.Json) needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let encoded = versioning.json_bytes(body)
+    if !lease.managed { lease.check_source_publication([text.copy(png), text.copy(metadata)])? } else {
+        lease.use_paths([text.copy(png), text.copy(metadata)])?
+        lease.protection()?
+        let fresh = files.read(temporary) catch { e => fail publish_image_io(temporary, e) }
+        for (path, data) in [(text.copy(png), seq.lent(fresh)), (text.copy(metadata), seq.lent(encoded))] {
+            if (lease.pins.contains(lease.relative(path)?)
+                && !(try files.read(path)).map { move d => d == data }.unwrap_or(false)) { fail Lease.corrupt() }
+        }
+        lease.enforce(fresh.len().to_i64() + encoded.len().to_i64())?
+    }
+    std.sys.Fs.rename(temporary, png) catch { e => fail publish_image_io(temporary, e) }
+    inspection.util.write_json(metadata, body)?
+    if lease.managed {
+        let size = inspection.util.modified(png)?.1
+        let value = lease.relative(png)?
+        lease.sizes.insert(value, size)
+        let value = lease.relative(metadata)?
+        lease.sizes.insert(value, encoded.len().to_i64())
+        lease.register([text.copy(png), text.copy(metadata)])?
+        lease.save()?
+    }
+}
+
+priv fn publish_image_io(temporary: str, move e: std.sys.IoError) -> inspection.Failure { inspection.util.io(e, temporary) }
+
+priv fn Lease.register(mut lease: Lease, list: [str]) needs { std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let values: Vec<str> = []
+    for p in list { values.push(lease.relative(p)?) }
+    values.sort()
+    let key = group_key(values)
+    if lease.previous(key).is_none() {
+        let created = inspection.util.now()
+        let expires = inspection.util.now() + lease.max_age.to_f64()
+        lease.groups.push((
+            key,
+            Group {
+                paths: values,
+                created: .Float(created),
+                expires,
+                expires_json: .Float(expires),
+                pinned: false,
+                released: .None,
+            },
+        ))
+    }
+}
+
+pub fn Lease.reference(mut lease: Lease) -> json.Json needs { host.C, std.sys.Fs } fails { inspection.Failure } {
+    if !lease.managed {
+        return json.obj([
+            ("state", .Str("unmanaged")),
+            ("reason", .Str("external_standalone_cache")),
+            (
+                "suggestion",
+                .Str("Use --build-dir to contain this input's derived artifacts in a managed build root."),
+            ),
+        ])
+    }
+    lease.protection()?
+    let deadlines: Vec<f64> = [lease.expiry(g.1) for g in lease.groups if lease.in_use(g.1) && !g.1.pinned]
+    lease.save()?
+    let soonest = {
+        let a = std.f64.INFINITY
+        for b in deadlines { a = a.min(b) }
+        a
+    }
+    let expires = if deadlines.is_empty() { json.Json.Null } else { json.Json.Str(utc(soonest)?) }
+    let protected = lease.job_bytes + {
+        let total: i64 = 0
+        for g in lease.groups { if g.1.pinned { total += lease.bytes(g.1) } }
+        total
+    }
+    json.obj([
+        ("scope", .Str("inspection_cache")),
+        ("state", .Str(if deadlines.is_empty() { "protected" } else { "retained" })),
+        ("expires_at", expires),
+        ("may_evict_earlier", .Bool((!deadlines.is_empty()))),
+        ("max_age_seconds", .Int(lease.max_age)),
+        ("max_bytes", .Int(lease.max_bytes)),
+        ("protected_bytes", .Int(protected)),
+    ])
+}
+
+/// `validate`. `expires_at` is the declared deadline, if the caller has one.
+pub fn Lease.validate(mut lease: Lease, list: [str], expires_at: Option<view str>) needs { std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    if expires_at is .Some(deadline) && !deadline.is_empty() {
+        let (at, _): (f64, bool) = match inspection.util.from_iso(deadline) { .Some(v) => v, .None => fail inspection.Failure.new("ValueError", "Invalid isoformat string: ${geom_base.py_repr(.Str(deadline.to_owned()))}") }
+        if at <= inspection.util.now() { fail validate_expired() }
+    }
+    for path in list {
+        if !files.is_file(path) {
+            fail unavailable("Inspection artifact is missing or evicted; request a fresh report or image.")
+        }
+    }
+    if lease.managed {
+        let wanted: Set<str> = Set.new()
+        for p in list { let _ = wanted.insert(lease.relative(p)?) }
+        let now = inspection.util.now()
+        if (seq.any(lease.groups, { g => seq.any(g.1.paths, { p => wanted.contains(p) }) && !g.1.pinned && lease.expiry(g.1) <= now })) { fail validate_expired() }
+    }
+    lease.use_paths(list)?
+}
+
+priv fn validate_expired() -> inspection.Failure {
+    unavailable("Inspection artifacts expired; request a fresh report or image for new evidence.")
+}

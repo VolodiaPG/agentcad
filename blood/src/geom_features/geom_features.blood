@@ -1,0 +1,363 @@
+// feature_checks.py: probes and positioned cylinders, on plain numbers.
+namespace geom_features
+
+pub const MAX_POSITIONED_CYLINDERS: u64 = 200
+
+pub const MIN_PROBE_EXTENT_MM: f64 = 1.0e-6
+
+/// `_number`: a finite number, not a bool.
+priv fn number(value: json.Json, name: str) -> Result<f64, str> {
+    match value.num() {
+        .Some(v) if v.is_finite() => .Ok(v)
+        _ => .Err("${name} must be a finite number.")
+    }
+}
+
+/// `validate_positions`: 2D positions perpendicular to a cylinder axis.
+pub fn validate_positions(value: Option<view json.Json>, name: str) -> Result<Vec<[f64; 2]>, str> {
+    let items: view Vec<json.Json> = match value {
+        .Some(.Arr(v)) if !v.is_empty() => v
+        _ => return .Err("${name} must be a non-empty array of [a, b] positions.")
+    }
+    if items.len() > MAX_POSITIONED_CYLINDERS { return .Err("${name} may declare at most ${MAX_POSITIONED_CYLINDERS} positions.") }
+    let out: Vec<[f64; 2]> = []
+    let none: Vec<json.Json> = []
+    for i in 0..items.len() {
+        let pair = items[i].items(none)
+        if pair.len() != 2 { return .Err("${name}[${i}] must be [a, b] in the plane perpendicular to the axis.") }
+        out.push([number(pair[0], "${name}[${i}][0]")?, number(pair[1], "${name}[${i}][1]")?])
+    }
+    for i in 0..out.len() {
+        for j in 0..i {
+            if out[i][0] == out[j][0] && out[i][1] == out[j][1] { return .Err("${name} must not repeat a position; cylinders are matched one-to-one.") }
+        }
+    }
+    .Ok(out)
+}
+
+/// `normalize_box`: [xmin, ymin, zmin, xmax, ymax, zmax].
+pub fn normalize_box(value: Option<view json.Json>, name: str) -> Result<[f64; 6], str> {
+    let items: view Vec<json.Json> = match value {
+        .Some(.Arr(v)) if v.len() == 6 => v
+        _ => return .Err("${name} must be [xmin, ymin, zmin, xmax, ymax, zmax].")
+    }
+    let out: [f64; 6] = [0.0; 6]
+    for i in 0..6 { out[i] = number(items[i], "${name}[${i}]")? }
+    if ({
+        let found = false
+        for i in (0..3) {
+            if out[i + 3] <= out[i] {
+                found = true
+                break
+            }
+        }
+        found
+    }) { return .Err("${name} maximum values must be greater than minimums.") }
+    .Ok(out)
+}
+
+priv fn floats(values: [f64]) -> json.Json { json.arr(values.to_vec()) }
+
+/// `extract_cylinders`: one row per cylinder axis and diameter, with its face IDs.
+pub fn extract_cylinders(shape: geom_base.Shape) -> Result<Vec<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_cylinders", shape, [])?
+    let keys: Vec<Vec<f64>> = []
+    let rows: Vec<(f64, [f64; 3], [f64; 3], Vec<json.Json>)> = []
+    for face in geom_base.list(answer, "rows") {
+        let direction = geom_base.point(face.get("direction"))
+        if ((seq.find_copy(direction, { v => v.abs() > 1.0e-12 }) ?? 1.0) < 0.0) { direction = [-direction[0], -direction[1], -direction[2]] }
+        let at = geom_base.point(face.get("location"))
+        let projection = geom_base.sum([at[0] * direction[0], at[1] * direction[1], at[2] * direction[2]])
+        let center: [f64; 3] = [
+            at[0] - projection * direction[0],
+            at[1] - projection * direction[1],
+            at[2] - projection * direction[2],
+        ]
+        let diameter = geom_base.num(face, "radius") * 2.0
+        let key: Vec<f64> = [pyfmt.round(v, 9) for v in [diameter, direction[0], direction[1], direction[2], center[0], center[1], center[2]]]
+        let found = match (seq.position(keys, { k => k == key })) {
+            .Some(i) => i
+            .None => {
+                keys.push(key)
+                rows.push((diameter, direction, center, []))
+                rows.len() - 1
+            }
+        }
+        rows[found].3.push(face.at("index").to_owned())
+    }
+    .Ok({
+        let out: Vec<json.Json> = []
+        for (d, direction, center, faces) in move rows {
+            out.push(json.obj([
+                ("diameter_mm", .Float(d)),
+                ("direction", floats(direction)),
+                ("center_mm", floats(center)),
+                ("face_indices", .Arr(faces)),
+            ]))
+        }
+        out
+    })
+}
+
+/// `validate_solid_occupancy`: every solid has a positive volume.
+pub fn validate_solid_occupancy(shape: geom_base.Shape) -> Result<Vec<f64>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = geom_base.ask("geom_solid_volumes", shape, [])?
+    let volumes: Vec<f64> = [v.num() ?? std.f64.NAN for v in geom_base.list(answer, "volumes")]
+    if volumes.is_empty() { return .Err("Material probes require at least one solid; this shape contains none.") }
+    let bad = {
+        let out: Vec<str> = []
+        for i in 0..volumes.len() {
+            if !volumes[i].is_finite() || volumes[i] <= 0.0 {
+                out.push("solid ${i + 1} has signed volume ${pyfmt.float_repr(volumes[i]).lower()} mm^3")
+            }
+        }
+        out
+    }
+    if !bad.is_empty() {
+        return .Err("Material probes are unavailable because every solid must have a positive finite signed volume (reversed or mixed orientations are unsupported): ${text.join(bad, "; ")}.")
+    }
+    .Ok(volumes)
+}
+
+/// `material_volumes`: the material inside each distinct box, or why it couldn't be measured.
+pub fn material_volumes(shape: geom_base.Shape, boxes: [json.Json]) -> Result<Vec<json.Json>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let wanted: Vec<[f64; 6]> = []
+    for raw in boxes {
+        let b = normalize_box(.Some(raw), "box_mm")?
+        if (!seq.any(wanted, { w => w == b })) { wanted.push(b) }
+    }
+    if wanted.is_empty() { return .Ok([]) }
+    let probe: Result<geom_base.Shape, str> = match validate_solid_occupancy(shape) { .Ok(_) => geom_metrics.occupied_shape(shape, "material probe"), .Err(e) => .Err(e) }
+    .Ok([material_volume(probe, item) for item in wanted])
+}
+
+priv fn probe_row(b: [f64; 6], key: str, move value: json.Json) -> json.Json { json.obj([("box_mm", floats(b)), (text.copy(key), value)]) }
+
+priv fn material_volume(probe: Result<geom_base.Shape, str>, b: [f64; 6]) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let probe = match probe {
+        .Ok(s) => s
+        .Err(why) => return probe_row(b, "error", .Str(why.clone()))
+    }
+    let small = {
+        let out: Vec<str> = []
+        for i in 0..["x", "y", "z"].len() {
+            if b[i + 3] - b[i] < MIN_PROBE_EXTENT_MM {
+                let a = ["x", "y", "z"][i]
+                out.push(a.clone())
+            }
+        }
+        out
+    }
+    if !small.is_empty() {
+        return probe_row(b, "error", .Str("probe extent on ${text.join(small, ", ")} is below the ${pyfmt.general(MIN_PROBE_EXTENT_MM)} mm minimum required by OCCT"))
+    }
+    let answer = match geom_base.ask("geom_box_volume", probe, [("low", floats(b[..3])), ("high", floats(b[3..]))]) {
+        .Ok(a) => a
+        .Err(why) => return probe_row(b, "error", .Str(why))
+    }
+    if answer.str_at("failure") is .Some(why) { return probe_row(b, "error", .Str(why.to_owned())) }
+    let volume = geom_base.num(answer, "volume")
+    if !volume.is_finite() {
+        return probe_row(b, "error", .Str("ValueError: measured a non-finite volume (${pyfmt.float_repr(volume).lower()})"))
+    }
+    if volume.abs() < 1.0e-12 { volume = 0.0 }
+    probe_row(b, "volume_mm3", .Float(volume))
+}
+
+/// `axis_index`.
+pub fn axis_index(axis: str) -> Result<u64, str> {
+    match axis {
+        "x" | "+x" => .Ok(0)
+        "y" | "+y" => .Ok(1)
+        "z" | "+z" => .Ok(2)
+        _ => .Err("axis must be x, y, or z (optionally prefixed with '+').")
+    }
+}
+
+/// `planar_position`: the two coordinates across the axis.
+pub fn planar_position(axis: str, center: [f64; 3]) -> Result<[f64; 2], str> {
+    .Ok(match axis_index(axis)? {
+        0 => [center[1], center[2]]
+        1 => [center[0], center[2]]
+        _ => [center[0], center[1]]
+    })
+}
+
+priv struct Candidate {
+    diameter: f64,
+    position: [f64; 2],
+    faces: Vec<json.Json>,
+}
+
+priv fn Candidate.row(candidate: Candidate) -> json.Json {
+    json.obj([
+        ("diameter_mm", .Float(candidate.diameter)),
+        ("position_mm", floats(candidate.position)),
+        ("face_indices", .Arr(candidate.faces.clone())),
+    ])
+}
+
+priv fn assign(costs: [Vec<f64>], tolerance: f64, expected: u64, mut seen: Vec<bool>, mut assigned: Vec<Option<u64>>) -> bool {
+    for candidate in 0..costs[expected].len() {
+        let distance = costs[expected][candidate]
+        if distance > tolerance + 1.0e-9 || seen[candidate] { continue }
+        seen[candidate] = true
+        let free = match assigned[candidate] {
+            .None => true
+            .Some(previous) => assign(costs, tolerance, previous, mut seen, mut assigned)
+        }
+        if free {
+            assigned[candidate] = .Some(expected)
+            return true
+        }
+    }
+    false
+}
+
+priv fn largest(values: [f64]) -> Option<f64> {
+    let best: Option<f64> = .None
+    for v in values { if (if best is .Some(b) { v > b } else { true }) { best = .Some(v) } }
+    best
+}
+
+/// `check_positioned_cylinders`: (passed, observed).
+pub fn check_positioned_cylinders(cylinders: [json.Json], axis: str, diameter_mm: f64, diameter_tolerance_mm: f64, positions: [[f64; 2]], tolerance: f64) -> Result<(bool, json.Json), str> {
+    let index = axis_index(axis)?
+    let candidates: Vec<Candidate> = []
+    for c in cylinders {
+        let direction = geom_base.point(c.get("direction"))
+        if direction[index].abs() < 1.0 - 1.0e-10 { continue }
+        if (geom_base.num(c, "diameter_mm") - diameter_mm).abs() > diameter_tolerance_mm + 1.0e-9 { continue }
+        candidates.push(Candidate {
+            diameter: geom_base.num(c, "diameter_mm"),
+            position: planar_position(axis, geom_base.point(c.get("center_mm")))?,
+            faces: geom_base.list(c, "face_indices").to_vec(),
+        })
+    }
+    if candidates.len() > MAX_POSITIONED_CYLINDERS {
+        return .Err("Positioned-cylinder check matched more than ${MAX_POSITIONED_CYLINDERS} measured cylinders; narrow the diameter or axis.")
+    }
+    let costs: Vec<Vec<f64>> = [[geom_base.dist(p, c.position) for c in candidates] for p in positions]
+    let assigned = Vec.filled(candidates.len(), Option<u64>.None)
+    for expected in 0..costs.len() {
+        let seen = Vec.filled(candidates.len(), false)
+        let _ = assign(costs, tolerance, expected, mut seen, mut assigned)
+    }
+    let nearest = {
+        let out: Vec<Option<f64>> = []
+        for row in costs {
+            let best: Option<f64> = .None
+            for v in row { if (if best is .Some(b) { v < b } else { true }) { best = .Some(v) } }
+            out.push(best)
+        }
+        out
+    }
+    let matches: Vec<json.Json> = []
+    let missing: Vec<json.Json> = []
+    let matched: Vec<f64> = []
+    let errors: Vec<f64> = []
+    for i in 0..positions.len() {
+        match (seq.position(assigned, { a => seq.is(a, i) })) {
+            .None => {
+                missing.push(floats(positions[i]))
+                matches.push(json.obj([
+                    ("expected_mm", floats(positions[i])),
+                    ("measured_mm", json.Json.Null),
+                    ("error_mm", json.Json.Null),
+                    ("nearest_error_mm", json.of(nearest[i])),
+                ]))
+                if nearest[i] is .Some(e) { errors.push(e) }
+            }
+            .Some(c) => {
+                let error = costs[i][c]
+                matched.push(error)
+                errors.push(error)
+                matches.push(json.obj([
+                    ("expected_mm", floats(positions[i])),
+                    ("measured_mm", floats(candidates[c].position)),
+                    ("error_mm", .Float(error)),
+                    ("nearest_error_mm", json.of(nearest[i])),
+                    ("diameter_mm", .Float(candidates[c].diameter)),
+                    ("face_indices", .Arr(candidates[c].faces.clone())),
+                ]))
+            }
+        }
+    }
+    let extra: Vec<json.Json> = [candidates[i].row() for i in 0..candidates.len() if assigned[i].is_none()]
+    let max_matched = largest(matched)
+    let near: Vec<f64> = [found for v in nearest if v is .Some(found)]
+    let passed = missing.is_empty() && extra.is_empty() && candidates.len() == positions.len()
+        && (if max_matched is .Some(m) { m <= tolerance + 1.0e-9 } else { false })
+    let affected = {
+        let out: Vec<i64> = []
+        for c in candidates { for part in [found for f in c.faces if f.int() is .Some(found)] { out.push(part) } }
+        out
+    }
+    affected.sort()
+    let observed = json.obj([
+        ("expected_count", .Int(positions.len().to_i64())),
+        ("measured_count", .Int(candidates.len().to_i64())),
+        ("axis", .Str(text.copy(axis))),
+        ("positions_mm", .Arr([floats(p) for p in positions])),
+        ("diameter_mm", .Float(diameter_mm)),
+        ("diameter_tolerance_mm", .Float(diameter_tolerance_mm)),
+        ("position_tolerance_mm", .Float(tolerance)),
+        ("matches", .Arr(matches)),
+        ("missing_positions_mm", .Arr(missing)),
+        ("extra_cylinders", .Arr(extra)),
+        ("max_position_error_mm", json.of(largest(errors))),
+        ("max_nearest_position_error_mm", json.of(largest(near))),
+        ("max_matched_position_error_mm", json.of(max_matched)),
+        ("affected_face_indices", json.arr(affected)),
+        ("units", .Str("mm")),
+        ("coordinate_frame", .Str("assembly")),
+    ])
+    .Ok((passed, observed))
+}
+
+/// `check_probe`: a keepout or material limit against the measured rows: (passed, observed).
+pub fn check_probe(rows: [json.Json], kind: str, box_mm: Option<view json.Json>, threshold: f64) -> Result<(bool, json.Json), str> {
+    if kind != "keepout" && kind != "material" { return .Err("kind must be keepout or material.") }
+    let b = normalize_box(box_mm, "box_mm")?
+    let shown = geom_base.py_list(floats(b).items())
+    let .Some(row) = ({
+        let found: Option<view json.Json> = .None
+        for back in 0..rows.len() {
+            if check_probe_same(b, rows[rows.len() - 1 - back]) {
+                found = .Some(rows[rows.len() - 1 - back])
+                break
+            }
+        }
+        found
+    }) else { return .Err("Material probe evidence is unavailable for box ${shown}.") }
+    if row.get("error") is .Some(error) {
+        let detail = if error.truthy() { geom_base.py_str(error) } else { "unknown probe failure" }
+        return .Err("Material probe failed for box ${shown}: ${detail}.")
+    }
+    let .Some(volume) = row.num_at("volume_mm3") else { return .Err("Material probe evidence is incomplete for box ${shown}.") }
+    if !volume.is_finite() { return .Err("Material probe measured a non-finite volume for box ${shown}.") }
+    let passed = if kind == "keepout" { volume <= threshold + 1.0e-9 } else { volume >= threshold - 1.0e-9 }
+    let observed = json.obj([
+        ("kind", .Str(text.copy(kind))),
+        ("box_mm", floats(b)),
+        ("volume_mm3", .Float(volume)),
+        ("units", .Str("mm3")),
+        ("coordinate_frame", .Str("assembly")),
+    ])
+    observed.set(if kind == "keepout" { "max_volume_mm3" } else { "min_volume_mm3" }, .Float(threshold))
+    .Ok((passed, observed))
+}
+
+priv fn check_probe_same(b: [f64; 6], row: json.Json) -> bool {
+    let v: Vec<f64> = [found for x in geom_base.list(row, "box_mm") if x.num() is .Some(found)]
+    v.len() == 6 && {
+        let whole = true
+        for i in (0..6) {
+            if !(v[i] == b[i]) {
+                whole = false
+                break
+            }
+        }
+        whole
+    }
+}
