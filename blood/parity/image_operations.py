@@ -2,11 +2,12 @@
 
     python blood/parity/image_operations.py
 """
-import ctypes, json, random, sys, tempfile
+import ctypes, json, os, random, sys, tempfile
 from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-lib = ctypes.CDLL(str(Path(__file__).resolve().parent.parent / "build" / "bin" / "libagentcad_kernel.dylib"))
+NATIVE = Path(os.environ.get("AGENTCAD_NATIVE", Path(__file__).resolve().parent.parent / "build" / "bin" / "agentcad")).resolve()
+lib = ctypes.CDLL(str(NATIVE.with_name("libagentcad_kernel" + (".dylib" if sys.platform == "darwin" else ".so"))))
 lib.agentcad_kernel_call.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
                                      ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
 def call(name, **q):

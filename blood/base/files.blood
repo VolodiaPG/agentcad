@@ -94,6 +94,11 @@ pub fn reason(e: std.sys.IoError) -> str {
 /// `strerror`.
 pub fn message(number: i32) -> str { std.os.Errno { code: number }.message() }
 
+/// ELOOP: too many symbolic links. Its number differs between systems.
+pub fn too_many_links() -> i32 { if std.os.macos() { 62 } else { 40 } }
+/// ENAMETOOLONG, whose number differs too.
+pub fn name_too_long() -> i32 { if std.os.macos() { 63 } else { 36 } }
+
 /// The first bytes of a file.
 pub fn read_head(path: str, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?

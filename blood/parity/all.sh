@@ -9,6 +9,7 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 export AGENTCAD_NATIVE=${AGENTCAD_NATIVE:-$PWD/../build/bin/agentcad} AGENTCAD_SOFTWARE_RENDERING=1 python=${PYTHON:-python3}
+export LIBGL_ALWAYS_SOFTWARE=1 # On Linux, Mesa draws for both programs.
 "$AGENTCAD_NATIVE" --help > /dev/null || { echo "Can't run $AGENTCAD_NATIVE" >&2; exit 1; }
 [ $# -gt 0 ] || set -- import:6 inspect_cmd:4 diff:4 run:3 render:3 check_spec:2 measure:2 usage:2 export:2 view:2 geom_api:7 images \
   geom_meshes import_retry context setup docs feedback changes recover run_keys view_geometry parts review promote account cloud \

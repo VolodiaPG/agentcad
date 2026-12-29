@@ -119,7 +119,7 @@ pub fn ExactIndex.describe(mut exact_index: ExactIndex, object_id: str) -> json.
         let out: Vec<f64> = []
         for a in XYZ {
             let (low, high) = describe_limits(bbox, a)
-            out.push(pyfmt.round((low + high) / 2.0, 6))
+            out.push(pyfmt.round((0.0 + low + high) / 2.0, 6)) // Python's `sum` starts at 0, so -0.0 becomes 0.0
         }
         out
     })
@@ -416,7 +416,7 @@ priv fn group(saved: json.Json, results: [json.Json]) -> Vec<json.Json> fails { 
                     let out: Vec<f64> = []
                     for a in XYZ {
                         let (low, high) = group_limits(bbox, a)
-                        out.push(pyfmt.round((low + high) / 2.0, 6))
+                        out.push(pyfmt.round((0.0 + low + high) / 2.0, 6)) // Python's `sum` starts at 0, so -0.0 becomes 0.0
                     }
                     out
                 })

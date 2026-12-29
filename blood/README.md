@@ -1,6 +1,6 @@
 # Native agentcad
 
-This folder holds a rewrite of agentcad in [Blood](https://github.com/anomalyco/blood), a compiled language. It builds a program for Macs with Apple silicon. The rewrite is experimental and is not part of the Python package. Blood itself is a very early release, so a new version of it can need changes here.
+This folder holds a rewrite of agentcad in [Blood](https://github.com/anomalyco/blood), a compiled language. It builds a program for Macs with Apple silicon and for x86_64 Linux. The rewrite is experimental and is not part of the Python package. Blood itself is a very early release, so a new version of it can need changes here.
 
 The native program answers the commands that are ported. It starts the Python package for every other command, so `build/bin/agentcad` always accepts the full command line.
 
@@ -21,7 +21,10 @@ The native program answers the commands that are ported. It starts the Python pa
 
 ## Build and compare
 
-You need Blood 0.0.26, the version that `package.blood` names. Its `blood` command must be on `PATH`. You also need the command line tools of Xcode, cmake, ninja, and a Python that has agentcad's dependencies.
+You need Blood 0.0.26, the version that `package.blood` names. Its `blood` command must be on `PATH`. You also need cmake, ninja, and a Python that has agentcad's dependencies. The other tools depend on the system:
+
+- On a Mac, you need the command line tools of Xcode.
+- On Linux, you need clang 16 or later, lld, and the headers and libraries of OpenGL, X11, OpenSSL, zlib, and libcurl 7.85 or later.
 
 ```sh
 ./opencascade.sh
@@ -31,9 +34,13 @@ parity/all.sh
 
 Run `opencascade.sh` once. It downloads OpenCascade 7.8.1 and compiles it in `build/opencascade`, which takes about 10 minutes. After that, `build.sh` builds all programs in less than a minute.
 
-`parity/all.sh` runs every comparison with the Python CLI and prints what differs. It runs six comparisons at once and takes several minutes. To run only some of them, name them: `parity/all.sh run export`.
+On Linux, the programs run on every x86_64 CPU. If yours has AVX2, you can set `BLOOD_CPU=native` when you build, but the programs then need a similar CPU.
+
+`parity/all.sh` runs every comparison with the Python CLI and prints what differs. On Linux without a display, start it with `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`, because the display of plain `xvfb-run` restarts whenever its last program ends. It runs six comparisons at once and takes several minutes. To run only some of them, name them: `parity/all.sh run export`.
 
 `nix build` in the folder above does the same as `build.sh`. It downloads the compiler too, which `package.nix` names.
+
+On GitHub, `.github/workflows/native-linux.yml` does both on x86_64 Linux after each change: the three commands above on Ubuntu 24.04, and `nix build`.
 
 ## Test
 
@@ -58,7 +65,9 @@ To draw more input, run `blood test --seeds 1000`.
 
 The native program draws on the GPU. Its images differ from Python's in a few edge pixels, because Python draws in software. The `projection_comparison` values of `run` and `diff` are counted from such images, so their last digit can differ too. If there is no GPU, as on most virtual machines, the program also draws in software. Set `AGENTCAD_SOFTWARE_RENDERING=1` to ask for that, for example to get exactly Python's pixels.
 
-The comparisons set it. `parity/images.py` makes sure that the software images equal Python's, and that the GPU images are close to them.
+On Linux, both programs draw with the OpenGL driver of the X display, so they need one. Without a display, use `xvfb-run -a`. The variable makes only the native program use Mesa's software renderer. To make Python use it too, set `LIBGL_ALWAYS_SOFTWARE=1`.
+
+The comparisons set both. `parity/images.py` makes sure that the software images equal Python's, and that the GPU images are close to them.
 
 ## Cached STEP files
 
@@ -86,4 +95,4 @@ A case may list keys in `ignore`, and needs a comment that says why the values d
 - `blood build` finds some errors that `blood check` does not find. So build before you commit.
 - Blood can't read a file into a program when it builds it. Put such a file in `data/NAMESPACE`, and `embed.sh` makes a constant of it.
 - Blood rounds an exact half away from zero in most number formats, and Python rounds it to the even digit. Use `pyfmt` for numbers that a user sees.
-- Blood's authors say that its cryptography is not audited. The program uses only its SHA-256. HTTPS goes through the libcurl of macOS.
+- Blood's authors say that its cryptography is not audited. The program uses only its SHA-256. HTTPS goes through the libcurl of the system.

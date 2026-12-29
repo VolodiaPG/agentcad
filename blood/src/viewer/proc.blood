@@ -18,8 +18,17 @@ pub fn python(code: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     words
 }
 
+/// The desktop's own way to open an address, after the programs of `BROWSER`. True if it took the address.
+pub fn open_with_desktop(url: str) -> bool needs { host.C, std.sys.Env, std.sys.Fs } {
+    if std.os.macos() { return (match host.capture(["/usr/bin/open", text.copy(url)], []) { .Ok((status, _)) => status == 0, .Err(_) => false }) }
+    if std.sys.Env.var_non_empty("DISPLAY").is_none() && std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_none() { return false }
+    let .Some(program) = std.sys.which("xdg-open", .AllowScripts) else { return false }
+    // On some desktops xdg-open runs until the browser is closed, so nothing waits for it.
+    host.spawn_detached([program, text.copy(url)], "/", "/dev/null").is_ok()
+}
+
 /// `webbrowser.open`: the BROWSER commands first, then the desktop's opener. True if one took the address.
-pub fn open_browser(url: str) -> bool needs { host.C, std.sys.Env } {
+pub fn open_browser(url: str) -> bool needs { host.C, std.sys.Env, std.sys.Fs } {
     let commands: Vec<Vec<str>> = []
     if std.sys.Env.var("BROWSER") is .Some(list) {
         for entry in std.text.split_views(list, ":") {
@@ -28,12 +37,11 @@ pub fn open_browser(url: str) -> bool needs { host.C, std.sys.Env } {
             commands.push(addressed(words, url))
         }
     }
-    commands.push(["/usr/bin/open", text.copy(url)])
     for words in commands {
         // The browser's own output must not end up in the command's JSON.
         if host.capture(words, []) is .Ok((status, _)) && status == 0 { return true }
     }
-    false
+    open_with_desktop(url)
 }
 
 /// A `BROWSER` command with the address in place of `%s`, or at its end.

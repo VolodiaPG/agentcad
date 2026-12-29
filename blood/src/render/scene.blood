@@ -138,6 +138,9 @@ pub struct Scene {
 
 pub fn Scene.close(scene: Scene) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { let _ = render.ask("view_close", [("view", .Int(scene.id))]) }
 
+/// How the message starts if Linux has no display to draw with. view_scene.cpp writes it.
+pub const UNAVAILABLE: str = "Linux PNG rendering requires"
+
 pub fn Scene.open(shape: i64, parts: [Part], move settings: Settings) -> Result<Scene, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let shown: Vec<json.Json> = []
     for i in 0..parts.len() {

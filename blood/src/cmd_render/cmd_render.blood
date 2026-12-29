@@ -175,6 +175,17 @@ priv fn broken(mut ctx: project.Ctx, move message: str) -> project.Stop needs { 
     ctx.fail_(json.obj([("command", .Str("render")), ("status", .Str("error")), ("message", .Str(message))]))
 }
 
+/// The answer where Linux has no display to draw with.
+priv fn unavailable(mut ctx: project.Ctx, move message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    ctx.fail_(json.obj([
+        ("command", .Str("render")),
+        ("status", .Str("error")),
+        ("error_kind", .Str("render_unavailable")),
+        ("message", .Str(message)),
+        ("suggestion", .Str("Use an X11/XWayland desktop session, or prefix the command with `xvfb-run -a` when running headlessly.")),
+    ]))
+}
+
 pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
     let step_file = (args.str("step_file") ?? "").to_owned()
     let shown = (args.str("view") ?? "").to_owned()
@@ -294,7 +305,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
             }
             scene = match render.scene.Scene.open(target, [], settings.clone()) {
                 .Ok(s) => .Some(s)
-                .Err(e) => fail broken(mut ctx, e)
+                .Err(e) => fail if e.starts_with(render.scene.UNAVAILABLE) { unavailable(mut ctx, e) } else { broken(mut ctx, e) }
             }
         }
         if scene is .Some(s) {

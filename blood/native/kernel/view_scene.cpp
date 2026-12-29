@@ -19,6 +19,9 @@
 #include <V3d_View.hxx>
 #include <V3d_Viewer.hxx>
 #include <map>
+#ifdef __linux__
+#include <Xw_Window.hxx>
+#endif
 
 Image resized(const Image& in, int w, int h);
 
@@ -40,6 +43,7 @@ static Scene& scene(const Json& q) {
 }
 // Drawing uses the GPU. The software renderer is several times slower and gives the same pixels as the Python version.
 // It is used where there is no GPU, as on most virtual machines, or if AGENTCAD_SOFTWARE_RENDERING is set.
+// On Linux the driver of the X display draws, as for the Python version. Mesa has a variable to make it use software.
 static bool& in_software() {
   static bool chosen = [] { const char* asked = getenv("AGENTCAD_SOFTWARE_RENDERING"); return asked && *asked; }();
   return chosen;
@@ -48,6 +52,9 @@ static Handle(OpenGl_GraphicDriver)& driver() {
   static auto* shared = new Handle(OpenGl_GraphicDriver);
   if (shared->IsNull()) {
     Timing t("start OpenGL");
+#ifdef __linux__
+    if (in_software()) setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+#endif
     Handle(Aspect_DisplayConnection) display = new Aspect_DisplayConnection();
     Handle(OpenGl_GraphicDriver) made = new OpenGl_GraphicDriver(display);
     made->ChangeOptions().contextNoAccel = in_software();
@@ -70,6 +77,19 @@ static void display(Scene& s, const Handle(AIS_Shape)& shape, int mode, bool upd
   s.context->Display(shape, mode, -1, update);
 }
 
+// What a view draws to. Nothing appears on the screen.
+static Handle(Aspect_Window) hidden_window(int width, int height) {
+#ifdef __linux__
+  // GLX needs a real window of the X server, even if the picture is read from a buffer. A virtual one is never shown.
+  Handle(Xw_Window) window = new Xw_Window(driver()->GetDisplayConnection(), "agentcad-render", 0, 0, width, height);
+  window->SetVirtual(Standard_True);
+#else
+  Handle(Aspect_NeutralWindow) window = new Aspect_NeutralWindow();
+  window->SetSize(width, height);
+#endif
+  return window;
+}
+
 // An empty view with its lights. It fails if the renderer can't start.
 static Scene start_view(const Json& q) {
   Scene s;
@@ -89,11 +109,23 @@ static Scene start_view(const Json& q) {
   s.view->ChangeRenderingParams().NbMsaaSamples = int(q.number("msaa", 0));
   s.view->ChangeRenderingParams().ToEnableDepthPrepass = q.truth("depth_prepass", false);
   if (q.find("background")) s.view->SetBackgroundColor(color(q.at("background")));
-  Handle(Aspect_NeutralWindow) window = new Aspect_NeutralWindow();
-  window->SetSize(int(q.at("width").integer()), int(q.at("height").integer()));
-  s.view->SetWindow(window);
+  s.view->SetWindow(hidden_window(int(q.at("width").integer()), int(q.at("height").integer())));
   s.context = new AIS_InteractiveContext(s.viewer);
   return s;
+}
+
+// Reports the failure that is being handled. On Linux it is mostly a missing display, and the words are Python's
+// (render.py `_linux_render_unavailable_error`). render.scene.UNAVAILABLE is how they start.
+[[noreturn]] static void no_renderer() {
+#ifdef __linux__
+  try { throw; } catch (const Standard_Failure& e) {
+    throw std::runtime_error(std::string("Linux PNG rendering requires an accessible X11/GLX display. Run from an X11/XWayland session, or use "
+                                         "`xvfb-run -a agentcad ...` in a headless session. Graphics initialization failed: ") +
+                             e.DynamicType()->Name() + ": " + e.GetMessageString());
+  }
+#else
+  throw;
+#endif
 }
 
 // {shape, width, height, msaa, show_edges, depth_prepass, parts: [{shape, color, material}], background?,
@@ -104,10 +136,10 @@ static Json open_view(const Json& q) {
   try {
     s = start_view(q);
   } catch (const Standard_Failure&) {
-    if (in_software()) throw;
+    if (in_software()) no_renderer();
     in_software() = true;
     driver().Nullify();
-    s = start_view(q);
+    try { s = start_view(q); } catch (const Standard_Failure&) { no_renderer(); }
   }
   const Json* parts = q.find("parts");
   if (parts && !parts->items.empty()) {

@@ -1,4 +1,4 @@
-// HTTPS with macOS's libcurl, plus the few file operations that account state and downloads need.
+// HTTPS with the system's libcurl, plus the few file operations that account state and downloads need.
 // The library is loaded on first use, so commands that stay offline don't pay for it.
 #include <arpa/inet.h>
 #include <curl/curl.h>
@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,8 +36,14 @@ static struct {
 static int loaded;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
+#ifdef __APPLE__
+#define LIBCURL "/usr/lib/libcurl.4.dylib"
+#else
+#define LIBCURL "libcurl.so.4"
+#endif
+
 static void load(void) {
-    void *library = dlopen("/usr/lib/libcurl.4.dylib", RTLD_NOW | RTLD_LOCAL);
+    void *library = dlopen(LIBCURL, RTLD_NOW | RTLD_LOCAL);
     if (!library) return;
 #define SYMBOL(field, name) if (!(*(void **)&curl.field = dlsym(library, name))) return
     SYMBOL(global_init, "curl_global_init");
@@ -237,14 +244,25 @@ uint64_t ac_http_headers(uint64_t handle, uint8_t *out, uint64_t room) {
     return size;
 }
 
-void ac_random(uint8_t *out, uint64_t size) { arc4random_buf(out, size); }
+void ac_random(uint8_t *out, uint64_t size) {
+    while (size) {
+        size_t part = size < 256 ? size : 256;  // the most that one call gives
+        if (getentropy(out, part)) abort();     // never go on with bytes that somebody can guess
+        out += part;
+        size -= part;
+    }
+}
 
 // A new private file with a random name, as `NamedTemporaryFile` makes it. `path` ends in XXXXXXXX.
 int32_t ac_temporary(uint8_t *path) {
     static const char letters[] = "abcdefghijklmnopqrstuvwxyz0123456789_";
     size_t size = strlen((char *)path);
     for (int attempt = 0; attempt < 100; attempt++) {
-        for (size_t i = size - 8; i < size; i++) path[i] = letters[arc4random_uniform(37)];
+        for (size_t i = size - 8; i < size; i++) {
+            uint8_t byte;
+            do ac_random(&byte, 1); while (byte >= 222);  // 6 * 37, so that every letter is as likely
+            path[i] = (uint8_t)letters[byte % 37];
+        }
         int file = open((char *)path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (file >= 0) return file;
         if (errno != EEXIST) return -errno;

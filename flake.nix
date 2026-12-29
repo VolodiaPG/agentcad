@@ -23,7 +23,7 @@
   outputs = { nixpkgs, pyproject-nix, uv2nix, pyproject-build-systems, ... }:
     let
       inherit (nixpkgs) lib;
-      # The systems that have both a wheel of cadquery-ocp 7.8 and a current nixpkgs
+      # The systems that have a wheel of cadquery-ocp 7.8, a compiler of Blood and a current nixpkgs
       systems = [ "aarch64-darwin" "x86_64-linux" ];
       workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./.; };
 
@@ -60,7 +60,6 @@
             python3 = python;
           };
         in
-        if !pkgs.stdenv.hostPlatform.isDarwin then environment else
         pkgs.symlinkJoin {
           name = "agentcad";
           paths = [ environment ];

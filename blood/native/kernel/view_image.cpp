@@ -6,9 +6,6 @@
 #include <map>
 #include <zlib.h>
 
-// The linker reads this from the object file, so the build needs no option for it.
-__asm__(".linker_option \"-lz\"");
-
 static std::map<int64_t, Image>& images() { static std::map<int64_t, Image> all; return all; }
 int64_t keep_image(Image image) { static int64_t next = 0; images()[++next] = std::move(image); return next; }
 Image& image_of(const Json& q, const char* key) {

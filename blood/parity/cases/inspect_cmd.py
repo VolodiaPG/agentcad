@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from projects import agentcad, built, empty, fresh, shapes
@@ -35,6 +36,13 @@ def _pictures(folder):
             _PIXELS[hashlib.sha256(path.read_bytes()).hexdigest()] = "PNG %dx%d" % image.size
 
 
+def _await_jobs(folder):
+    """The next case removes the folder, so a job that still writes there has to end first."""
+    end = time.monotonic() + 120
+    for path in folder.rglob("inspection/jobs/*/state.json"):
+        while json.loads(path.read_text())["status"] in ("queued", "running") and time.monotonic() < end: time.sleep(0.1)
+
+
 def _scrub(value, key=""):
     if key in _VOLATILE and value is not None: return "VOLATILE"
     if key in ("metadata_sha256", "total_bytes", "returned_bytes", "data") and value is not None: return "BYTES"
@@ -46,6 +54,8 @@ def _scrub(value, key=""):
     if isinstance(value, list): return [_scrub(v) for v in value]
     if isinstance(value, dict):
         out = {_scrub(k): _scrub(v, k) for k, v in value.items()}
+        # A background job may start before the command that made it ends.
+        if "launch_deadline" in out and out.get("status") == "running": out["status"] = "queued"
         # The cache names a group by a digest of its paths.
         if key == "groups": return sorted((out.values()), key=json.dumps)
         # A digest of a catalogue that holds PNG digests.
@@ -68,6 +78,7 @@ if hasattr(_HARNESS, "execute") and not hasattr(_HARNESS, "pixels") and not geta
         _pictures(args[3])
         result = _scrub(result)
         result["removed"] = sorted(_scrub(result["removed"]))
+        _await_jobs(args[3])
         return result, seconds, done
 
     _HARNESS.execute, _HARNESS._scrubbing = _scrubbed, True
@@ -127,7 +138,9 @@ CASES = [
     case("ids-all", A, "--ids", "--no-limit"), case("summary", A, "--summary"), case("summary-limit", V, "--summary", "--limit", "2"),
     case("both", V, "--ids", "--summary", "--limit", "3"), case("cavity", "v3_hollow/output.step", "--cavity", setup=shapes),
     case("sealed", "v4_sealed/output.step", "--cavity", setup=shapes), case("validate", V, "--validate-only"),
-    case("kernel", V, "--validation-profile", "kernel"), case("timeout", V, "--validation-timeout", "0.000001"),
+    case("kernel", V, "--validation-profile", "kernel"),
+    # The time can run out before Python's `try`, and then Python stops without an answer.
+    case("timeout", V, "--validation-timeout", "0.000001", python_fails=True),
     case("no-timeout", V, "--validation-timeout", "0"), case("env-timeout", V, env={"AGENTCAD_INSPECT_TIMEOUT_S": "45"}),
     case("junk", "junk.step", setup=shapes), case("header", "header.step", setup=shapes), case("iges", "part.iges", setup=shapes),
     case("missing", "nope.step"), case("folder", "."), case("no-project", "x.step", setup=empty),

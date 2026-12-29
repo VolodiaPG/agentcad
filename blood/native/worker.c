@@ -20,6 +20,27 @@ static int check(const char *path, mode_t type, mode_t mode) {
     return 0;
 }
 
+// True if the process at the other end of a socket runs as this user.
+static int same_user(int file) {
+#ifdef __linux__
+    struct ucred peer;
+    socklen_t size = sizeof peer;
+    return !getsockopt(file, SOL_SOCKET, SO_PEERCRED, &peer, &size) && peer.uid == getuid();
+#else
+    uid_t user;
+    gid_t group;
+    return !getpeereid(file, &user, &group) && user == getuid();
+#endif
+}
+
+// A daemon that went away must not end this program with SIGPIPE. macOS has a setting of the socket for that, and Linux
+// a flag of each call.
+#ifdef SO_NOSIGPIPE
+enum { SEND_FLAGS = 0 };
+#else
+enum { SEND_FLAGS = MSG_NOSIGNAL };
+#endif
+
 int32_t ac_user(void) { return (int32_t)getuid(); }
 
 // Connects to the socket. `folder` is its private parent, or empty for a path that the user chose.
@@ -29,15 +50,16 @@ int32_t ac_worker_open(const char *folder, const char *path) {
     if (!state) state = check(path, S_IFSOCK, 0600);
     if (state) return -state;
     struct sockaddr_un address = {.sun_family = AF_UNIX};
-    if (strlcpy(address.sun_path, path, sizeof address.sun_path) >= sizeof address.sun_path) return -1;
+    if (strlen(path) >= sizeof address.sun_path) return -1;
+    strcpy(address.sun_path, path);
     int file = socket(AF_UNIX, SOCK_STREAM, 0);
     if (file < 0) return -1;
-    uid_t user;
-    gid_t group;
     if (connect(file, (struct sockaddr *)&address, sizeof address)) { close(file); return -1; }
-    if (getpeereid(file, &user, &group) || user != getuid()) { close(file); return -2; }
+    if (!same_user(file)) { close(file); return -2; }
+#ifdef SO_NOSIGPIPE
     int on = 1;
     setsockopt(file, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
     return file;
 }
 
@@ -69,7 +91,7 @@ int32_t ac_worker_send(int32_t file, const uint8_t *data, uint64_t size, int32_t
         size_t left = part ? size : 4;
         while (left) {
             if (wait_for(file, POLLOUT, end)) return 1;
-            ssize_t sent = write(file, at, left);
+            ssize_t sent = send(file, at, left, SEND_FLAGS);
             if (sent < 0 && errno == EINTR) continue;
             if (sent <= 0) return 1;
             at += sent;

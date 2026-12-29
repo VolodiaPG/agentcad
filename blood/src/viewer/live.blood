@@ -354,7 +354,7 @@ pub fn publish_view(home: Home, root: str, html_path: str, label: str, kind: str
 }
 
 /// Opens `url`, unless a live tab of the project is already there. Returns (opened, reused, latest version).
-priv fn claim_and_open(config: Config, token: str, url: str) -> Result<(bool, bool, json.Json), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Net } {
+priv fn claim_and_open(config: Config, token: str, url: str) -> Result<(bool, bool, json.Json), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net } {
     let claim = request(config, "open", .Some(json.obj([("project", .Str(text.copy(token)))])), timeout())?
     let reused = (match claim.get("reused") { .Some(v) => v, .None => return .Err("'reused'") }).truthy()
     let version = claim.at("version").to_owned()

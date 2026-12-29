@@ -171,7 +171,7 @@ priv fn input(value: str, limit: u64, cwd: Option<view str>, suffixes: [str]) ->
     match (try files.stat(path)) {
         .Ok(m) => if !(m.kind == .File) { fail input_missing() }
         // ENOENT, ENOTDIR and ELOOP make `is_file` false. Others are raised.
-        .Err(e) => fail if (match files.code(e) { .Some(2) | .Some(9) | .Some(20) | .Some(62) => true, _ => false }) { input_missing() } else { input_unreadable() }
+        .Err(e) => fail if (match files.code(e) { .Some(2) | .Some(9) | .Some(20) => true, .Some(number) => number == files.too_many_links(), .None => false }) { input_missing() } else { input_unreadable() }
     }
     let name = file_name(path).to_owned()
     if !suffixes.is_empty() {

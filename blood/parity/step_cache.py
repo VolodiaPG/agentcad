@@ -33,7 +33,7 @@ def without_times(value):
 
 def ask(home, folder, *argv):
     env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTCAD_")}
-    env.update(HOME=str(home), AGENTCAD_PYTHON="/usr/bin/false", AGENTCAD_NO_BROWSER="1")
+    env.update(HOME=str(home), AGENTCAD_PYTHON=shutil.which("false"), AGENTCAD_NO_BROWSER="1")
     done = subprocess.run([NATIVE, *argv], cwd=folder, env=env, capture_output=True, text=True, timeout=300)
     return done.returncode, json.dumps(without_times(json.loads(done.stdout)))
 

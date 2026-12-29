@@ -33,7 +33,11 @@ int32_t ac_spawn_detached(const uint8_t *words, uint64_t count, const char *fold
         int output = open(log, O_WRONLY | O_APPEND | O_CREAT, 0644);
         if (input < 0 || output < 0 || chdir(folder)) _exit(126);
         dup2(input, 0); dup2(output, 1); dup2(output, 2);
-        for (int file = 3; file < top; file++) close(file);
+#ifdef __linux__
+        // The limit can be a billion in a container.
+        if (close_range(3, ~0u, 0))
+#endif
+            for (int file = 3; file < top; file++) close(file);
         execvp(argv[0], argv);
         _exit(127);
     }

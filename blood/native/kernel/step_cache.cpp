@@ -12,7 +12,6 @@
 #include <BRep_TFace.hxx>
 #include <BRep_TVertex.hxx>
 #include <BinTools_ShapeSet.hxx>
-#include <CommonCrypto/CommonDigest.h>
 #include <Geom2d_BSplineCurve.hxx>
 #include <Geom2d_BezierCurve.hxx>
 #include <Geom2d_Conic.hxx>
@@ -38,6 +37,11 @@
 #include <set>
 #include <sstream>
 #include <type_traits>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#else
+#include <openssl/sha.h>
+#endif
 
 // A file starts with this. Change the number when the layout or the loading of STEP files changes.
 static const std::string HEAD = "agentcad shape 1, OpenCascade " OCC_VERSION_COMPLETE "\n";
@@ -202,9 +206,14 @@ static TopoDS_Shape unpacked(const std::string& in) {
   return shape;
 }
 
+static const size_t DIGEST_SIZE = 32;
 static std::string digest(const std::string& data) {
-  unsigned char out[CC_SHA256_DIGEST_LENGTH];
+  unsigned char out[DIGEST_SIZE];
+#ifdef __APPLE__
   CC_SHA256(data.data(), CC_LONG(data.size()), out);
+#else
+  SHA256(reinterpret_cast<const unsigned char*>(data.data()), data.size(), out);
+#endif
   return std::string(reinterpret_cast<char*>(out), sizeof out);
 }
 
@@ -231,10 +240,10 @@ static Json step_cache_read(const Json& q) {
   std::string all(size_t(file.tellg()), 0);
   file.seekg(0);
   if (!file.read(&all[0], all.size())) return Json::object();
-  const size_t start = HEAD.size() + CC_SHA256_DIGEST_LENGTH;
+  const size_t start = HEAD.size() + DIGEST_SIZE;
   if (all.size() < start || all.compare(0, HEAD.size(), HEAD) != 0) return Json::object();
   const std::string body = all.substr(start);
-  if (body.size() > UINT32_MAX || all.compare(HEAD.size(), CC_SHA256_DIGEST_LENGTH, digest(body)) != 0) return Json::object();
+  if (body.size() > UINT32_MAX || all.compare(HEAD.size(), DIGEST_SIZE, digest(body)) != 0) return Json::object();
   Quiet quiet;
   try { return Json::object().set("shape", keep(unpacked(body))); }
   catch (const Standard_Failure&) { return Json::object(); }

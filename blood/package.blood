@@ -8,5 +8,6 @@ Package {
         common: Link {
             c_sources: ["native/cloud_http.c", "native/host.c", "native/programs.c", "native/worker.c"]
         }
+        linux: Link { c_flags: ["-D_GNU_SOURCE"] }
     }
 }

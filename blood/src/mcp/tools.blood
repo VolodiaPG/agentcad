@@ -26,7 +26,7 @@ priv fn entered(cwd: str) -> Result<(), str> needs { std.sys.Fs } {
         }
         .Err(e) => files.code(e) ?? 2
     }
-    let number: i32 = if number == 20 || number == 13 || number == 62 || number == 63 { number } else { 2 }
+    let number: i32 = if number == 20 || number == 13 || number == files.too_many_links() || number == files.name_too_long() { number } else { 2 }
     .Err("[Errno $number] ${files.message(number)}: ${cloud.python.repr_str(cwd)}")
 }
 

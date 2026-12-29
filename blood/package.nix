@@ -1,28 +1,42 @@
-# The native program for Nix, for Macs with Apple silicon. ../flake.nix adds the Python package to it.
+# The native program for Nix, for Macs with Apple silicon and x86_64 Linux. ../flake.nix adds the Python package to it.
 #
-#   bin/agentcad, bin/libagentcad_kernel.dylib   what build.sh makes
-#   pillow                                       the libraries that draw the labels. The kernel looks for them there.
-{ lib, stdenv, fetchurl, cmake, ninja, perl, python3, sigtool, curl, apple-sdk_26, pillow }:
+#   bin/agentcad, bin/libagentcad_kernel.*   what build.sh makes
+#   pillow                                   the libraries that draw the labels. The kernel looks for them there.
+{ lib, stdenv, fetchurl, cmake, ninja, perl, python3, curl, pillow
+, sigtool, apple-sdk_26 # only for macOS
+, llvmPackages, patchelf, libGL, libx11, openssl, zlib # only for Linux
+}:
 let
-  # The compiler of the release that package.blood names. To move to another one, change the version and the hash here
+  inherit (stdenv.hostPlatform) isDarwin system;
+
+  # The compiler of the release that package.blood names. To move to another one, change the version and the hashes here
   # and `toolchain` there.
   compiler = stdenv.mkDerivation rec {
     pname = "blood";
     version = "0.0.26";
     src = fetchurl {
-      url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-macos-arm64.tar.gz";
-      sha256 = "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028";
-    };
-    sourceRoot = ".";
+      aarch64-darwin = {
+        url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-macos-arm64.tar.gz";
+        sha256 = "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028";
+      };
+      x86_64-linux = {
+        url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-x86_64.tar.gz";
+        sha256 = "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6";
+      };
+    }.${system};
+    unpackPhase = "mkdir toolchain && tar xzf $src -C toolchain"; # the archive has no folder of its own
     dontConfigure = true;
     dontBuild = true;
     # The compiler finds its library beside its own file, so all files stay together.
     installPhase = ''
-      mkdir -p $out/bin $out/toolchain
-      cp -Rp . $out/toolchain/
+      mkdir -p $out/bin
+      cp -Rp toolchain $out/
       ln -s $out/toolchain/blood $out/bin/blood
+    '' + lib.optionalString (!isDarwin) ''
+      patchelf --set-interpreter ${stdenv.cc.bintools.dynamicLinker} --set-rpath ${lib.getLib stdenv.cc.libc}/lib $out/toolchain/blood
     '';
-    dontFixup = true; # the files are signed
+    nativeBuildInputs = lib.optional (!isDarwin) patchelf;
+    dontFixup = true; # the files are signed on macOS, and Blood compares the hashes of its library
   };
 
   opencascade = stdenv.mkDerivation {
@@ -39,7 +53,8 @@ let
     };
     dontUnpack = true;
     dontConfigure = true;
-    nativeBuildInputs = [ cmake ninja perl ];
+    nativeBuildInputs = [ cmake ninja perl ] ++ lib.optional (!isDarwin) llvmPackages.clang;
+    buildInputs = lib.optionals (!isDarwin) [ libGL libx11 ];
     buildPhase = ''
       cp ${./opencascade.sh} opencascade.sh
       mkdir -p build/opencascade.work
@@ -57,9 +72,11 @@ stdenv.mkDerivation {
     root = ./.;
     fileset = lib.fileset.unions [ ./base ./build.sh ./data ./embed.sh ./native ./package.blood ./src ];
   };
-  nativeBuildInputs = [ compiler python3 sigtool ];
-  # Of curl only the header is used: the program loads the libcurl of macOS.
-  buildInputs = [ apple-sdk_26 curl ];
+  nativeBuildInputs = [ compiler python3 ] ++ (if isDarwin then [ sigtool ] else [ llvmPackages.clang llvmPackages.bintools patchelf ]);
+  # On macOS only the header of curl is used: the program loads the libcurl of the system.
+  buildInputs = [ curl ] ++ (if isDarwin then [ apple-sdk_26 ] else [ libGL libx11 openssl zlib ]);
+  # Blood looks for a clang without the wrapper of Nix, and that one finds no headers.
+  BLOOD_CC = if isDarwin then null else "${llvmPackages.clang}/bin/clang";
   BLOOD_TOOLCHAIN = "local";
   BLOOD_OFFLINE = "1";
   OPENCASCADE = opencascade;
@@ -67,14 +84,15 @@ stdenv.mkDerivation {
   buildPhase = ''
     export HOME=$TMPDIR # the compiler keeps its cache there
     mkdir build
-    cp -r ${pillow}/${python3.sitePackages}/PIL/.dylibs build/pillow
-    bash build.sh agentcad
+    PYTHONPATH=${pillow}/${python3.sitePackages} bash build.sh agentcad
   '';
   installPhase = ''
-    install -D -t $out/bin build/bin/agentcad build/bin/libagentcad_kernel.dylib
+    install -D -t $out/bin build/bin/agentcad build/bin/libagentcad_kernel.*
     cp -r build/pillow $out/pillow
+  '' + lib.optionalString (!isDarwin) ''
+    patchelf --add-rpath ${lib.getLib curl}/lib $out/bin/agentcad # the program loads libcurl when it needs it
   '';
-  dontFixup = true; # both files are signed
+  dontFixup = true; # on macOS both files are signed
   doInstallCheck = true;
   installCheckPhase = "$out/bin/agentcad --help > /dev/null";
   passthru = { inherit compiler opencascade; };

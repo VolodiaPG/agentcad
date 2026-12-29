@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <map>
+#include <sstream>
 #include <sys/stat.h>
 
 // The parts of FreeType's stable binary interface that are needed here, so that no FreeType headers are.
@@ -52,7 +53,17 @@ static int (*kerning)(Face*, unsigned, unsigned, unsigned, Vector*);
 static void load() {
   if (init) return;
   // Pillow's copy draws as Python does; the one beside OpenCascade is older and hints some glyphs a pixel off.
-  void* library = dlopen("@rpath/pillow/libfreetype.6.dylib", RTLD_NOW | RTLD_LOCAL);
+  // It is in `pillow`, beside the folder of this library.
+#ifdef __APPLE__
+  const char* file = "@rpath/pillow/libfreetype.6.dylib";
+#else
+  // Linux looks for a name with a folder in it only from the current folder, so the path has to be complete.
+  Dl_info here;
+  if (!dladdr(reinterpret_cast<void*>(load), &here)) throw std::runtime_error("cannot find the geometry library");
+  const std::string own = here.dli_fname, path = own.substr(0, own.rfind('/') + 1) + "../pillow/libfreetype.so.6";
+  const char* file = path.c_str();
+#endif
+  void* library = dlopen(file, RTLD_NOW | RTLD_LOCAL);
   if (!library) throw std::runtime_error("cannot load FreeType");
   auto find = [&](auto& slot, const char* name) {
     slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(dlsym(library, name));
@@ -90,9 +101,18 @@ static const std::string& dejavu() {
     struct stat info;
     if (stat("DejaVuSans.ttf", &info) == 0) return std::string("DejaVuSans.ttf");
     std::vector<std::string> folders;
-    if (const char* home = getenv("HOME")) folders.push_back(std::string(home) + "/Library/Fonts");
+    const char* home = getenv("HOME");
+#ifdef __APPLE__
+    if (home) folders.push_back(std::string(home) + "/Library/Fonts");
     folders.push_back("/Library/Fonts");
     folders.push_back("/System/Library/Fonts");
+#else
+    const char *own = getenv("XDG_DATA_HOME"), *shared = getenv("XDG_DATA_DIRS");
+    if (own && *own) folders.push_back(std::string(own) + "/fonts");
+    else if (home) folders.push_back(std::string(home) + "/.local/share/fonts");
+    std::istringstream rest(shared && *shared ? shared : "/usr/local/share:/usr/share");
+    for (std::string folder; std::getline(rest, folder, ':');) folders.push_back(folder + "/fonts");
+#endif
     for (auto& folder : folders) { std::string found = find_dejavu(folder, 0); if (!found.empty()) return found; }
     return std::string();
   }();

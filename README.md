@@ -62,8 +62,8 @@ shown above. For a project-local guide, run `agentcad skill install` instead.
 ### Install with Nix
 
 `flake.nix` builds this checkout. `nix build` puts `bin/agentcad`, and a `bin/python` that has agentcad and build123d, in
-`./result`. On Macs with Apple silicon, `agentcad` is the [native program](blood/README.md). On x86_64 Linux it is the
-Python package. The first build on a Mac compiles OpenCascade, which can take half an hour.
+`./result`. It works on Macs with Apple silicon and on x86_64 Linux. `agentcad` is the
+[native program](blood/README.md) there. The first build compiles OpenCascade, which can take half an hour.
 
 The Python packages come from `uv.lock`. After you change the dependencies in `pyproject.toml`, run `uv lock`.
 
