@@ -85,7 +85,10 @@ def canvas(w=200, h=60, color=(245, 245, 245)):
 texts = ["TOP", "BOTTOM", "UPPER ISO", "LOWER ISO", "A (previous) · v1_first", "B (current) · Wavy_Ta.fj gyqp", "COINCIDENT PROJECTED PIXELS",
          "REFERENCE-ONLY PROJECTION | A (previous) | x", "UPPER ISO | SILHOUETTE OVERLAP 87%", "X 60  Y 40  Z 12 mm | assembly coordinates",
          "face_v1_12", "0123456789", "APPROX. SHARED | 1,234.57 mm^3", "ORANGE: target shown through model", "é ü → ×", "1", "42", " x ", ""]
-font = lambda s: ImageFont.load_default(size=s)
+def font(size):
+    """The font of agentcad's labels: `_image_label_font`."""
+    try: return ImageFont.truetype("DejaVuSans.ttf", size=size)
+    except OSError: return ImageFont.load_default(size=size)
 for size in (10, 13, 15, 18, 20, 21, 24, 32, 72):
     for text in texts:
         want = list(ImageDraw.Draw(Image.new("RGB", (1, 1))).textbbox((0, 0), text, font=font(size)))

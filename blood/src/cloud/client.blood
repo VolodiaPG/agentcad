@@ -864,7 +864,8 @@ pub fn Client.job(client: Client, project_: json.Json, job: json.Json, wait_seco
         }
         if ((match cloud.python.field(result, "status").str() { .Some("succeeded") | .Some("failed") => true, _ => false })
             || job_left(wait, started) <= 0.0) { break }
-        std.sys.Clock.sleep(std.time.millis((job_left(wait, started).max(0.0).min(2.0) * 1000.0).to_i64()))
+        // Rounded up, or it wakes just before the end and asks once more.
+        std.sys.Clock.sleep(std.time.millis((job_left(wait, started).max(0.0).min(2.0) * 1000.0).ceil().to_i64()))
         if job_left(wait, started) <= 0.0 { break }
     }
     if cloud.python.is_(result, "kind", "staged_run") && cloud.python.field(result, "revision_id").truthy() {

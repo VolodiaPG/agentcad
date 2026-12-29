@@ -156,11 +156,11 @@ static std::vector<uint32_t> code_points(const std::string& text) {
 }
 
 // The glyphs of one line: their pen positions (26.6), and the box of the ink, from the line's left and ascender.
-struct Placed { unsigned glyph; long pen; };
+struct Placed { unsigned glyph; long pen, advance; };
 struct Layout { std::vector<Placed> glyphs; int left = 0, top = 0, right = 0, bottom = 0; };
 
 static const int LOAD_RENDER = 1 << 2, LOAD_NO_BITMAP = 1 << 3;
-static int pixel(long v) { return int((v + 63) >> 6); }
+static int pixel(long v) { return int((v + 32) >> 6); }
 
 static Layout lay_out(ft::Face* face, const std::string& text) {
   Layout out;
@@ -171,10 +171,11 @@ static Layout lay_out(ft::Face* face, const std::string& text) {
     unsigned glyph = ft::char_index(face, code);
     if ((face->face_flags & (1 << 6)) && last && glyph) {
       ft::Vector delta{0, 0};
-      if (!ft::kerning(face, last, glyph, 0, &delta)) pen += delta.x;
+      // Pillow adds whole pixels to a length in 64ths of a pixel, so pairs of letters hardly move closer.
+      if (!ft::kerning(face, last, glyph, 0, &delta)) out.glyphs.back().advance += pixel(delta.x), pen += pixel(delta.x);
     }
-    out.glyphs.push_back({glyph, pen});
     if (ft::load_glyph(face, glyph, LOAD_NO_BITMAP)) throw std::runtime_error("cannot load a glyph");
+    out.glyphs.push_back({glyph, pen, face->glyph->hori_advance});
     pen += face->glyph->hori_advance;
     last = glyph;
   }
@@ -186,7 +187,7 @@ static Layout lay_out(ft::Face* face, const std::string& text) {
     int px = pixel(g.pen);
     int left = px + slot.bitmap_left, right = left + int(slot.bitmap.width);
     int top = slot.bitmap_top, bottom = top - int(slot.bitmap.rows);
-    int advanced = pixel(g.pen + slot.hori_advance);
+    int advanced = pixel(g.pen + g.advance);
     if (first) { x_min = std::min(0, left); x_max = std::max(right, advanced); y_min = bottom; y_max = top; first = false; }
     x_min = std::min(x_min, left);
     x_max = std::max({x_max, right, advanced});
