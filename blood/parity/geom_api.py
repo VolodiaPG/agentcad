@@ -57,6 +57,8 @@ print(json.dumps(answer))
 '''
 
 PROBES = ("assembly", "vertices", "faces_legacy", "markers", "kernel_profile", "roundtrip", "bounded")
+# Python's OpenCascade 8 package fails when it hands over what is wrong with this shape, so there is no answer to compare.
+VALIDATING, UNANSWERED = ("markers", "kernel_profile", "roundtrip", "bounded"), ("bowtie_prism_invalid.brep",)
 
 
 def main():
@@ -72,7 +74,7 @@ def main():
             if path.suffix.lower() not in (".step", ".stp", ".brep") or not path.is_file():
                 continue
             for name in probes:
-                if name == "assembly" and path.suffix.lower() == ".brep":
+                if name == "assembly" and path.suffix.lower() == ".brep" or name in VALIDATING and path.name in UNANSWERED:
                     continue
                 run = lambda argv, extra: subprocess.run(argv, cwd=folder, env=environment(home, extra), capture_output=True,
                                                          text=True, timeout=900).stdout

@@ -3,6 +3,9 @@
 The native program contains OpenCascade 8, and the comparison with Python is only exact when both sides use the same
 version. OpenCascade 8 removed names such as `TopTools_ListOfShape`; this module puts them back when `OCP` is imported.
 `reference.sh` copies it into the reference Python, which imports it at start.
+
+It also makes Pillow place the letters of a label itself. If the machine has FriBidi, Pillow leaves that to HarfBuzz,
+which moves some letters by a pixel. The native program always places them as Pillow does without FriBidi.
 """
 import importlib.machinery
 import sys
@@ -36,13 +39,20 @@ def restore(ocp):
     ocp.Message.Message.DefaultMessenger_s().RemovePrinters(ocp.Message.Message_PrinterOStream.get_type_descriptor_s())
 
 
+def place_letters(font):
+    font.HAVE_RAQM = False
+
+
+CHANGES = {"OCP.OCP": restore, "PIL._imagingft": place_letters}
+
+
 class Finder(importlib.machinery.PathFinder):
     @classmethod
     def find_spec(cls, name, path=None, target=None):
-        spec = super().find_spec(name, path, target) if name == "OCP.OCP" else None
+        spec = super().find_spec(name, path, target) if name in CHANGES else None
         if spec:
             run = spec.loader.exec_module
-            spec.loader.exec_module = lambda module: (run(module), restore(module))
+            spec.loader.exec_module = lambda module: (run(module), CHANGES[name](module))
         return spec
 
 

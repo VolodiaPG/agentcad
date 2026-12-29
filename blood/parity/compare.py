@@ -114,7 +114,8 @@ def execute(program, case, master, work, values, home):
         path = work / name
         if kind != "file" or path.suffix in {".png", ".glb", ".stl", ".step", ".gif"}: contents[name] = kind if kind != "file" else "binary"
         else:
-            text = path.read_text(errors="replace")
+            try: text = path.read_text(errors="replace")
+            except FileNotFoundError: continue  # a temporary file of a service that still runs
             contents[name] = parsed(text) if path.suffix == ".json" else text
     lines = [x for p in sorted(work.rglob(".agentcad/session.jsonl")) for x in p.read_text().splitlines()[logged.get(p.relative_to(work), 0):]]
     return {"exit": done.returncode, "stdout": parsed(done.stdout), "files": contents, "removed": sorted(set(before) - set(after)),
