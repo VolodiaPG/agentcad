@@ -73,7 +73,12 @@ if hasattr(_HARNESS, "execute") and not hasattr(_HARNESS, "pixels") and not geta
     _execute = _HARNESS.execute
 
     def _scrubbed(*args, **kwargs):
-        result, seconds, done = _execute(*args, **kwargs)
+        for _ in range(5):
+            result, seconds, done = _execute(*args, **kwargs)
+            # The job can end before the command answers, and then the answer is the report. This case is about the other
+            # answer, so it tries again.
+            if args[1]["name"] != "job-background" or result["stdout"]["status"] != "success": break
+            _await_jobs(args[3])
         # An estimate counts bytes, and a time of zero microseconds is shorter.
         _pictures(args[3])
         result = _scrub(result)
