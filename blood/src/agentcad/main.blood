@@ -78,14 +78,13 @@ priv fn run_command(name: str, mut ctx: project.Ctx, args: cmdline.Args) needs {
     }
 }
 
-/// The status of a command that failed. None: the Python command has to run instead.
-priv fn stopped(move stop: project.Stop, mut ctx: project.Ctx, detached: bool, name: str) -> Option<i32> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// The status of a command that failed.
+priv fn stopped(move stop: project.Stop, mut ctx: project.Ctx, detached: bool, name: str) -> i32 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     match move stop {
         .Exit(status) => {
             if !detached { ctx.log() }
-            .Some(status)
+            status
         }
-        .Defer => .None
         .Fault(fault) => {
             let payload = fault.payload(name)
             if detached {
@@ -95,12 +94,12 @@ priv fn stopped(move stop: project.Stop, mut ctx: project.Ctx, detached: bool, n
                 ctx.quiet = true
                 ctx.emit(payload)
             }
-            .Some(1)
+            1
         }
     }
 }
 
-/// Runs one command line: natively if this program has the command, else with the Python package.
+/// Runs one command line.
 priv fn run(argv: [str], path: [str], levels: [cmdline.Args]) -> i32 needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let args = levels[levels.len() - 1]
     // A cloud or account command belongs to no project and prints its responses itself.
@@ -125,7 +124,7 @@ priv fn run_in(argv: [str], path: [str], args: cmdline.Args, move ctx: project.C
             if !detached { ctx.log() }
             0
         }
-        .Err(stop) => stopped(move stop, mut ctx, detached, path[0]) ?? app.hand_over(argv)
+        .Err(stop) => stopped(move stop, mut ctx, detached, path[0])
     }
 }
 

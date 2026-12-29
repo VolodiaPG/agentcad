@@ -1,4 +1,4 @@
-// Other programs: the detached service, the browser and the Python package.
+// Other programs: the detached service and the browser.
 namespace viewer.proc
 
 /// `base64.b64decode(text, validate=True)`.
@@ -10,13 +10,6 @@ pub fn unbase64(encoded: str) -> Option<Vec<u8>> {
 
 /// `base64.b64encode(data)`.
 pub fn base64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }
-
-/// The words that run `code` with the Python package.
-pub fn python(code: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let words: Vec<str> = match python.interpreter() { .Some(program) => [program], .None => ["/usr/bin/env", "python3"] }
-    words.append_move(python.arguments(code))
-    words
-}
 
 /// The desktop's own way to open an address, after the programs of `BROWSER`. True if it took the address.
 pub fn open_with_desktop(url: str) -> bool needs { host.C, std.sys.Env, std.sys.Fs } {

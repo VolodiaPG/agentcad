@@ -172,7 +172,7 @@ pub fn create_manifest(step_path: str, version: i64, source: json.Json) -> Resul
             "baseline",
             json.obj([("file", .Str(geom_step.name(step))), ("sha256", .Str(geom_base.sha256(data)))]),
         ),
-        ("kernel_version", .Str(geom_manifest.version.kernel_version()?)),
+        ("kernel_version", .Str(geom_manifest.version.of_kernel()?)),
         ("source", source.clone()),
         ("hierarchy_status", .Str(document.hierarchy_status.clone())),
         ("recognition", json.obj([("status", .Str("not_available"))])),
@@ -234,7 +234,8 @@ priv fn checked(step: str, path: str) -> Result<json.Json, (bool, str)> needs { 
     if !text.is(checked_need(baseline, "file")?.str(), geom_step.name(step)) { return .Err(checked_mismatch()) }
     let data = match (try files.read(step)) { .Ok(v) => v, .Err(e) => return .Err(checked_cannot(os_text(e, step))) }
     if !text.is(checked_need(baseline, "sha256")?.str(), geom_base.sha256(data)) { return .Err(checked_mismatch()) }
-    if (!text.is(checked_need(payload, "kernel_version")?.str(), match geom_manifest.version.kernel_version() { .Ok(v) => v, .Err(e) => return .Err(checked_cannot(e)) })) {
+    let own = match geom_manifest.version.of_kernel() { .Ok(v) => v, .Err(e) => return .Err(checked_cannot(e)) }
+    if !geom_manifest.version.same(checked_need(payload, "kernel_version")?.str() ?? "", own) {
         return .Err((false, "Geometry manifest uses another CAD kernel version; re-import before using its selectors."))
     }
     .Ok(payload)

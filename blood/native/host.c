@@ -57,18 +57,6 @@ void ac_take(uint64_t answer, uint8_t *out, uint64_t room) {
     free(data);
 }
 
-// Replaces this process. `words` holds NUL-terminated strings, one after the other. Returns errno.
-int32_t ac_exec(const char *program, const uint8_t *words, uint64_t count) {
-    char **argv = calloc(count + 1, sizeof *argv);
-    if (!argv) return ENOMEM;
-    const char *at = (const char *)words;
-    for (uint64_t i = 0; i < count; i++) { argv[i] = (char *)at; at += strlen(at) + 1; }
-    execv(program, argv);
-    int error = errno;
-    free(argv);
-    return error;
-}
-
 // Opens and locks a file (created if needed). Returns the descriptor, -errno, or INT32_MIN if another process has the lock.
 int32_t ac_lock(const char *path, int32_t wait) {
     int file = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);

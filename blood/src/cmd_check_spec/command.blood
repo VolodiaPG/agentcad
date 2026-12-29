@@ -396,7 +396,7 @@ priv fn revision(mut ctx: project.Ctx, file: str, has_spec: bool, complete: bool
     }
     match (try receipt(mut ctx, file, complete)) {
         .Ok(out) => changes_core.experimental.emit(mut ctx, out, true)
-        .Err(e) => if e.kind == versioning.Kind.Unported { fail project.Stop.Defer } else {
+        .Err(e) => {
             revision_refuse(mut ctx, json.obj([
                 ("command", .Str("check-spec")),
                 ("status", .Str("error")),

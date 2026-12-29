@@ -170,7 +170,7 @@ CASES = [
     case("artifact-offset", A, "--artifact", "manifest", "--artifact-offset", "5"), case("artifact-escape", A, "--artifact", "../x"),
     case("artifact-outside", A, "--artifact", "assy.step"), case("artifact-mixed", A, "--artifact", "manifest", "--ids"),
     case("artifact-bytes-alone", A, "--artifact-bytes", "10"),
-    case("job", A, "--report", "--wait-timeout", "60"), case("job-background", A, "--report", "--background", "--no-images", defer=False),
+    case("job", A, "--report", "--wait-timeout", "60"), case("job-background", A, "--report", "--background", "--no-images"),
     case("job-bad", A, "--report", "--job", "x"), case("job-unknown", A, "--report", "--job", "inspection_" + "0" * 64),
     case("snapshot-bad", A, "--report", "--response-snapshot", "x"), case("snapshot-missing", A, "--report", "--response-snapshot", "delivery_" + "0" * 64),
 ]
@@ -287,3 +287,22 @@ CASES += [case(f"out-{name}", *argv, setup=built_out) for name, argv in (
     ("plain", ["{assy}"]), ("ids", ["{assy}", "--ids"]), ("id", ["{assy}", "--id", "face_v1_1"]), ("image", ["{assy}", "--image"]),
     ("report", ["{assy}", "--report"]), ("outside", ["outside.step", "--report"]), ("search", ["{assy}", FLAG, "--query", ALL, "--search-images", "1"]),
     ("artifact", ["{assy}", "--artifact", "manifest"]))]
+
+
+def made_by(kernel):
+    """The faces and edges of the assembly were numbered by this version of OpenCascade."""
+    def setup(folder):
+        values = inspected(folder)
+        path = (folder / A.format(**values)).with_name("geometry_manifest.json")
+        manifest = {**json.loads(path.read_text()), "kernel_version": kernel}
+        del manifest["manifest_id"]
+        manifest["manifest_id"] = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        path.write_text(json.dumps(manifest))
+        return values
+    return setup
+
+
+CASES += [case(f"kernel-{name}", A, "--id", "face_v3_1", setup=made_by(kernel), **more) for name, kernel, more in (
+    ("same", "8.0.1", {}), ("older", "7.8.1.1.post1", {}), ("longer", "8.0.10", {}), ("number", 8, {}),
+    # Python's own package has two more numbers than OpenCascade. The Python of the cases leaves them out.
+    ("package", "8.0.1.2.0", {"native": {"exit": 0, "status": "success"}}))]

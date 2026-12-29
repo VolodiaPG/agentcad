@@ -15,7 +15,6 @@ pub enum Kind {
     Key,
     Project,
     Conflict,
-    Unported,
 }
 
 pub struct Error {
@@ -36,8 +35,6 @@ pub fn Error.wrong_type() -> Error { Error.of(Kind.Type, "a value has the wrong 
 pub fn Error.store(message: str) -> Error { Error.of(Kind.Store, text.copy(message)) }
 
 pub fn Error.key(name: str) -> Error { Error.of(Kind.Key, "'${name}'") }
-
-pub fn Error.unported(what: str) -> Error { Error.of(Kind.Unported, text.copy(what)) }
 
 pub fn Error.project(reason: str, message: str, suggestion: str) -> Error {
     let error = Error.of(Kind.Project, text.copy(message))

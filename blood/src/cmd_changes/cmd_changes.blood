@@ -9,7 +9,6 @@ priv fn action_name(ctx: project.Ctx) -> str {
 
 /// `ChangesGroup.invoke`: every error of a subcommand has the same shape.
 priv fn stop(mut ctx: project.Ctx, move error: versioning.Error) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
-    if error.kind == versioning.Kind.Unported { return project.Stop.Defer }
     let payload = if error.kind == versioning.Kind.Project {
         project.layout.Fault.new(error.reason, error.message, error.suggestion).payload("changes")
     } else {

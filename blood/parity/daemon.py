@@ -23,7 +23,7 @@ ACTIONS = ("status", "stop", "start", "restart")
 
 def call(program, folder, action, extra=None):
     env = environment(folder / "home", {"AGENTCAD_SOCKET_PATH": str(folder / "d.sock"), "AGENTCAD_PID_PATH": str(folder / "d.pid"),
-                                        "AGENTCAD_NATIVE_ONLY": "1", **(extra or {})})
+                                        **(extra or {})})
     del env["AGENTCAD_DAEMON"]
     env = {k: v for k, v in env.items() if v is not None}
     done = subprocess.run([*program, "daemon", action], cwd=folder, env=env, capture_output=True, text=True, timeout=200)

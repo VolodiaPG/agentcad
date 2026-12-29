@@ -316,7 +316,7 @@ priv fn RunRequest.running(run_request: RunRequest, status_only: bool) -> Reply 
 /// `--status`: reads by key without source, records or selection.
 pub fn RunRequest.lookup(mut run_request: RunRequest) -> Reply needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
     let found = (try run_request.look())
-    match found { .Ok(v) => v, .Err(e) => fail if e.kind is .Project | .Unported { e } else { run_request.unavailable("Cannot read saved run evidence: ${e.message}") } }
+    match found { .Ok(v) => v, .Err(e) => fail if e.kind is .Project { e } else { run_request.unavailable("Cannot read saved run evidence: ${e.message}") } }
 }
 
 priv fn RunRequest.look(mut run_request: RunRequest) -> Reply needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
@@ -341,7 +341,7 @@ priv fn RunRequest.look(mut run_request: RunRequest) -> Reply needs { host.C, st
 /// Claims the key for a new execution. The source and request are durable when it returns `Execute`.
 pub fn RunRequest.begin(mut run_request: RunRequest) -> Claim needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
     let found = (try run_request.claim())
-    match found { .Ok(v) => v, .Err(e) => fail if e.kind is .Project | .Unported { e } else { run_request.unavailable("Cannot recover saved run evidence: ${e.message}") } }
+    match found { .Ok(v) => v, .Err(e) => fail if e.kind is .Project { e } else { run_request.unavailable("Cannot recover saved run evidence: ${e.message}") } }
 }
 
 priv fn RunRequest.claim(mut run_request: RunRequest) -> Claim needs { host.C, std.sys.Clock, std.sys.Fs } fails { versioning.Error } {
@@ -629,7 +629,7 @@ priv fn ImportRequest.finish_recovery(import_request: ImportRequest, move payloa
 /// Claims the key for a new execution. The source and request are durable when it returns `Execute`.
 /// Python ends an exception of the operation with `recover`.
 pub fn ImportRequest.begin(mut import_request: ImportRequest) -> Claim needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
-    import_request.claim() catch { e => fail if e.kind is .Project | .Unported { e } else {
+    import_request.claim() catch { e => fail if e.kind is .Project { e } else {
         import_unavailable(
             "Cannot recover import retry evidence: ${e.message}",
             "Restore the retry records; no second import was started.",

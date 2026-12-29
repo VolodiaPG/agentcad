@@ -7,8 +7,6 @@ pub enum Stop {
     Exit(i32),
     /// An actionable project error, printed as the command's response.
     Fault(project.layout.Fault),
-    /// Nothing was printed or changed: run the Python command instead. Only return this before the first side effect.
-    Defer,
 }
 
 pub fn Stop.from_fault(move f: project.layout.Fault) -> Stop { .Fault(f) }

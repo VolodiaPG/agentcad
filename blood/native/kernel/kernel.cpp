@@ -11,6 +11,7 @@
 #include <OSD_ThreadPool.hxx>
 #include <STEPControl_Reader.hxx>
 #include <Standard_Failure.hxx>
+#include <Standard_Version.hxx>
 #include <TopAbs_ShapeEnum.hxx>
 #include <TopExp.hxx>
 #include <TopoDS_Iterator.hxx>
@@ -125,3 +126,7 @@ static Json bounds(const Json& q) {
   return Json::object().set("low", Json::point(v[0], v[1], v[2])).set("high", Json::point(v[3], v[4], v[5]));
 }
 static Register r4("bounds", bounds);
+
+// {} -> {version}: OpenCascade's own
+static Json version(const Json&) { return Json::object().set("version", std::string(OCC_VERSION_COMPLETE)); }
+static Register r6("version", version);

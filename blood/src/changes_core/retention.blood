@@ -70,7 +70,6 @@ pub fn Change.begin(mut this: Change, command: str, label: str, source: [u8], so
             true
         }
         .Err(e) => {
-            if e.kind == versioning.Kind.Unported { fail e }
             this.start_error = .Some(e.message.clone())
             if e.kind is .Value | .Key {
                 fail versioning.Error.project(
@@ -99,13 +98,11 @@ pub fn Change.capture_geometry(change: Change, path: str) needs { host.C, std.sy
 /// `prepare_change`: adds the stable core reference to the payload.
 pub fn Change.prepare(this: Change, mut payload: json.Json, geometry: Option<view str>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
     if this.attempt is .Some(attempt) {
-        let reference = attempt.prepare(payload, geometry) catch { e => fail if e.kind == versioning.Kind.Unported { e } else {
-            versioning.Error.project(
-                "change_retention_failed",
-                "Could not retain core CAD evidence: ${e.message}",
-                "Inspect the retained request and fix the build directory before retrying; this core result was not accepted.",
-            )
-        } }
+        let reference = attempt.prepare(payload, geometry) catch { e => fail versioning.Error.project(
+            "change_retention_failed",
+            "Could not retain core CAD evidence: ${e.message}",
+            "Inspect the retained request and fix the build directory before retrying; this core result was not accepted.",
+        ) }
         let _ = reference.remove("status")
         let _ = reference.remove("diagnostics")
         payload.set("change", reference)

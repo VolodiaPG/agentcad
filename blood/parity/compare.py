@@ -16,8 +16,6 @@ A case file is a Python file in cases/ that defines CASES, a list of dicts:
     python_noise  True if Python prints something else before its JSON (say what in a comment): only the JSON is compared
     native  exit status (`exit`) and answer keys of the native program, where it answers differently from Python on purpose
             (say why in a comment): Python doesn't run
-    hand_over  True to let the native program start Python here, and compare the result of that
-    defer   True if this case is known to go to the Python command
 
 Both programs run in the same absolute folder, one after the other, on fresh copies of the project, so paths are
 equal. Compared are: exit status, standard output (as JSON, floats within `close`, or as text), the files that the
@@ -148,7 +146,7 @@ def main():
     options = parser.parse_args()
     part, parts = map(int, options.part.split("/"))
     sys.path.insert(0, str(HERE))
-    good = bad = deferred = skipped = 0
+    good = bad = skipped = 0
     with tempfile.TemporaryDirectory(prefix="acad-parity-") as temp:
         temp = Path(temp).resolve()
         home = temp / "home"; home.mkdir()
@@ -182,13 +180,7 @@ def main():
                     print(f"skip  {title}: {NO_ANSWER}")
                     continue
                 crash = crash.stderr or "no message"
-                native = dict(case, env={**(case.get("env") or {}), **({} if case.get("hand_over") else {"AGENTCAD_NATIVE_ONLY": "1"})})
-                got, fast, done = execute([str(NATIVE)], native, master, temp / "project", values, home)
-                if got["exit"] == 70 and "not native yet" in done.stderr:
-                    deferred += 1
-                    print(f"{'defer' if case.get('defer') else 'DEFER'} {title}")
-                    bad += not case.get("defer")
-                    continue
+                got, fast, done = execute([str(NATIVE)], case, master, temp / "project", values, home)
                 if case.get("python_fails") and want["exit"] and not want["stdout"]: want = got if isinstance(got["stdout"], dict) else want
                 if case.get("python_noise") and isinstance(want["stdout"], str): want["stdout"] = parsed(want["stdout"][want["stdout"].index('{"'):])
                 found = list(differences(want, got, case.get("close", 1e-9), IGNORED | set(case.get("ignore", ()))))
@@ -198,7 +190,7 @@ def main():
                 if len(found) > 12: print(f"        ... {len(found) - 12} more")
                 if found and want["exit"] and not want["stdout"]: print("        Python stopped with:", crash.strip().splitlines()[-1][:300])
                 if found and done.stderr: print("        stderr:", done.stderr.strip()[-300:])
-    sys.stdout.flush(); print(f"{good} equal, {bad} not, {deferred} handed to Python" + (f", {skipped} without an answer from Python" if skipped else ""))
+    sys.stdout.flush(); print(f"{good} equal, {bad} not" + (f", {skipped} without an answer from Python" if skipped else ""))
     sys.exit(bool(bad))
 
 

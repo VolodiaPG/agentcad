@@ -44,7 +44,7 @@ def flow(program, root):
     urls = {mode: "http://127.0.0.1:%d" % s.server_port for mode, s in servers.items()}
     state = home / ".config" / "agentcad" / "account.json"
     base = {"HOME": str(home), "PATH": os.environ["PATH"], "BROWSER": "true", "PYTHONPATH": str(HERE.parent.parent / "src"),
-            "AGENTCAD_ACCOUNT_URL": urls["ok"], "AGENTCAD_NATIVE_ONLY": "1", "AGENTCAD_PYTHON": sys.executable}
+            "AGENTCAD_ACCOUNT_URL": urls["ok"], "AGENTCAD_PYTHON": sys.executable}
 
     def run(*argv, **env):
         done = subprocess.run([*program, *argv], cwd=work, env={**base, **env}, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)

@@ -34,7 +34,7 @@ def project(temp, name):
 
 
 def start(temp, folder, who, key, *more):
-    env = compare.environment(temp, {"AGENTCAD_NATIVE_ONLY": "1"} if who == "native" else {})
+    env = compare.environment(temp)
     return subprocess.Popen([*PROGRAMS[who], "import", "part.step", "--no-view", "--idempotency-key", key, *more], cwd=folder, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix="acad-retry-") as temp:
     for more in (("k",), ()):
         answers = []
         for who in ("python", "native"):
-            env = compare.environment(temp, {"AGENTCAD_NATIVE_ONLY": "1"} if who == "native" else {})
+            env = compare.environment(temp)
             key = ["--idempotency-key", *more] if more else []
             answers.append(finish(subprocess.Popen([*PROGRAMS[who], "import", "part.step", "--no-view", *key], cwd=folder, env=env,
                                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))

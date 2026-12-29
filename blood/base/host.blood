@@ -6,7 +6,6 @@ pub shareable extern service C {
     fn kernel_call(name: [u8], input: [u8], mut answer: u64, mut size: u64) -> i32 = "ac_kernel_call"
     fn kernel_take(answer: u64, mut out: [u8]) = "ac_kernel_take"
     fn take(answer: u64, mut out: [u8]) = "ac_take"
-    fn exec(@ptr program: [u8], @ptr words: [u8], count: u64) -> i32 = "ac_exec"
     fn lock(@ptr path: [u8], wait: i32) -> i32 = "ac_lock"
     fn unlock(file: i32) = "ac_unlock"
     fn readable(@ptr path: [u8]) -> i32 = "ac_readable"
@@ -85,13 +84,6 @@ pub fn taken(answer: u64, size: u64) -> Vec<u8> needs { C } {
     let out: Vec<u8> = Vec.filled(size, 0)
     C.take(answer, mut out)
     out
-}
-
-/// Replaces this process with `program`. It returns only if that fails, with errno.
-pub fn exec(program: str, args: [str]) -> i32 needs { C } {
-    let words: Vec<u8> = packed([program.clone()])
-    seq.append(mut words, packed(args))
-    C.exec(terminated(program), words, args.len() + 1)
 }
 
 /// An exclusive `flock`. The Python code takes the same locks. `release` ends it, and so does the end of the process.

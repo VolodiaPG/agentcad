@@ -31,7 +31,7 @@ compare() {
   esac
   local status=$?
   printf '== %s: %s\n' "$1" "$([ $status = 0 ] && echo "$out" | tail -1 || echo failed)"
-  [ $status = 0 ] || echo "$out" | grep -vE '^(ok|defer|skip) '
+  [ $status = 0 ] || echo "$out" | grep -vE '^(ok|skip) '
   return $status
 }
 export -f compare

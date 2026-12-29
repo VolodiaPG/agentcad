@@ -6,6 +6,8 @@ version. OpenCascade 8 removed names such as `TopTools_ListOfShape`; this module
 
 It also makes Pillow place the letters of a label itself. If the machine has FriBidi, Pillow leaves that to HarfBuzz,
 which moves some letters by a pixel. The native program always places them as Pillow does without FriBidi.
+
+And it gives the version of the OpenCascade package as the native program does, "8.0.1", without the package's own numbers.
 """
 import importlib.machinery
 import sys
@@ -43,7 +45,12 @@ def place_letters(font):
     font.HAVE_RAQM = False
 
 
-CHANGES = {"OCP.OCP": restore, "PIL._imagingft": place_letters}
+def shorten_version(metadata):
+    full = metadata.version
+    metadata.version = lambda name: ".".join(full(name).split(".")[:3]) if name == "cadquery-ocp" else full(name)
+
+
+CHANGES = {"OCP.OCP": restore, "PIL._imagingft": place_letters, "importlib.metadata": shorten_version}
 
 
 class Finder(importlib.machinery.PathFinder):

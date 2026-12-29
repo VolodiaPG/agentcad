@@ -58,7 +58,7 @@ def main():
         home = temp / "home"; home.mkdir()
         masters = {}
         for case in compare.load(options.file):
-            if not any(k in case["name"] for k in options.k.split(",")) or case.get("defer"): continue
+            if not any(k in case["name"] for k in options.k.split(",")): continue
             setup = case.get("setup")
             if setup not in masters:
                 master = temp / f"master{len(masters)}"; work = temp / "project"
@@ -74,8 +74,7 @@ def main():
                 wanted = made(master, temp / "project")
                 if (temp / "python").exists(): shutil.rmtree(temp / "python")
                 (temp / "project").rename(temp / "python")
-                native = dict(case, env={**(case.get("env") or {}), "AGENTCAD_NATIVE_ONLY": "1"})
-                compare.execute([str(compare.NATIVE)], native, master, temp / "project", values, home)
+                compare.execute([str(compare.NATIVE)], case, master, temp / "project", values, home)
                 found = made(master, temp / "project")
                 for name in sorted(wanted | found):
                     if results.get(name, (False,))[0]: continue

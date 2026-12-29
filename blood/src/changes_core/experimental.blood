@@ -121,10 +121,8 @@ pub fn present(move payload: json.Json) -> json.Json {
 /// Prints a response of a command that takes the flag.
 pub fn emit(mut ctx: project.Ctx, move payload: json.Json, enabled: bool) needs { std.sys.Fs, std.sys.Stdio } { ctx.emit(if enabled { present(payload) } else { payload }) }
 
-/// Ends a command as Python ends an error that leaves it: a project error is printed without a session log line,
-/// and anything unported goes to Python.
+/// Ends a command as Python ends an error that leaves it: the error is printed without a session log line.
 pub fn stop(mut ctx: project.Ctx, move error: versioning.Error, enabled: bool) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
-    if error.kind == versioning.Kind.Unported { return project.Stop.Defer }
     let command = ctx.command.clone()
     let payload = if error.reason == "promotion_refused" && error.data.is_some() { changes_core.promotion.refused_payload(command, error) } else if error.kind == versioning.Kind.Project {
         project.layout.Fault.new(error.reason, error.message.clone(), error.suggestion.clone()).payload(command)

@@ -9,7 +9,6 @@ priv fn fail_(mut ctx: project.Ctx, move message: str) -> project.Stop needs { s
 priv fn stop(mut ctx: project.Ctx, move error: versioning.Error, comment: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
     match error.kind {
         .Key => fail_(mut ctx, "Comment '${comment}' not found")
-        .Unported => project.Stop.Defer
         .Project => project.Stop.from_fault(project.layout.Fault.new(error.reason, error.message, error.suggestion))
         _ => fail_(mut ctx, error.message)
     }

@@ -203,8 +203,6 @@ class World:
         program = program or self.program
         words = PYTHON_CLI if program == "python" else [NATIVE]
         env = {**self.env, **(extra or {})}
-        if program == "native":
-            env["AGENTCAD_NATIVE_ONLY"] = "1"
         done = subprocess.run([*words, *argv], cwd=self.root, env=env, capture_output=True, text=True, timeout=120)
         try:
             out = json.loads(done.stdout)

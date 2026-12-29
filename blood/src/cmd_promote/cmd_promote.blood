@@ -197,7 +197,6 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
             if refused { fail .Exit(1) } else {}
         }
         .Err(e) => {
-            if e.kind == versioning.Kind.Unported { fail project.Stop.Defer }
             let out = if e.kind == versioning.Kind.Project && !e.reason.is_empty() {
                 let out = if e.reason == "promotion_refused" { changes_core.promotion.refused_payload("promote", e) } else {
                     project.layout.Fault.new(e.reason, e.message.clone(), e.suggestion.clone()).payload("promote")

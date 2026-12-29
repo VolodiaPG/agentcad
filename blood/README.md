@@ -2,7 +2,7 @@
 
 This folder holds a rewrite of agentcad in [Blood](https://github.com/anomalyco/blood), a compiled language. It builds a program for Macs with Apple silicon and for x86_64 Linux. The rewrite is experimental and is not part of the Python package. Blood itself is a very early release, so a new version of it can need changes here.
 
-The native program answers the commands that are ported. It starts the Python package for every other command, so `build/bin/agentcad` always accepts the full command line.
+The native program answers every command and every tool of the MCP server itself. It starts Python only to run a CAD script, because such a script is a Python program. Only `run` and the daemon, which keeps CadQuery loaded between runs, need this. If the program does not find the Python that has CadQuery and agentcad installed, set `AGENTCAD_PYTHON` to it. Everything else works on a machine without Python.
 
 | Folder | Contents |
 |---|---|
@@ -76,17 +76,38 @@ The comparisons set both. `parity/images.py` makes sure that the software images
 
 Reading a STEP file is often the slowest step of a command. So the program keeps each shape that it read in `~/.cache/agentcad/step`, and later commands load it from there in a few milliseconds. The name of a cache file is the SHA-256 of the STEP file's content, so a changed STEP file is always read again. You can delete the folder at any time.
 
-A shape is kept only if it loads exactly as it was, to the last digit. Shapes with offset surfaces can't be kept, so the program reads their STEP files each time. The cache has at most about 512 MB or 4,096 files, and the oldest files go first. Assemblies that are read with their part names and colors don't use it, and neither do the commands that Python answers.
+A shape is kept only if it loads exactly as it was, to the last digit. Shapes with offset surfaces can't be kept, so the program reads their STEP files each time. The cache has at most about 512 MB or 4,096 files, and the oldest files go first. Assemblies that are read with their part names and colors don't use it.
 
 `parity/step_cache.py` makes sure that the answers, pictures and meshes are the same with and without the cache.
 
-## Port a command
+## Differences from the Python package
 
-1. Read the Python source of the command and of every function that it calls. Never guess a file name, a key or a constant.
-2. Add a folder `src/cmd_NAME` with `pub fn run(mut ctx: project.Ctx, args: cmdline.Args)`. Put code that several commands need in a folder of its own.
-3. Write cases in `parity/cases/NAME.py` that cover each option, each error and each kind of project. Add projects to `parity/projects.py`.
-4. Add the command to `run_command` in `src/agentcad/main.blood`. Build, and compare it: `python parity/compare.py parity/cases/NAME.py --time`.
-5. Fail with `project.Stop.Defer` for a part that is not ported. Do it before the command prints or writes anything. Mark the case with `"defer": True`.
+The comparisons keep the answers equal to Python's. The native program differs on purpose in these points:
+
+| Topic | The native program |
+|---|---|
+| `geometry_manifest.json` | It notes the version of its own OpenCascade, such as "8.0.1", because the numbers of faces and edges come from there. It accepts a file that Python wrote with the same version, but Python refuses one that this program wrote |
+| `import` | A wrong option or a missing argument ends with status 2, as in all other commands |
+| Numbers on the command line | They have to be finite, fit in 64 bits, and be written with ASCII digits |
+| Files with text | Guides and requirements have to be UTF-8, whatever the locale is |
+| `--help` | The text is always 80 columns wide. Every subcommand shows it, even in a project whose configuration is broken |
+| `run` with a retry key | The key stays unused if the folder has no project |
+| `promote` | If a project has no accepted version, the answer says "This project has no accepted version." |
+| Uploads of `feedback` | Every status from 200 to 299 counts as sent, and redirects are not followed. The error gives the status without the service's own reason |
+| Labels in images | Letters are placed as Pillow does without HarfBuzz |
+| Image viewer of the MCP server | It also shows an `inspect` image that belongs to no single entity. Python's viewer fails there |
+
+If a case of a comparison shows such a difference, it has a `native` key with the answer that the native program has to give.
+
+## Follow a change of the Python package
+
+`src/agentcad` in the folder above is the Python package that other people develop. After a merge from there, bring each change of behavior to this folder:
+
+1. Run the scripts in `tools` again. They write the texts and options that changed to `data`.
+2. Read the Python source of the change and of every function that it calls. Never guess a file name, a key or a constant.
+3. For a new command, add a folder `src/cmd_NAME` with `pub fn run(mut ctx: project.Ctx, args: cmdline.Args)`, and add the command to `run_command` in `src/agentcad/main.blood`. Put code that several commands need in a folder of its own.
+4. Write cases in `parity/cases/NAME.py` that cover each option, each error and each kind of project. Add projects to `parity/projects.py`.
+5. Build, and compare: `python parity/compare.py parity/cases/NAME.py --time`.
 
 A case may list keys in `ignore`, and needs a comment that says why the values differ. A case that passes for the wrong reason is worse than one that fails, so make sure that each setup really makes the state that its name says.
 

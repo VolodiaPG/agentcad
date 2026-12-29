@@ -17,7 +17,7 @@ pub fn Fail.from_string(move m: str) -> Fail { .Raise(m) }
 
 pub fn Fail.from_error(move e: versioning.Error) -> Fail {
     match e.kind {
-        .Project | .Unported => .Error(e)
+        .Project => .Error(e)
         .Os => .Raise("OSError: ${e.message}")
         .Key => .Raise("KeyError: ${e.message}")
         _ => .Raise("ValueError: ${e.message}")
@@ -80,7 +80,6 @@ priv fn refuse(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, move failur
 }
 
 priv fn fault(mut ctx: project.Ctx, call: cmd_run.reply.Invocation, move error: versioning.Error, move change: Option<changes_core.retention.Change>) -> project.Stop needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
-    if error.kind == versioning.Kind.Unported { return project.Stop.Defer }
     if call.repair is .Some(request) { return unrepaired(mut ctx, request, error, change) }
     if error.kind != versioning.Kind.Project { return changes_core.experimental.stop(mut ctx, error, call.experimental) }
     refuse(mut ctx, call, project.layout.Fault.new(error.reason, error.message, error.suggestion), change)
