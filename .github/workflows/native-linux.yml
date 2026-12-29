@@ -115,7 +115,9 @@ jobs:
 
       - name: Use the package in a new project
         run: |
-          sudo apt-get update && sudo apt-get install --no-install-recommends -y xvfb xauth
+          sudo apt-get update && sudo apt-get install --no-install-recommends -y xvfb
+          Xvfb :99 -screen 0 1280x1024x24 -noreset & # xvfb-run would mix the progress lines into the answers
+          export DISPLAY=:99 AGENTCAD_NO_BROWSER=1
           # A program from Nix can't use the OpenGL driver of Ubuntu.
           mesa=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#mesa)
           package=$PWD/result
@@ -127,11 +129,10 @@ jobs:
           PY
           try() {
             echo "agentcad $*"
-            env LD_LIBRARY_PATH="$mesa/lib" LIBGL_DRIVERS_PATH="$mesa/lib/dri" __GLX_VENDOR_LIBRARY_NAME=mesa \
-              xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" "$package/bin/agentcad" "$@" > answer.json || { cat answer.json; return 1; }
+            LD_LIBRARY_PATH="$mesa/lib" LIBGL_DRIVERS_PATH="$mesa/lib/dri" __GLX_VENDOR_LIBRARY_NAME=mesa \
+              "$package/bin/agentcad" "$@" > answer.json || { cat answer.json; return 1; }
             jq -e '.status == "success"' answer.json || { cat answer.json; return 1; }
           }
-          export AGENTCAD_NO_BROWSER=1
           try init --runtime build123d
           try run box.py --label first
           try render v1_first/output.step --view iso
