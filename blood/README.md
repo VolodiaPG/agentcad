@@ -15,7 +15,7 @@ The native program answers the commands that are ported. It starts the Python pa
 | `src/probes` | A program that calls library functions directly, for the comparison |
 | `native/kernel` | The geometry library: OpenCascade behind one JSON call, written in C++ |
 | `native/*.c` | System calls that Blood's library does not have |
-| `data` | The texts that the programs contain. `embed.sh` turns them into Blood source files in `texts` |
+| `data` | The texts that the programs contain. `embed.sh` turns them into Blood source files in `texts`. The viewer's `viewer.html`, `page.html` and `favicon.svg` are originals: edit them here, and the Python package reads them too. The scripts in `tools` write most other texts from the Python package |
 | `parity` | The comparison with the Python CLI |
 | `tools` | Scripts that extract texts and options from the Python package |
 

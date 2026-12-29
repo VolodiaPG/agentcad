@@ -1,0 +1,4 @@
+# setup.py copies these pages into the wheel.
+include blood/data/viewer.render.texts/viewer.html
+include blood/data/viewer.texts/favicon.svg
+include blood/data/viewer.texts/page.html

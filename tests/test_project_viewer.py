@@ -329,3 +329,10 @@ def test_new_cli_stops_running_protocol_three_viewer_and_reopens(service, tmp_pa
         if child.poll() is None:
             child.kill()
         child.wait(timeout=5)
+
+
+def test_live_page_has_the_icon_of_the_favicon_file():
+    """The page contains the icon as text, so a change of favicon.svg needs a change of the page."""
+    from agentcad.project_viewer_page import FAVICON_DATA_URI, PAGE
+
+    assert f'href="{FAVICON_DATA_URI}"' in PAGE

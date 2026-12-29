@@ -33,7 +33,7 @@ The work is structured into **four independently shippable, net-beneficial PRs**
 
 ### Why agents trigger partial viewers today
 
-All 3D previews share `_HTML_UNIFIED` in `src/agentcad/commands/view.py`, so every opened tab looks like the same product. In practice, **six call sites** pass different subsets of inputs, and **five normal paths** bypass the live HTTP service or fail its comment gate:
+All 3D previews share the template `blood/data/viewer.render.texts/viewer.html`, so every opened tab looks like the same product. In practice, **six call sites** pass different subsets of inputs, and **five normal paths** bypass the live HTTP service or fail its comment gate:
 
 | Entry point | Served via live HTTP? | Comments enabled? | A/B compare | Parts / groups | Agent view PNGs | Checks / validation | Agent config |
 |---|---|---|---|---|---|---|---|
