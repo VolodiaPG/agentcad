@@ -4,36 +4,40 @@ namespace cmd_viewer.view
 pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
     let file = (args.str("file") ?? "").to_owned()
     let file_b = args.str("file_b").cloned()
-    // Retained revisions and the change workflow are experimental and stay in Python.
-    if args.flag("experimental_changes") || (file.starts_with("r_") && !files.exists(file)) { fail project.Stop.Defer }
+    ctx.opted_in = args.flag("experimental_changes")
+    let retained = file.starts_with("r_") && !files.exists(file)
+    if retained && !ctx.opted_in { fail changes_core.experimental.stop(mut ctx, changes_core.experimental.required(changes_core.experimental.DEFAULT_REQUIRED), false) }
     if ctx.layout.configured() { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
+    ctx.layout.preflight() catch { e => fail project.Stop.from_fault(e) }
     let overlay = args.flag("overlay")
     let with_validation = args.flag("with_validation")
     let spec_file = args.str("spec_file").cloned()
-    let built = viewer.config.build(cmd_viewer.flags(args))
-    // A new project's manifest and agent guide are written by `init`, which is not this program's to do.
-    let bootstrap = !files.exists(ctx.layout.manifest_path()) && !ctx.layout.configured()
-    if (bootstrap && built.is_ok() && resolves(file) && (if file_b is .Some(f) { resolves(f) } else { true })) { fail project.Stop.Defer }
-    ctx.layout.preflight() catch { e => fail project.Stop.from_fault(e) }
-    let viewer_config: Option<json.Json> = match move built { .Ok(c) => c, .Err(e) => fail cmd_viewer.refuse(mut ctx, "view", e, []) }
-    if with_validation && file_b.is_some() {
-        fail cmd_viewer.refuse(mut ctx, "view", "--validation accepts one STEP/BREP file; omit the second file.", [])
-    }
-    let review: Option<json.Json> = match cmd_viewer.models.review(file, args.flag("with_measure"), seq.as_view(spec_file), with_validation) {
-        .Ok(r) => r
-        .Err(e) => fail cmd_viewer.refuse(mut ctx, "view", e, [])
-    }
+    let viewer_config: Option<json.Json> = match viewer.config.build(cmd_viewer.flags(args)) { .Ok(c) => c, .Err(e) => fail refuse(mut ctx, e) }
     let selected = cmd_viewer.selected_entities(viewer_config)
     let home = viewer.live.Home.for_layout(ctx.layout) catch { e => fail project.Stop.from_fault(e) }
+    let pin: Option<Pin> = .None
+    if retained {
+        if file_b.is_some() || (spec_file ?? "") != "" || overlay { fail refuse(mut ctx, "Open a retained revision alone; its requirements are already pinned.") }
+        if !args.flag("with_measure") && !with_validation { return pinned(mut ctx, home, file, viewer_config, selected, args.flag("open_browser"))? }
+        // A measured or validated revision is drawn again from the geometry that it was built from.
+        let (path, found) = match retained_geometry(ctx.layout.build_root, file) { .Ok(v) => v, .Err(e) => fail refuse(mut ctx, e) }
+        file = path
+        pin = .Some(found)
+    }
+    if with_validation && file_b.is_some() { fail refuse(mut ctx, "--validation accepts one STEP/BREP file; omit the second file.") }
+    let review: Option<json.Json> = match cmd_viewer.models.review(file, args.flag("with_measure"), seq.as_view(spec_file), with_validation) {
+        .Ok(r) => r
+        .Err(e) => fail refuse(mut ctx, e)
+    }
     match file_b {
         .None => {
-            if overlay { fail cmd_viewer.refuse(mut ctx, "view", "--overlay requires two files", []) }
+            if overlay { fail refuse(mut ctx, "--overlay requires two files") }
             viewer.canonical.validate_project_for_view(ctx.layout) catch { e => fail project.Stop.from_fault(e) }
             let glb = match (cmd_viewer.models.resolve(ctx.layout, file, false, .None) catch { e => fail project.Stop.from_fault(e) }) {
                 .Ok(model) => model.glb
-                .Err(e) => fail cmd_viewer.refuse(mut ctx, "view", e, [])
+                .Err(e) => fail refuse(mut ctx, e)
             }
-            single(mut ctx, args, home, file, glb, viewer_config, selected, review)?
+            single(mut ctx, args, home, file, glb, viewer_config, selected, review, pin)?
         }
         .Some(other) => {
             viewer.canonical.validate_project_for_view(ctx.layout) catch { e => fail project.Stop.from_fault(e) }
@@ -42,28 +46,97 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
     }
 }
 
-priv fn resolves(file: str) -> bool needs { std.sys.Fs } {
-    let path = paths.resolve(file)
-    files.exists(path)
-        && seq.any([".glb", ".step", ".stp", ".brep"], { s => s == viewer.util.suffix(path).lower() })
+priv fn refuse(mut ctx: project.Ctx, move message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } { cmd_viewer.refuse(mut ctx, "view", message, []) }
+
+/// A retained revision whose page is drawn for this call.
+priv struct Pin {
+    revision: str,
+    /// Null: its checks have not finished.
+    receipt: json.Json,
+    receipt_path: json.Json,
+    policy: json.Json,
+}
+
+const NO_GEOMETRY: str = "This revision has no renderable geometry. Inspect its retained source and diagnostics; no older model was substituted."
+
+priv fn retained_geometry(root: str, revision: str) -> Result<(str, Pin), str> needs { std.sys.Fs } {
+    let store = changes_core.store.ChangeStore.new(root)
+    let saved = match (try store.read(revision)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    let checked = match (try store.read_checks(revision)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
+    for input in saved.at("candidate").at("inputs").items() {
+        if text.is(input.str_at("role"), "geometry") {
+            let pin = Pin {
+                revision: text.copy(revision),
+                receipt: checked.at("receipt").to_owned(),
+                receipt_path: checked.at("receipt_path").to_owned(),
+                policy: saved.at("policy").to_owned(),
+            }
+            return .Ok((paths.join(store.root, input.str_at("path") ?? ""), pin))
+        }
+    }
+    .Err(NO_GEOMETRY)
+}
+
+/// Opens the published page of a retained revision, with its checks.
+priv fn pinned(mut ctx: project.Ctx, home: viewer.live.Home, revision: str, viewer_config: Option<json.Json>, selected: [str], open: bool) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let answer = match pinned_answer(ctx.layout, home, revision, viewer_config, selected, open) { .Ok(v) => v, .Err(e) => fail refuse(mut ctx, e) }
+    ctx.emit(answer)
+}
+
+priv fn pinned_answer(layout: project.layout.Layout, home: viewer.live.Home, revision: str, viewer_config: Option<json.Json>, selected: [str], open: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let store = changes_core.store.ChangeStore.new(layout.build_root)
+    let .Some(item) = change_geometry.prepare(home, store.root, revision, true)? else { return .Err(NO_GEOMETRY) }
+    change_geometry.set_revision_config(home, store.root, revision, seq.as_view(viewer_config))?
+    let project_viewer = change_geometry.reference(home, store.root, revision, open, true)?
+    let html = paths.join(store.root, item.str_at("html") ?? "")
+    let snapshot_url = viewer.util.as_uri(html)
+    let receipt_path = match (try store.read_checks(revision)) { .Ok(v) => v.at("receipt_path").to_owned(), .Err(e) => return .Err(e.message) }
+    let out = json.obj([
+        ("command", .Str("view")),
+        ("status", .Str("success")),
+        ("mode", .Str("checks")),
+        ("url", project_viewer.get("url").cloned() ?? .Str(snapshot_url.clone())),
+        ("snapshot_url", .Str(snapshot_url)),
+        ("snapshot", .Str(html.clone())),
+        ("model", .Str(paths.join(paths.parent(html) ?? "/", "output.glb"))),
+        ("viewer_capabilities", viewer.canonical.viewer_capabilities(project_viewer, false, false, false, true)),
+        ("project_viewer", project_viewer),
+        ("context", viewer.canonical.viewer_handoff_context(layout, .Null, .Some(revision), item.at("label").to_owned(), .None, selected)),
+        ("revision_id", .Str(text.copy(revision))),
+        ("receipt", receipt_path),
+        ("review", .Bool(true)),
+        ("current_advanced", .Bool(false)),
+    ])
+    if viewer_config is .Some(c) { out.set("viewer_config", c.clone()) }
+    .Ok(out)
 }
 
 /// An unexpected failure to write a page, which in Python is a traceback.
-priv fn failed(mut ctx: project.Ctx, move message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } { cmd_viewer.refuse(mut ctx, "view", message, []) }
+priv fn failed(mut ctx: project.Ctx, move message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } { refuse(mut ctx, message) }
 
-priv fn single(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home, file: str, move glb: str, move viewer_config: Option<json.Json>, selected: [str], move review: Option<json.Json>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
-    let recorded = viewer.canonical.resolve_recorded_version_assets(ctx.layout, file)
+priv fn single(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home, file: str, move glb: str, move viewer_config: Option<json.Json>, selected: [str], move review: Option<json.Json>, pin: Option<Pin>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let initialized = cmd_viewer.ensure_project(ctx.layout) catch { e => fail changes_core.experimental.stop(mut ctx, e, false) }
+    let recorded = if pin.is_some() { Option<viewer.canonical.Recorded>.None } else { viewer.canonical.resolve_recorded_version_assets(ctx.layout, file) }
+    let revision: Option<str> = if pin is .Some(p) { .Some(p.revision.clone()) } else { .None }
+    if pin is .Some(p) {
+        let shown = review ?? json.obj([])
+        shown.set("change_receipt", p.receipt.clone())
+        shown.set("check_policy", p.policy.clone())
+        review = .Some(shown)
+    }
     let source = ctx.layout.response_path(viewer.util.pure(file))
-    let label = if ((if recorded is .Some(r) { Option<json.Json>.Some(r.label.clone()) } else { Option<json.Json>.None })) is .Some(l) && l.truthy() { l } else { json.Json.Str(viewer.util.file_name(glb)) }
+    let label = if revision is .Some(r) { json.Json.Str(r.clone()) } else if ((if recorded is .Some(r) { Option<json.Json>.Some(r.label.clone()) } else { Option<json.Json>.None })) is .Some(l) && l.truthy() { l } else { json.Json.Str(viewer.util.file_name(glb)) }
     let shown = viewer.util.str_of(label)
     let view_id = viewer.live.make_view_id()
     let version = if recorded is .Some(r) { r.version.clone() } else { json.Json.Null }
     let context = viewer.canonical.build_viewer_context(home, viewer.canonical.Context {
         root: .Some(ctx.layout.build_root.clone()),
         label: .Some(label.clone()),
-        kind: if recorded.is_some() { "version" } else { "view" },
+        kind: if revision.is_some() { "revision" } else if recorded.is_some() { "version" } else { "view" },
         version: if version.is_null() { .None } else { .Some(version.clone()) },
-        view_id: .Some(view_id.clone()),
+        revision_id: revision.clone(),
+        receipt_sha256: if pin is .Some(p) { p.receipt.str_at("content_sha256").cloned() } else { .None },
+        view_id: if revision.is_some() { .None } else { .Some(view_id.clone()) },
         source: .Some(source.clone()),
         ensure_live_url: true,
         ..viewer.canonical.Context.empty(),
@@ -86,7 +159,7 @@ priv fn single(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home,
         ..viewer.render.Page.empty(),
     }
     if viewer.render.render_unified(html, page) is .Err(e) { fail failed(mut ctx, e) }
-    let metadata = json.obj([("version", version.clone()), ("revision_id", json.Json.Null), ("source", .Str(source.clone()))])
+    let metadata = json.obj([("version", version.clone()), ("revision_id", json.of(revision)), ("source", .Str(source.clone()))])
     if viewer_config is .Some(c) { metadata.set("viewer_config", c.clone()) }
     let open = args.flag("open_browser")
     let project_viewer = viewer.live.handoff_view(home, ctx.layout.build_root, html, shown, "view", .Some(view_id), metadata, open, false)
@@ -100,7 +173,7 @@ priv fn single(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home,
         single_has(recorded, { r => r.preview_png.is_some() }),
         review.is_some(),
     )
-    let handoff = viewer.canonical.viewer_handoff_context(ctx.layout, version, .None, label, .Some(source), selected)
+    let handoff = viewer.canonical.viewer_handoff_context(ctx.layout, version, seq.as_view(revision), label, .Some(source), selected)
     let response = json.obj([
         ("command", .Str("view")),
         ("status", .Str("success")),
@@ -113,9 +186,16 @@ priv fn single(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home,
         ("context", handoff),
     ])
     if viewer_config is .Some(c) { response.set("viewer_config", c) }
+    if initialized { response.set("project_initialized", .Bool(true)) }
     if review is .Some(review) {
         response.set("mode", .Str(if args.flag("with_validation") { "validation" } else { "spec" }))
         response.set("review", .Bool(true))
+        if pin is .Some(p) {
+            response.set("mode", .Str("checks"))
+            response.set("revision_id", .Str(p.revision.clone()))
+            response.set("receipt", p.receipt_path.clone())
+            response.set("current_advanced", .Bool(false))
+        }
         if args.flag("with_validation") {
             let report = review.at("validation").to_owned()
             let valid = report.at("is_valid").to_owned()
@@ -137,7 +217,7 @@ priv fn diff(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home, f
     for name in [file.clone(), file_b.clone()] {
         match (cmd_viewer.models.resolve(ctx.layout, name, true, .None) catch { e => fail project.Stop.from_fault(e) }) {
             .Ok(model) => found.push(model)
-            .Err(e) => fail cmd_viewer.refuse(mut ctx, "view", e, [])
+            .Err(e) => fail refuse(mut ctx, e)
         }
     }
     recorder.finish(loading, "success", "")
@@ -165,6 +245,7 @@ priv fn diff(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home, f
             "difference_artifact_export",
         ] { recorder.skip(name, "Loaded inputs did not include B-rep shapes.") }
     }
+    let initialized = cmd_viewer.ensure_project(ctx.layout) catch { e => fail changes_core.experimental.stop(mut ctx, e, false) }
     let recorded_a = viewer.canonical.resolve_recorded_version_assets(ctx.layout, file)
     let recorded_b = viewer.canonical.resolve_recorded_version_assets(ctx.layout, file_b)
     let (default_a, default_b) = viewer.render.diff_display_labels(glb_a, glb_b)
@@ -246,6 +327,7 @@ priv fn diff(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home, f
         ("comparison_phases", recorder.entries.clone()),
     ])
     if viewer_config is .Some(c) { response.set("viewer_config", c) }
+    if initialized { response.set("project_initialized", .Bool(true)) }
     if review.is_some() { response.set("review", .Bool(true)) }
     if images is .Some(i) {
         response.set("png", .Str(i.side.clone()))

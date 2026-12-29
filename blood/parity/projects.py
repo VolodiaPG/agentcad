@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -180,18 +181,21 @@ CONFIGURED_SECRET = "5" * 64
 CONFIGURED_PORTS = []
 
 
-def viewer_parts_configured(folder):
-    (folder / "agentcad.toml").write_text('build_dir = "out"\n')
-    viewer_parts_in(folder)
-    # A configured build root holds its own service state. A saved port and secret make both programs use one service.
+def saved_service(folder):
+    """A configured build root holds its own service state. A saved port and secret make both programs use one service."""
     state = folder / "out" / ".agentcad" / "viewer"
     state.mkdir(parents=True, exist_ok=True)
-    import socket
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     (state / "config.json").write_text(json.dumps({"port": port, "secret": CONFIGURED_SECRET}))
     CONFIGURED_PORTS.append(port)
+
+
+def viewer_parts_configured(folder):
+    (folder / "agentcad.toml").write_text('build_dir = "out"\n')
+    viewer_parts_in(folder)
+    saved_service(folder)
     return {}
 
 
@@ -235,6 +239,12 @@ def retained(folder):
     values["failed"] = run("failed", script="bad.py")
     values["again"] = run("again", "--stage", "--params", "width=60")
     (folder / "below").mkdir()
+    return values
+
+
+def plain_stage_served(folder):
+    values = plain_stage_configured(folder)
+    saved_service(folder)
     return values
 
 
@@ -528,15 +538,7 @@ def diff_versions(folder):
 def diff_versions_configured(folder):
     (folder / "agentcad.toml").write_text('build_dir = "out"\n')
     diff_versions_in(folder)
-    # A saved port and secret make both programs use one service, as in viewer_parts_configured.
-    state = folder / "out" / ".agentcad" / "viewer"
-    state.mkdir(parents=True, exist_ok=True)
-    import socket
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    (state / "config.json").write_text(json.dumps({"port": port, "secret": CONFIGURED_SECRET}))
-    CONFIGURED_PORTS.append(port)
+    saved_service(folder)
     return {}
 
 

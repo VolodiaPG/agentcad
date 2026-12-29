@@ -21,7 +21,7 @@ from pathlib import Path
 
 import projects
 
-from projects import broken, empty, viewer_damaged_parts, viewer_parts, viewer_parts_configured
+from projects import broken, empty, fresh, plain_stage_served, retained, shapes, viewer_damaged_parts, viewer_parts, viewer_parts_configured
 
 STATE = tempfile.mkdtemp(prefix="acad-viewer-state-")
 ENV = {"AGENTCAD_VIEWER_HOME": STATE, "BROWSER": "true"}
@@ -65,7 +65,12 @@ if not getattr(harness.execute, "normalizes", False):
     def execute(program, case, *rest):
         if case.get("normalize"):
             stop_configured()
+        if case.get("record"):
+            for path in Path(STATE).glob("project-*.json"):
+                path.unlink()
         result, seconds, done = plain(program, case, *rest)
+        if case.get("record"):
+            result["records"] = [json.loads(p.read_text()) for p in Path(STATE).glob("project-*.json")]
         return (normalize(result) if case.get("normalize") else result), seconds, done
 
     execute.normalizes = True
@@ -74,6 +79,23 @@ if not getattr(harness.execute, "normalizes", False):
 
 def case(name, setup, *argv, **more):
     return {"name": name, "setup": setup, "argv": list(argv), "env": ENV, "normalize": True, **more}
+
+
+X = "--experimental-changes"
+UNKNOWN = "r_" + "0" * 32
+
+
+def bare(folder):
+    """Two models in a folder without a project."""
+    with tempfile.TemporaryDirectory() as other:
+        shapes(Path(other))
+        shutil.copy(Path(other) / "loose.step", folder / "ball.step")
+        shutil.copy(Path(other) / "parts" / "my plate.stp", folder / "plate.stp")
+
+
+def retained_case(name, *argv, setup=retained, **more):
+    """A case about retained changes. The project's viewer record starts empty and is compared too."""
+    return case(name, setup, *argv, record=True, **more)
 
 
 P = viewer_parts
@@ -158,8 +180,57 @@ CASES = [
     case("help-view", empty, "view", "--help"),
     case("help-viewer", empty, "viewer", "--help"),
     case("help-parts-view", empty, "parts", "view", "--help"),
-    case("defer-revision", P, "view", "r_0123456789abcdef0123456789abcdef", defer=True),
-    case("defer-experimental", P, "viewer", "status", "--experimental-changes", defer=True),
-    # Python refuses this without the experimental flag, which is Python's to word.
-    case("defer-status-revision", P, "viewer", "status", "--revision", "x", defer=True),
+
+    retained_case("pin-no-flag", "view", "{first}"),
+    retained_case("pin-first", "view", "{first}", X, "--no-open"),
+    retained_case("pin-staged", "view", "{staged}", X, "--no-open"),
+    retained_case("pin-wrong", "view", "{wrong}", X, "--no-open"),
+    retained_case("pin-deferred", "view", "{deferred}", X, "--no-open"),
+    retained_case("pin-again", "view", "{again}", X),
+    retained_case("pin-failed", "view", "{failed}", X),
+    retained_case("pin-unknown", "view", UNKNOWN, X),
+    retained_case("pin-bad", "view", "r_zz", X),
+    retained_case("pin-two", "view", "{first}", "{staged}", X),
+    retained_case("pin-spec", "view", "{first}", "--spec", "spec.json", X),
+    retained_case("pin-overlay", "view", "{first}", "--overlay", X),
+    retained_case("pin-config", "view", "{first}", X, "--no-open", "--mode", "spec", "--camera", "top", "--entity-id", "face:2"),
+    retained_case("pin-config-cleared", "view", "{first}", X, "--no-open", before=[["view", "{first}", X, "--no-open", "--mode", "spec"]]),
+    retained_case("pin-measure-failed", "view", "{failed}", X, "--measure"),
+    retained_case("pin-below", "view", "{first}", X, "--no-open", cwd="below"),
+    retained_case("pin-configured", "view", "{staged}", X, "--no-open", setup=plain_stage_served),
+    retained_case("flag-file", "view", "loose.glb", X, "--no-open", setup=P),
+    retained_case("flag-missing", "view", "nothing.glb", X, setup=P),
+    retained_case("flag-bad-config", "view", "loose.glb", X, "--section", "q", setup=P),
+    retained_case("flag-bad-manifest", "view", "x.glb", X, setup=broken),
+
+    retained_case("working-status-no-viewer", "viewer", "status", X, setup=empty),
+    retained_case("working-status-new", "viewer", "status", X, ignore=["instance"]),
+    retained_case("working-status-flag", "viewer", "status", "--revision", "x"),
+    retained_case("working-status-first", "viewer", "status", "--revision", "{first}", X, ignore=["instance"]),
+    retained_case("working-status-pinned", "viewer", "status", "--revision", "{first}", X, ignore=["instance"], before=[["view", "{first}", X, "--no-open"]]),
+    retained_case("working-status-wrong", "viewer", "status", "--revision", "{wrong}", X, ignore=["instance"], before=[["viewer", "open", X]]),
+    retained_case("working-status-failed", "viewer", "status", "--revision", "{failed}", X, ignore=["instance"]),
+    retained_case("working-status-staged", "viewer", "status", "--revision", "{staged}", X, ignore=["instance"]),
+    retained_case("working-status-deferred", "viewer", "status", "--revision", "{deferred}", X, ignore=["instance"]),
+    retained_case("working-status-unknown", "viewer", "status", "--revision", UNKNOWN, X, ignore=["instance"]),
+    retained_case("working-status-bad", "viewer", "status", "--revision", "x", X, ignore=["instance"]),
+    retained_case("working-status-after", "viewer", "status", X, ignore=["instance"], before=[["view", "{first}", X, "--no-open"], ["view", "{staged}", X, "--no-open"]]),
+    retained_case("working-status-damaged", "viewer", "status", X, ignore=["instance"], before=[["viewer", "open", X]], setup=retained),
+    # Python's text is "'NoneType' object is not subscriptable".
+    retained_case("working-status-unaccepted", "viewer", "status", X, ignore=["instance", "message"], setup=fresh),
+    retained_case("working-open-revision", "viewer", "open", "--revision", "{first}", X),
+    retained_case("working-open-flag", "viewer", "open"),
+    retained_case("working-configure-flag", "viewer", "configure", "--mode", "parts"),
+    retained_case("working-open", "viewer", "open", X, ignore=["opened", "reused"]),
+    retained_case("working-configure", "viewer", "configure", "--mode", "spec", "--no-open", X),
+    retained_case("working-configure-reset", "viewer", "configure", "--reset-config", "--no-open", X),
+    retained_case("working-open-empty", "viewer", "open", X, setup=fresh),
+    retained_case("working-status-config", "viewer", "status", "--mode", "parts", X),
+
+    # A folder without a project becomes one.
+    case("new-view", bare, "view", "plate.stp", "--no-open"),
+    case("new-view-overlay", bare, "view", "plate.stp", "--no-open", "--overlay"),
+    case("new-view-flag", bare, "view", "plate.stp", "--no-open", X),
+    # Python's `viewer` stops the service, which other cases need: these come last.
+    retained_case("working-stop", "viewer", "stop", X),
 ]

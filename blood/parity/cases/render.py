@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import sys
 
@@ -21,6 +22,13 @@ def defective(folder):
     """An open box and a loose face."""
     fresh(folder)
     subprocess.run([sys.executable, "-c", OPEN], cwd=folder, check=True, capture_output=True)
+
+
+
+def accented(folder):
+    values = placed(folder)
+    shutil.copy(folder / "outside part.step", folder / "pièce ß·1.step")
+    return values
 
 
 CASES = [
@@ -67,8 +75,14 @@ CASES = [
     case("configured-missing", "nope.step", "--view", "iso", setup=placed),
     case("from-below", "../v1_first/output.step", "--view", "iso", cwd="below"),
     case("help", "--help", setup=empty),
-    case("big", STEP, "--view", "iso", "--size", "9000x10", defer=True),
-    case("big-msaa", STEP, "--view", "iso", "--size", "4000x4000", "--msaa", "2", defer=True),
+    case("focus-underscore", STEP, "--view", "4_5:3_0", "--focus", "1_0,0,0"),
+    # Python also takes the digits of other scripts.
+    case("focus-other-digits", STEP, "--view", "iso", "--focus", "１,0,0", native={"exit": 1, "status": "error"}),
+    case("bad-view-other", STEP, "--view", "vue é"),
+    case("section-bad-other", STEP, "--view", "iso", "--section", "é=1"),
+    case("configured-accents", "pièce ß·1.step", "--view", "iso", setup=accented),
+    case("big", STEP, "--view", "iso", "--size", "9000x10"),
+    case("big-msaa", STEP, "--view", "iso", "--size", "4000x4000", "--msaa", "2"),
     case("highlight", STEP, "--view", "iso", "--highlight", "validation"),
     case("highlight-open", "loose.step", "--view", "iso,top", "--highlight", "validation"),
     case("highlight-section", "v3_hollow/output.step", "--view", "iso", "--highlight", "validation", "--section", "x"),

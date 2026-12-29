@@ -21,6 +21,8 @@ pub struct Ctx {
     layout: project.layout.Layout,
     /// Set by commands whose Python version leaves no line in the session log.
     quiet: bool,
+    /// Set by commands that got `--experimental-changes`: their answers say so.
+    opted_in: bool,
     last: Option<json.Json>,
 }
 
@@ -30,6 +32,7 @@ pub fn Ctx.new(command: str, argv: [str], build_dir: Option<view str>) -> Ctx ne
         argv: argv.to_vec(),
         layout: project.layout.resolve(build_dir, .None)?,
         quiet: false,
+        opted_in: false,
         last: .None,
     }
 }
@@ -38,11 +41,12 @@ pub fn Ctx.new(command: str, argv: [str], build_dir: Option<view str>) -> Ctx ne
 pub fn Ctx.detached(command: str, argv: [str]) -> Ctx needs { std.sys.Fs } {
     let here = paths.resolve(paths.cwd())
     let layout = project.layout.Layout { project_root: here.clone(), build_root: here, source: "default" }
-    Ctx { command: text.copy(command), argv: argv.to_vec(), layout, quiet: true, last: .None }
+    Ctx { command: text.copy(command), argv: argv.to_vec(), layout, quiet: true, opted_in: false, last: .None }
 }
 
 /// Prints a response, with the paths and project fields that every command's response has.
 pub fn Ctx.emit(mut ctx: Ctx, move payload: json.Json) needs { std.sys.Fs, std.sys.Stdio } {
+    let payload = if ctx.opted_in { changes_core.experimental.present(payload) } else { payload }
     let shown = if payload.has("command") { project.respond.format(payload, ctx.layout) } else { payload }
     say(shown.dumps())
     ctx.last = .Some(shown)

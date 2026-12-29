@@ -3,8 +3,11 @@
 The names of the saved files hold a time and a random number, so their keys and the file list are not compared here.
 Run this file to compare the saved files' contents:  python parity/cases/feedback.py
 """
+import atexit
 import json
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -89,13 +92,85 @@ case("output-alone", reports, "feedback", "x", "--output", "a.md")
 case("two-inputs", reports, "feedback", "x", "--file", "report.md")
 case("broken-project", broken, "feedback", "x", ignore=NAMES)
 case("damaged-log", damaged_log, "feedback", "x", ignore=NAMES, python_fails=True)  # Python stops on a damaged line of the log.
-# Every upload goes to Python.
-case("send", reports, "feedback", "x", "--send", defer=True)
-case("send-report", reports, "feedback", "--file", "report.md", "--send", defer=True)
-case("send-enabled", enabled, "feedback", "x", defer=True)
-case("send-reviewed", reports, "feedback", "--send-diagnostics", "good.json", "--send", defer=True)
-case("subscribe-send", empty, "subscribe", "a@b.co", defer=True)
-CASES[-1]["env"] = {"AGENTCAD_SUBSCRIBE_URL": "http://127.0.0.1:9/x"}
+
+
+class Service(BaseHTTPRequestHandler):
+    """A local stand-in for the services of agentcad.dev. The path says what it answers."""
+    got = []
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.got.append({"path": self.path, "body": json.loads(body), "raw": body.decode(),
+                         "headers": {k: self.headers[k] for k in ("Content-Type", "x-agentcad-key")}})
+        status, answer = {
+            "/ok": (200, {"discord": "ok", "neon_row_id": 7}), "/less": (200, {"other": [1, None]}), "/text": (200, "thanks"),
+            "/large": (413, {"error": "too large"}), "/down": (503, {}), "/made": (201, {"neon_row_id": 1}),
+        }[self.path]
+        data = json.dumps(answer).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_): pass
+
+
+SERVICE = ThreadingHTTPServer(("127.0.0.1", 0), Service)
+threading.Thread(target=SERVICE.serve_forever, daemon=True).start()
+atexit.register(SERVICE.shutdown)
+AT = "http://127.0.0.1:%d" % SERVICE.server_port
+
+
+def shared(folder):
+    """A human turned automatic sharing with the local service on."""
+    reports(folder)
+    (folder / ".agentcad" / "feedback-sharing.json").write_text(json.dumps({
+        "policy_version": 1, "enabled": True, "recipient": AT + "/ok", "scope": str(folder.resolve())}))
+
+
+def upload(name, setup, route, *argv, **more):
+    """What the service got is part of the result."""
+    case(name, setup, *argv, env={"AGENTCAD_FEEDBACK_URL": AT + route, "AGENTCAD_SUBSCRIBE_URL": AT + route}, sends=True, **more)
+
+
+harness = sys.modules["__main__"]
+if hasattr(harness, "execute") and not getattr(harness.execute, "sends", False):
+    plain = harness.execute
+
+    def execute(program, item, *rest):
+        Service.got.clear()
+        result, seconds, done = plain(program, item, *rest)
+        if item.get("sends"): result["sent"] = list(Service.got)
+        return result, seconds, done
+
+    execute.sends = True
+    harness.execute = execute
+
+# Python adds the reason that the service gives to the status: `HTTP Error 413: Request Entity Too Large`.
+WORDS = [*NAMES, "remote"]
+upload("send", reports, "/ok", "feedback", "x é \U0001f600", "--send", ignore=NAMES)
+upload("send-report", reports, "/ok", "feedback", "--file", "report.md", "--send", ignore=NAMES)
+upload("send-long", reports, "/ok", "feedback", "y" * 2001, "--send", ignore=NAMES)
+upload("send-configured", configured, "/less", "feedback", "x", "--send", ignore=NAMES)
+upload("send-large", reports, "/large", "feedback", "x", "--send", ignore=WORDS)
+upload("send-down", reports, "/down", "feedback", "x", "--send", ignore=WORDS)
+upload("send-shared", shared, "/ok", "feedback", "x", ignore=NAMES)
+upload("send-shared-local", shared, "/ok", "feedback", "x", "--local-only", ignore=NAMES)
+upload("send-shared-report", shared, "/ok", "feedback", "--file", "report.md", ignore=NAMES)
+upload("send-shared-long", shared, "/ok", "feedback", "y" * 2001, ignore=NAMES)
+upload("send-shared-elsewhere", shared, "/less", "feedback", "x", ignore=NAMES)
+upload("send-shared-preview", shared, "/ok", "feedback", "x", "--diagnostics", ignore=NAMES)
+upload("send-reviewed", reports, "/ok", "feedback", "--send-diagnostics", "good.json", "--send", ignore=NAMES)
+upload("send-reviewed-large", reports, "/large", "feedback", "--send-diagnostics", "good.json", "--send", ignore=WORDS)
+# Python calls the upload a failure, because it looks for a key in the text or because it wants the status 200.
+for name, route in (("send-text", "/text"), ("send-made", "/made")):
+    upload(name, reports, route, "feedback", "x", "--send", native={"exit": 0, "status": "success", "submitted": True, "remote": "sent"})
+# Nothing listens there. Python shows its own text for a refused connection.
+case("send-nowhere", reports, "feedback", "x", "--send", ignore=WORDS)
+case("send-nowhere-shared", enabled, "feedback", "x", ignore=WORDS)
+upload("subscribe-send", empty, "/less", "subscribe", " A@b.co ")
+upload("subscribe-text", empty, "/down", "subscribe", "a@b.co", ignore=["error"])
+case("subscribe-nowhere", empty, "subscribe", "a@b.co", ignore=["error"], env={"AGENTCAD_SUBSCRIBE_URL": "http://127.0.0.1:9/x"})
 for i, email in enumerate(["nope", "a@b", "a@@b.co", "a b@c.de", "@b.co", "a@.co", "a@b.", "  ", "it's \"x\"\n", "a@" + "b" * 260 + ".co", "é\t@x.y z"]):
     case(f"subscribe-bad-{i}", empty, "subscribe", email)
 
@@ -110,7 +185,7 @@ def files():
         temp = Path(temp).resolve()
         (temp / "home").mkdir()
         for item in CASES:
-            if item.get("ignore") != NAMES or item.get("python_fails"): continue
+            if "bundle_file" not in item.get("ignore", ()) or item.get("python_fails"): continue
             master, work = temp / "master", temp / "project"
             for folder in (master, work):
                 if folder.exists(): shutil.rmtree(folder)
@@ -119,16 +194,15 @@ def files():
             work.rename(master)
             saved = []
             for program in (compare.PYTHON, [str(compare.NATIVE)]):
-                run = dict(item, env={**item["env"], **({"AGENTCAD_NATIVE_ONLY": "1"} if program != compare.PYTHON else {})})
-                compare.execute(program, run, master, work, {}, temp / "home")
+                compare.execute(program, item, master, work, {}, temp / "home")
                 found = []
                 for path in sorted(work.rglob("*.json")):
                     if "feedback" in path.parts or "feedback" in path.parent.name:
                         if not (master / path.relative_to(work)).exists():
                             text = path.read_text()
                             value = json.loads(text)
-                            for entry in value["session_log"]: entry.pop("timestamp")
-                            for entry in value["session_log"]:
+                            for entry in value.get("session_log", ()): entry.pop("timestamp")
+                            for entry in value.get("session_log", ()):
                                 for key in compare.IGNORED: entry["result"].pop(key, None)
                             found.append((len(path.name), text.endswith("}\n"), text.startswith('{\n  "summary": '), value))
                 saved.append(found)

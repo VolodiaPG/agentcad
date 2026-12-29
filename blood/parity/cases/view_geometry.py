@@ -6,7 +6,7 @@ import json
 
 from projects import diff_project, diff_versions
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from view import case
+from view import X, bare, case, retained_case
 import embedded  # noqa: F401  (compares embedded images by their pixels)
 
 
@@ -47,4 +47,12 @@ CASES = [
     case("validation-spec", R, "view", "bored_box.step", "--validation", "--spec", "fail.json", "--measure", "--no-open"),
     case("measure-diff", R, "view", "bored_box.step", "box.step", "--measure", "--no-open"),
     case("step-open", R, "view", "box.step", ignore=once),
+
+    # Retained changes and new projects, as in cases/view.py.
+    retained_case("pin-measure", "view", "{staged}", X, "--no-open", "--measure"),
+    retained_case("pin-validation", "view", "{wrong}", X, "--no-open", "--validation", "--camera", "iso"),
+    retained_case("pin-both", "view", "{deferred}", X, "--no-open", "--validation", "--measure"),
+    case("new-view-measure", bare, "view", "plate.stp", "--no-open", "--measure", "--camera", "top"),
+    case("new-view-two", bare, "view", "ball.step", "plate.stp", "--no-open"),
+    case("new-diff", bare, "diff", "ball.step", "plate.stp", "--visual", ignore=["opened", "reused"]),
 ]

@@ -233,15 +233,15 @@ priv fn project_get(service: Service, tabs: std.sync.Mutex<Tabs>, request: viewe
             let root = review_root(request, token, record)?
             return answer(200, json.obj([("comments", .Arr(kept(try reviews.list_comments(root, .None))?))]))
         }
-        "feedback/policy" => return answer(200, sharing_policy(feedback_root(request, token, record)?, viewer.feedback_url()))
+        "feedback/policy" => return answer(200, cmd_feedback.upload.policy(feedback_root(request, token, record)?, viewer.feedback_url()))
         "state" => return state(service, tabs, token, record, query)?
         _ => {}
     }
     if truthy(record, "working_snapshots") && between(rest, "evidence/", ".json") is .Some(revision) && is_revision(revision) {
-        return Answer { status: 200, kind: JSON, body: python(json.obj([("op", .Str("evidence")), ("root", root_value(record)?), ("revision", .Str(revision))]))? }
+        return answer(200, kept(try change_geometry.working.evidence(root_of(record)?, revision))?)
     }
     if record.at("revision_artifacts").get(rest) is .Some(item) {
-        return page(python(json.obj([("op", .Str("artifact")), ("root", root_value(record)?), ("item", item.to_owned())]))?)
+        return page(kept(change_geometry.working.artifact(root_of(record)?, item))?)
     }
     if between(rest, "views/", "/viewer.html") is .Some(id) && is_name(id, 80, true) { return saved_view(record, id)? }
     // Only this exact registered snapshot: never a source, a listing or a redirected link.
@@ -272,8 +272,6 @@ priv fn saved_view(record: json.Json, id: str) -> Answer needs { std.sys.Fs } fa
 
 priv fn truthy(value: json.Json, key: str) -> bool { value.at(key).truthy() }
 priv fn field(value: json.Json, key: str) -> json.Json { value.at(key).to_owned() }
-
-priv fn root_value(record: json.Json) -> json.Json fails { Stop } { match record.get("root") { .Some(v) => v.to_owned(), .None => fail Stop.Broken } }
 
 priv fn age(seen: json.Json, now: f64) -> f64 { now - (seen.num() ?? 0.0) }
 
@@ -350,40 +348,10 @@ priv fn state(service: Service, tabs: std.sync.Mutex<Tabs>, token: str, record: 
     ])
     if truthy(record, "experimental_changes") || (revision is .Some(_) && truthy(record, "working_snapshots")) {
         if revision is .Some(r) && !is_revision(r) { return error(400, "Use an exact retained revision ID for a pin") }
-        // The change workflow is experimental and stays in Python.
-        let found = python(json.obj([("op", .Str("state")), ("root", root_value(record)?), ("record", record.clone()), ("revision", json.of(revision))]))?
-        result.update(kept(json.parse(text.lossy(found)))?)
+        result.update(change_geometry.working.state(root_of(record)?, record, seq.as_view(revision)))
         if revision is .Some(r) { result.set("viewer_config", field(record.at("revision_viewer_configs"), r)) }
     }
     answer(200, result)
-}
-
-priv const HELPER: str = r"
-import json, sys
-from pathlib import Path
-q = json.load(sys.stdin)
-if q['op'] == 'send':
-    from agentcad.commands.feedback import _send_remote, deliver_payload
-    try:
-        result = deliver_payload(Path(q['root']), q['payload'], _send_remote)
-    except (ValueError, TypeError) as exc:
-        print(exc, end='')
-        sys.exit(4)
-else:
-    from agentcad import working_viewer as w
-    if q['op'] == 'artifact':
-        sys.stdout.buffer.write(w.artifact(q['root'], q['item']))
-        sys.exit(0)
-    result = w.state(q['root'], q['record'], q['revision']) if q['op'] == 'state' else w.evidence(q['root'], q['revision'])
-sys.stdout.write(json.dumps(result))
-"
-
-priv fn run_python(question: json.Json) -> (i32, Vec<u8>) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } { kept(host.capture(viewer.proc.python(HELPER), text.bytes(question.dumps())))? }
-
-priv fn python(question: json.Json) -> Vec<u8> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
-    let (code, out) = run_python(question)?
-    if code != 0 { fail Stop.Broken }
-    out
 }
 
 /// The project's folder, if the request holds the project's own capability and the folder's `parts` are where they were.
@@ -407,21 +375,6 @@ priv fn feedback_root(request: viewer_server.http.Request, token: str, record: j
 priv fn review_root(request: viewer_server.http.Request, token: str, record: json.Json) -> str needs { std.sys.Fs } fails { Stop } {
     let parts = [".agentcad", ".agentcad/reviews", ".agentcad/reviews/comments.json", ".agentcad/reviews/screenshots", ".agentcad/reviews-write.lock"]
     guarded(request, token, record, "X-AgentCAD-Review-Token", "Review", parts, message)?
-}
-
-/// feedback_policy.py `sharing_policy`
-priv fn sharing_policy(root: str, recipient: str) -> json.Json needs { std.sys.Fs } {
-    let saved = project.read_json(paths.join(root, ".agentcad/feedback-sharing.json")).unwrap_or(json.obj([]))
-    let scope_ = paths.resolve(root)
-    let enabled = seq.is(saved.num_at("policy_version"), 1.0) && seq.is(saved.bool_at("enabled"), true) && text.is(saved.str_at("recipient"), recipient) && text.is(saved.str_at("scope"), scope_)
-    json.obj([
-        ("enabled", .Bool(enabled)),
-        ("policy_version", .Int(1)),
-        ("scope", .Str(scope_)),
-        ("recipient", .Str(text.copy(recipient))),
-        ("fields", json.arr(["summary", "agentcad_version"])),
-        ("brief_limit", .Int(2000)),
-    ])
 }
 
 /// `int(self.headers.get("Content-Length", "0"))`
@@ -539,16 +492,11 @@ priv fn feedback_change(service: Service, mut connection: viewer_server.http.Con
         let .Some(enabled) = body.bool_at("enabled") else { return error(400, "enabled must be a boolean") }
         let saved = json.obj([("policy_version", .Int(1)), ("enabled", .Bool(enabled)), ("recipient", .Str(recipient.clone())), ("scope", .Str(paths.resolve(root)))])
         kept(viewer.util.write_json(paths.join(root, ".agentcad/feedback-sharing.json"), saved))?
-        return answer(200, sharing_policy(root, recipient))
+        return answer(200, cmd_feedback.upload.policy(root, recipient))
     }
     let payload = body.at("payload")
     if !payload.is_obj() || !payload.truthy() { return error(400, "Reviewed diagnostic payload must be a nonempty JSON object") }
-    let (code, out) = run_python(json.obj([("op", .Str("send")), ("root", .Str(root)), ("payload", payload.to_owned())]))?
-    match code {
-        0 => Answer { status: 200, kind: JSON, body: out }
-        4 => error(400, text.lossy(out))
-        _ => fail Stop.Broken
-    }
+    answer(200, kept(cmd_feedback.upload.deliver(root, payload))?)
 }
 
 priv fn review_post(service: Service, mut connection: viewer_server.http.Connection, request: viewer_server.http.Request, token: str, operation: str) -> Answer needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net } fails { Stop } {

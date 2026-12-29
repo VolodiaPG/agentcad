@@ -76,16 +76,15 @@ priv fn active_field(shown: json.Json, key: str) -> json.Json { shown.at(key).to
 
 priv enum Fail {
     Message(str),
+    Raised(versioning.Error),
     Stop(project.Stop),
 }
-
-pub fn Fail.from_string(move m: str) -> Fail { .Message(m) }
 
 priv fn say(message: str) -> Fail { .Message(text.copy(message)) }
 
 priv fn respond(mut ctx: project.Ctx, args: cmdline.Args) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Fail } {
     let action = (args.str("action") ?? "open").to_owned()
-    let viewer_config: Option<json.Json> = match viewer.config.build(cmd_viewer.flags(args)) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+    let viewer_config = told(viewer.config.build(cmd_viewer.flags(args)))?
     let reset = args.flag("reset_config")
     let configures = viewer_config.is_some() || reset
     if reset && viewer_config.is_some() { fail say("Cannot combine --reset-config with viewer configuration options.") }
@@ -102,40 +101,56 @@ priv fn respond(mut ctx: project.Ctx, args: cmdline.Args) -> json.Json needs { h
     }
     let home = viewer.live.Home.for_layout(ctx.layout) catch { f => fail .Stop(project.Stop.from_fault(f)) }
     let root = ctx.layout.build_root.clone()
-    if !reading {
-        // The change workflow's guard over its own history is Python's to judge.
-        let changes = paths.join(root, ".agentcad/changes")
-        if files.exists(paths.join(changes, "working.json")) || files.exists(paths.join(changes, "attempts")) { fail .Stop(project.Stop.Defer) }
-        if home.has_config() {
-            let record = match (viewer.live.record(
-                home,
-                match viewer.live.project_token(home, root) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) },
-            )) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
-            if (if record.get("experimental_changes") is .Some(v) { v.truthy() } else { false }) { fail .Stop(project.Stop.Defer) }
+    let on = ctx.opted_in
+    let revision = args.str("revision").cloned()
+    if revision.is_some() {
+        if !on { fail .Raised(changes_core.experimental.required("Pinned viewer status requires explicit experimental opt-in.")) }
+        if action != "status" {
+            fail .Raised(versioning.Error.project(
+                "viewer_revision_status_only",
+                "--revision is a read-only status selector.",
+                "Use viewer status --revision REVISION, or view REVISION to open a pin.",
+            ))
         }
     }
+    if !reading {
+        changes_core.experimental.guard_history(root, on) catch { e => fail .Raised(e) }
+        if !on && saved_record(home, root)?.at("experimental_changes").truthy() { fail .Raised(changes_core.experimental.required("Opening an experimental working project requires explicit opt-in.")) }
+    }
+    if on {
+        let working = (changes_core.store.ChangeStore.new(root).working_revision_id() catch { e => fail .Raised(e) }).str().cloned()
+        if !reading && working is .Some(id) {
+            let _ = told(change_geometry.enable(home, root))?
+            // The page opens with the diagnostics even if the geometry can't be drawn.
+            let _ = change_geometry.prepare(home, root, id, false).is_ok()
+        }
+    }
+    let result = act(mut ctx, args, home, root, action, viewer_config, reset)?
+    if on && action != "stop" { result.update(change_geometry.working.state(root, saved_record(home, root)?, seq.as_view(revision))) }
+    result
+}
+
+/// The project's record, or an empty object if no viewer ever ran here.
+priv fn saved_record(home: viewer.live.Home, root: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail } {
+    if !home.has_config() { return json.obj([]) }
+    told(viewer.live.record(home, told(viewer.live.project_token(home, root))?))?
+}
+
+priv fn told<T>(move result: Result<T, str>) -> T fails { Fail } { match move result { .Ok(v) => v, .Err(e) => fail .Message(e) } }
+
+priv fn act(mut ctx: project.Ctx, args: cmdline.Args, home: viewer.live.Home, root: str, action: str, viewer_config: Option<json.Json>, reset: bool) -> json.Json needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Fail } {
     if action == "status" {
         ctx.quiet = true
         if !home.has_config() { return json.obj([("running", .Bool(false)), ("port", json.Json.Null)]) }
-        let result = match viewer.live.service_status(home, true) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
-        let record = match (viewer.live.record(
-            home,
-            match viewer.live.project_token(home, root) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) },
-        )) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
-        if record.some("viewer_config") is .Some(c) { result.set("viewer_config", c.to_owned()) }
+        let result = told(viewer.live.service_status(home, true))?
+        if saved_record(home, root)?.some("viewer_config") is .Some(c) { result.set("viewer_config", c.to_owned()) }
         return result
     }
-    if action == "stop" {
-        return match viewer.live.stop_service(home) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
-    }
-    let result = if action == "configure" {
-        match viewer.live.configure_project(home, root, seq.as_view(viewer_config), args.flag("open_browser"), reset) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
-    } else if configures {
-        match viewer.live.configure_project(home, root, seq.as_view(viewer_config), true, reset) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
-    } else {
-        match viewer.live.open_project(home, root) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
-    }
-    let shown = match active(ctx, home) { .Ok(v) => v, .Err(e) => fail Fail.from_string(e) }
+    if action == "stop" { return told(viewer.live.stop_service(home))? }
+    let result = told(if viewer_config.is_some() || reset {
+        viewer.live.configure_project(home, root, seq.as_view(viewer_config), action != "configure" || args.flag("open_browser"), reset)
+    } else { viewer.live.open_project(home, root) })?
+    let shown = told(active(ctx, home))?
     let capabilities = viewer.canonical.viewer_capabilities(result, shown.has_b, shown.has_parts, shown.has_agent_view, shown.has_review)
     result.set("viewer_capabilities", capabilities)
     let revision = shown.revision_id.str().cloned()
@@ -152,7 +167,7 @@ priv fn respond(mut ctx: project.Ctx, args: cmdline.Args) -> json.Json needs { h
 }
 
 pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
-    if args.flag("experimental_changes") || args.str("revision").is_some() { fail project.Stop.Defer }
+    ctx.opted_in = args.flag("experimental_changes")
     if ctx.layout.configured() && files.exists(ctx.layout.manifest_path()) { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
     let response = json.obj([("command", .Str("viewer"))])
     match (try respond(mut ctx, args)) {
@@ -166,6 +181,13 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
             response.set("message", .Str(message))
             fail ctx.fail_(response)
         }
+        .Err(.Raised(e)) => fail raised(mut ctx, e)
         .Err(.Stop(stop)) => fail stop
     }
+}
+
+/// A project error leaves the command as it is, and any other error is this command's answer.
+priv fn raised(mut ctx: project.Ctx, move error: versioning.Error) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    if error.kind == versioning.Kind.Project { return changes_core.experimental.stop(mut ctx, error, false) }
+    cmd_viewer.refuse(mut ctx, "viewer", error.message, [])
 }

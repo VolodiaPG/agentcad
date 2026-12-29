@@ -305,33 +305,6 @@ priv fn interrupted(mut call: Call, move raised: Raised) -> project.Stop needs {
     call.emit(payload, code)
 }
 
-/// `_bootstrap_manifest`.
-priv fn bootstrap(mut call: Call, runtime: Option<view str>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
-    let layout = call.ctx.layout
-    let root = layout.project_root.clone()
-    let runtime: view str = runtime ?? "build123d"
-    let manifest = json.obj([
-        ("name", .Str(if paths.name(root) is .Some(n) { n.to_owned() } else { "" })),
-        ("version", .Str(texts.version())),
-        ("created", .Str(clock.utc_iso())),
-        ("runtime", .Str(runtime.to_owned())),
-        ("versions", .Arr([])),
-    ])
-    if layout.configured() { manifest.set("project_root", .Str(root.clone())) }
-    {
-        let _lock = versioning.version_lock(layout.build_root) catch { e => fail Fail.from_error(e) }
-        defer versioning.VersionLock.release(move _lock)
-        if !files.exists(layout.manifest_path()) {
-            versioning.atomic_write_json(layout.manifest_path(), manifest) catch { e => fail Fail.from_error(e) }
-        }
-    }
-    match (try agent_setup.install_all(root, runtime)) {
-        .Ok(_) => {}
-        .Err(.Fault(fault)) => fail Fail.from_fault(fault)
-        .Err(.Io(why)) => fail Fail.Raised(Raised { name: "OSError", error: versioning.Error.value(why) })
-    }
-}
-
 /// `_export_step`: an assembly keeps its document; other shapes go into a compound.
 priv fn export_step(document: Option<view geom_step.assembly.Assembly>, shape: geom_base.Shape, path: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
     match document {
@@ -408,7 +381,7 @@ priv fn import(mut call: Call, move source: str) needs { compare.Watch, host.C, 
             ])
         }
         if text.is(runtime, "cadquery") && !python.has_cadquery() { fail call.fail_([("status", .Str("error")), ("message", .Str(python.NO_CADQUERY.clone()))]) }
-        bootstrap(mut call, runtime)?
+        cmd_setup.bootstrap(call.ctx.layout, runtime) catch { e => fail Fail.from_error(e) }
     }
     let manifest = call.ctx.layout.read_manifest(false) catch { e => fail Fail.from_fault(e) }
     let versions_ = manifest.at("versions").items().to_vec()

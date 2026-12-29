@@ -1,0 +1,163 @@
+// What the viewer shows of retained changes: live facts beside pages that never change (working_viewer.py).
+namespace change_geometry.working
+
+priv fn unavailable(revision: json.Json, message: str) -> json.Json {
+    json.obj([
+        ("revision_id", revision.clone()),
+        ("status", .Str("Unavailable")),
+        ("message", .Str(text.start(message, 2000).to_owned())),
+    ])
+}
+
+/// `_summary`: one revision in the words of the viewer's status bar.
+priv fn summary(shown: json.Json) -> json.Json {
+    let row = shown.at("change")
+    let before = seq.any(shown.at("promotions").items(), { p => text.is(p.at("promotion").str_at("outcome"), "promoted") })
+    let state = row.str_at("validation_state") ?? ""
+    let staged = text.is(row.str_at("promotion_mode"), "staged")
+    let status = if row.at("is_accepted").truthy() { "Accepted" } else if before { "Previously accepted" } else if text.is(row.str_at("result_status"), "not_promoted") { "Not accepted" } else if state == "invalid" { "Failed" } else if text.among(row.str_at("check_lifecycle") ?? "", ["pending", "running"]) { "Checking" } else if state == "valid" { if staged { "Staged" } else { "Awaiting acceptance" } } else { "Unavailable" }
+    let out = json.obj([])
+    for key in ["revision_id", "label", "promotion_mode", "validation_state", "geometry_available", "result_status"] { out.set(key, row.at(key).to_owned()) }
+    out.set("status", .Str(status))
+    out.set("promotion_ready", shown.at("checks").at("promotion_ready").to_owned())
+    out.set("receipt", shown.at("records").at("original_receipt").to_owned())
+    out
+}
+
+/// `_read_summary`: damage to one revision leaves the others readable.
+priv fn read_summary(history: changes_core.history.ChangeHistory, revision: json.Json, selection: json.Json, promotions: json.Json) -> json.Json needs { std.sys.Fs } {
+    let .Some(id) = revision.str() else { return json.Json.Null }
+    match (try history.describe(id, selection, promotions)) { .Ok(shown) => summary(shown), .Err(e) => unavailable(revision, e.message) }
+}
+
+/// The bytes of a published page, if they are the ones that were published.
+pub fn artifact(root: str, item: json.Json) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let store = changes_core.store.ChangeStore.new(root)
+    let file = match (try store.path(item.str_at("html") ?? "")) { .Ok(path) => path, .Err(e) => return .Err(e.message) }
+    let data = match (try versioning.read_bytes(file)) { .Ok(data) => data, .Err(e) => return .Err(e.message) }
+    if !text.is(item.str_at("sha256"), versioning.sha256_hex(data)) { return .Err("Candidate viewer bytes changed; prepare the view again.") }
+    .Ok(data)
+}
+
+/// `_available`: whether the page of a visual can be served.
+priv fn available(root: str, record: json.Json, visual: json.Json) -> bool needs { std.sys.Fs } {
+    if !visual.truthy() { return false }
+    if visual.at("revision_id").truthy() { return artifact(root, visual).is_ok() }
+    let .Some(path) = record.at("versions").str_at(viewer.util.str_of(visual.at("version"))) else { return false }
+    let above: Option<view str> = if paths.parent(path) is .Some(folder) { paths.parent(folder) } else { .None }
+    paths.resolve(path) == path && text.is(above, paths.resolve(root)) && files.is_file(path)
+}
+
+/// `_verified_visual`: the page to show, and whether the page of the chosen revision is missing.
+priv fn verified_visual(root: str, record: json.Json, chosen: json.Json, follow: bool, generation: Option<i64>) -> (json.Json, bool) needs { std.sys.Fs } {
+    let snapshots = record.at("working_snapshots")
+    let own: json.Json = if chosen.str() is .Some(id) { snapshots.at(id).to_owned() } else { .Null }
+    if available(root, record, own) { return (own, false) }
+    let missing = !own.is_null()
+    if !follow { return (.Null, missing) }
+    let newest: Vec<json.Json> = [item.clone() for (_, item) in snapshots.entries()]
+    newest.sort_by { a, b => (b.int_at("generation") ?? 0).cmp(a.int_at("generation") ?? 0) }
+    let candidates: Vec<json.Json> = [record.at("last_working_visual").to_owned()]
+    candidates.append_move(newest)
+    candidates.push(record.at("latest").to_owned())
+    for candidate in candidates {
+        // A page of a newer selection isn't what this one follows.
+        if generation is .Some(limit) && (candidate.int_at("generation") ?? 0) > limit { continue }
+        if available(root, record, candidate) { return (candidate.clone(), missing) }
+    }
+    (.Null, missing)
+}
+
+/// `state`: what the project's page shows now, or what a pinned revision's page shows.
+pub fn state(root: str, record: json.Json, revision: Option<view str>) -> json.Json needs { host.C, std.sys.Fs } {
+    let history = changes_core.history.ChangeHistory.new(root)
+    let pin = json.of(revision.cloned())
+    let chosen = pin.clone()
+    let accepted: json.Json = .Null
+    let generation: Option<i64> = .None
+    let working: json.Json = .Null
+    // None: the working revision is the selected one.
+    let selected: Option<json.Json> = .None
+    match (try history.selection()) {
+        .Ok((selection, promotions)) => {
+            let working_id = selection.at("working_revision_id").to_owned()
+            generation = selection.int_at("selection_generation")
+            if !pin.truthy() { chosen = working_id.clone() }
+            let version = selection.at("accepted_version")
+            if version.is_null() {
+                let why = "This project has no accepted version."
+                working = unavailable(working_id, why)
+                selected = .Some(unavailable(chosen, why))
+            } else {
+                accepted = json.obj([
+                    ("revision_id", selection.at("accepted_revision_id").to_owned()),
+                    ("version", version.at("version").to_owned()),
+                    ("label", version.at("label").to_owned()),
+                ])
+                working = read_summary(history, working_id, selection, promotions)
+                if pin.truthy() && !json.same(pin, working_id) { selected = .Some(read_summary(history, pin, selection, promotions)) }
+            }
+        }
+        .Err(e) => {
+            working = unavailable(.Null, e.message)
+            selected = .Some(unavailable(chosen, e.message))
+        }
+    }
+    let (visual, missing) = verified_visual(root, record, chosen, revision.is_none(), generation)
+    let failure: json.Json = if chosen.str() is .Some(id) { record.at("view_failures").at(id).to_owned() } else { .Null }
+    match move selected {
+        .Some(other) => { selected = .Some(note_preview(other, failure, missing)) }
+        .None => {
+            selected = .None
+            working = note_preview(working, failure, missing)
+        }
+    }
+    let status: json.Json = if text.is(working.str_at("status"), "Accepted") { .Str("success") } else if working.at("result_status").truthy() { working.at("result_status").to_owned() } else if text.is(working.str_at("status"), "Unavailable") { .Str("unavailable") } else { .Str("checking") }
+    let older = visual.truthy() && !json.same(visual.at("revision_id"), chosen)
+    let label = working.at("label").to_owned()
+    json.obj([
+        ("experimental_changes", .Bool(true)),
+        ("working", working.clone()),
+        ("selected", selected ?? working),
+        ("attempt", json.obj([("status", status), ("label", label)])),
+        ("accepted", accepted),
+        ("displayed", visual.clone()),
+        ("latest", visual),
+        ("pinned_revision_id", pin),
+        ("older_geometry", .Bool(older)),
+    ])
+}
+
+priv fn note_preview(move shown: json.Json, failure: json.Json, missing: bool) -> json.Json {
+    if !shown.truthy() { return shown }
+    if !failure.is_null() {
+        shown.set("preview_state", .Str("unavailable"))
+        shown.set("message", failure.clone())
+    }
+    if missing {
+        shown.set("preview_state", .Str("unavailable"))
+        if !shown.has("message") { shown.set("message", .Str("Prepared viewer media is missing or changed; inspect retained evidence.")) }
+    }
+    shown
+}
+
+/// `evidence`: the saved facts of a revision, and how they compare with the accepted one.
+pub fn evidence(root: str, revision: str) -> json.Json needs { host.C, std.sys.Fs } fails { versioning.Error } {
+    let history = changes_core.history.ChangeHistory.new(root)
+    let shown = history.show(revision)?
+    let accepted = shown.at("selection").at("accepted_revision_id").to_owned()
+    let comparison: json.Json = .Null
+    if accepted.str() is .Some(id) {
+        comparison = history.compare(id, revision) catch { e => json.obj([("status", .Str("unavailable")), ("message", .Str(text.start(e.message, 2000).to_owned()))]) }
+    }
+    json.obj([
+        ("revision_id", .Str(text.copy(revision))),
+        ("accepted", json.obj([("revision_id", accepted), ("version", shown.at("selection").at("accepted_version").at("version").to_owned())])),
+        ("checks", shown.at("checks").to_owned()),
+        ("diagnostics", shown.at("diagnostics").to_owned()),
+        ("comparison", comparison),
+        ("source", shown.at("source").to_owned()),
+        ("records", shown.at("records").to_owned()),
+        ("notes", json.arr(["Comparison uses saved measurements and check evidence; it is not a new occupied-space geometry analysis."])),
+    ])
+}

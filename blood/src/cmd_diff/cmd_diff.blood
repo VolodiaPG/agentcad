@@ -159,13 +159,9 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { compare.Watch, host
     let ref2 = (args.str("ref2") ?? "").to_owned()
     let visual = args.flag("visual")
     let overlay = args.flag("overlay")
-    if args.flag("experimental_changes") { fail project.Stop.Defer }
     if ctx.layout.configured() && (visual || files.exists(ctx.layout.manifest_path())) { let _ = ctx.layout.read_manifest(false) catch { e => fail project.Stop.from_fault(e) } }
     let (file_a, file_b) = (run_is_file(ref1), run_is_file(ref2))
     let files_ = file_a.is_some() || file_b.is_some() || looks_like_file(ref1) || looks_like_file(ref2)
-    // A new project's manifest and agent guide are written by `init`, which is not this program's to do.
-    if visual && files_ && file_a.is_some() && file_b.is_some() && !files.exists(ctx.layout.manifest_path())
-        && !ctx.layout.configured() { fail project.Stop.Defer }
     if visual {
         ctx.layout.preflight() catch { e => fail project.Stop.from_fault(e) }
         viewer.canonical.validate_project_for_view(ctx.layout) catch { e => fail project.Stop.from_fault(e) }
@@ -329,6 +325,7 @@ priv fn add_visual(mut ctx: project.Ctx, mut response: json.Json, move a: (str, 
     }
     let (glb_a, glb_b) = (found[0].glb.clone(), found[1].glb.clone())
     let (step_a, step_b) = (a.0, b.0)
+    let initialized = cmd_viewer.ensure_project(ctx.layout) catch { e => fail changes_core.experimental.stop(mut ctx, e, false) }
     let out_dir = if ctx.layout.configured() {
         viewer.render.derived_dir(ctx.layout, "diff", [step_a.clone(), step_b.clone()]) catch { e => fail project.Stop.from_fault(e) }
     } else { paths.resolve(paths.cwd()) }
@@ -413,7 +410,9 @@ priv fn add_visual(mut ctx: project.Ctx, mut response: json.Json, move a: (str, 
         visual.set("volume_glb", .Str(shown(ctx, glb)))
         visual.set("volume_png", .Str(shown(ctx, png)))
     }
+    if initialized { visual.set("project_initialized", .Bool(true)) }
     response.set("visual", visual)
+    if initialized { response.set("project_initialized", .Bool(true)) }
 }
 
 priv fn add_visual_labelled(r: Option<viewer.canonical.Recorded>) -> Option<json.Json> {

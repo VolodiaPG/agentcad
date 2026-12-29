@@ -52,7 +52,8 @@ priv fn file_hash(path: str) -> Result<str, str> needs { std.sys.Fs } {
 }
 
 /// `prepare`: publishes one complete HTML and GLB pair of a revision, never a partial render.
-pub fn prepare(home: viewer.live.Home, root: str, revision: str, ensure_live_url: bool) -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+/// None: the revision has no geometry or no receipt to show.
+pub fn prepare(home: viewer.live.Home, root: str, revision: str, ensure_live_url: bool) -> Result<Option<json.Json>, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     let store = changes_core.store.ChangeStore.new(root)
     let saved = match (try store.read(revision)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
     let checked = match (try store.read_checks(revision)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
@@ -60,7 +61,7 @@ pub fn prepare(home: viewer.live.Home, root: str, revision: str, ensure_live_url
     let token = enable(home, root)?
     if ensure_live_url { let _ = viewer.live.ensure_service(home) }
     let receipt = checked.at("receipt").to_owned()
-    let geometry = match move geometry { .Some(g) if receipt.truthy() => g, _ => return .Ok(()) }
+    let geometry = match move geometry { .Some(g) if receipt.truthy() => g, _ => return .Ok(.None) }
     let key = (receipt.at("content_sha256").str() ?? "").to_owned()
     let parent = match (try store.path(".agentcad/working_viewer/${revision}")) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
     match (try std.sys.Fs.make_dir_all(parent)) { .Ok(v) => v, .Err(e) => return .Err(files.reason(e)) }
@@ -110,7 +111,24 @@ pub fn prepare(home: viewer.live.Home, root: str, revision: str, ensure_live_url
     // A late rendering of an old receipt can't overwrite the newest one of this revision.
     let newest = match (try store.read_checks(revision)) { .Ok(v) => v, .Err(e) => return .Err(e.message) }
     if text.is(newest.at("receipt").at("content_sha256").str(), key) { change_child(mut record, "working_snapshots") { mut found => found.set(revision, item.clone()) }? }
-    if (text.is((match (try store.working_revision_id()) { .Ok(v) => v, .Err(e) => return .Err(e.message) }).str(), revision)) { record.set("last_working_visual", item) }
+    if (text.is((match (try store.working_revision_id()) { .Ok(v) => v, .Err(e) => return .Err(e.message) }).str(), revision)) { record.set("last_working_visual", item.clone()) }
+    save(home, token, record)?
+    .Ok(.Some(item))
+}
+
+/// `set_revision_viewer_config`: a ViewerConfig for one pinned revision alone. None clears it.
+pub fn set_revision_config(home: viewer.live.Home, root: str, revision: str, viewer_config: Option<view json.Json>) -> Result<(), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let token = enable(home, root)?
+    let normalized: Option<json.Json> = match viewer_config { .Some(c) => .Some(viewer.config.normalize(c, true)?), .None => .None }
+    let _lock = home.locked("registry")?
+    defer host.Lock.release(move _lock)
+    let record = viewer.live.record(home, token)?
+    change_child(mut record, "revision_viewer_configs") { mut found => match normalized {
+        .Some(c) => found.set(revision, c.clone())
+        .None => {
+            let _ = found.remove(revision)
+        }
+    } }?
     save(home, token, record)
 }
 
@@ -159,24 +177,26 @@ priv fn render_pair(home: viewer.live.Home, store: changes_core.store.ChangeStor
     viewer.render.render_unified(paths.join(directory, "viewer.html"), page)
 }
 
-/// `reference`: how to open a revision in the live viewer.
-pub fn reference(home: viewer.live.Home, root: str, revision: str, open_browser: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+/// `reference`: how to open a revision in the live viewer. A `pinned` page stays at the revision, and needs the service.
+pub fn reference(home: viewer.live.Home, root: str, revision: str, open_browser: bool, pinned: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     let token = enable(home, root)?
     let record = viewer.live.record(home, token)?
-    let config = if open_browser { viewer.live.ensure_service(home)? } else { viewer.live.configuration(home)? }
-    let url: Option<str> = if config.port != 0 { .Some("http://127.0.0.1:${config.port}/projects/${token}/") } else { .None }
+    let config = if open_browser || pinned { viewer.live.ensure_service(home)? } else { viewer.live.configuration(home)? }
+    let url: Option<str> = if config.port != 0 { .Some("http://127.0.0.1:${config.port}/projects/${token}/${if pinned { "?revision=${revision}" } else { "" }}") } else { .None }
     let result = json.obj([
         ("revision_id", .Str(text.copy(revision))),
         ("opened", .Bool(false)),
         ("comments_enabled", .Bool(url.is_some())),
-        ("pinned_revision_id", json.Json.Null),
+        ("pinned_revision_id", if pinned { .Str(text.copy(revision)) } else { .Null }),
     ])
     if url is .Some(url) {
         result.set("url", .Str(url.clone()))
-        result.set("canonical_url", .Str(url))
+        result.set("canonical_url", .Str(url.clone()))
     }
     if record.at("working_snapshots").at(revision).str_at("html").cloned() is .Some(html) { result.set("snapshot", .Str(paths.join(root, html))) }
-    if open_browser { result.update(viewer.live.open_project(home, root)?) }
+    if open_browser {
+        if !pinned { result.update(viewer.live.open_project(home, root)?) } else if url is .Some(url) { result.set("opened", .Bool(viewer.proc.open_browser(url))) }
+    }
     .Ok(result)
 }
 
@@ -185,7 +205,7 @@ pub fn finish_response(layout: project.layout.Layout, root: str, revision: str, 
     if (!(match payload.at("command").str() { .Some("run") | .Some("import") | .Some("changes") | .Some("check-spec") => true, _ => false })) { return payload }
     let found: Result<json.Json, str> = match ((try viewer.live.Home.for_layout(layout)).map_err { move f => f.message }) {
         .Ok(home) => {
-            let made: Result<json.Json, str> = match prepare(home, root, revision, open_browser) { .Ok(_) => reference(home, root, revision, open_browser), .Err(e) => .Err(e) }
+            let made: Result<json.Json, str> = match prepare(home, root, revision, open_browser) { .Ok(_) => reference(home, root, revision, open_browser, false), .Err(e) => .Err(e) }
             if made is .Err(message) { let _ = note_failure(home, root, revision, message) }
             made
         }

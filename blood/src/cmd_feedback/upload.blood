@@ -1,0 +1,75 @@
+// Sends one text to a service that a human chose (`_send_remote` and `deliver_payload` of commands/feedback.py,
+// `_send_remote` of commands/subscribe.py). A payload is sent as it is, once.
+namespace cmd_feedback.upload
+
+/// The longest answer that is read.
+priv const LONGEST_ANSWER: u64 = 1_000_000
+
+/// Posts a JSON object. Returns the answer's object, or an empty one if the service said something else. The error is
+/// for the reader.
+pub fn post(url: str, headers: [(str, str)], payload: json.Json) -> Result<json.Json, str> needs { host.C } {
+    let request = cloud.http.Request {
+        method: "POST",
+        url: text.copy(url),
+        headers: headers.to_vec(),
+        body: .Some(text.to_bytes(payload.dumps())),
+        timeout: 10.0,
+    }
+    request.headers.push(("Content-Type", "application/json"))
+    let response = cloud.http.send(request) catch { _ => return .Err("No answer from ${url}. Check the address and the network connection.") }
+    let status = response.status
+    let body = try response.body(LONGEST_ANSWER)
+    response.close()
+    if status < 200 || status >= 300 { return .Err("HTTP Error ${status}") }
+    let answer = match move body {
+        .Ok(.Some(data)) => json.parse(text.lossy(data)).unwrap_or(json.obj([]))
+        _ => json.obj([])
+    }
+    .Ok(if answer.is_obj() { answer } else { json.obj([]) })
+}
+
+/// `deliver_payload`: saves the exact upload, then sends it. The error is why it can't be saved.
+pub fn deliver(root: str, payload: json.Json) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs } {
+    let folder = paths.join(root, ".agentcad/feedback")
+    agent_setup.make_dirs(folder)?
+    let id = match (try versioning.uuid4_hex()) { .Ok(id) => id, .Err(e) => return .Err(e.message) }
+    let file = paths.join(folder, "upload-${id}.json")
+    save(file, payload)?
+    let recipient = viewer.feedback_url()
+    let sent = post(recipient, [("x-agentcad-key", "agentcad-alpha-2026"), ("User-Agent", "AgentCAD")], payload)
+    let answer = match sent { .Ok(body) => body.clone(), .Err(_) => json.obj([]) }
+    .Ok(json.obj([
+        ("command", .Str("feedback")),
+        ("status", .Str(if sent.is_ok() { "success" } else { "partial" })),
+        ("submitted", .Bool(sent.is_ok())),
+        ("remote", .Str(match sent { .Ok(_) => "sent", .Err(why) => "failed: ${why}" })),
+        ("upload_file", .Str(file.clone())),
+        ("bundle_file", .Str(file)),
+        ("recipient", .Str(recipient)),
+        ("discord", answer.at("discord").to_owned()),
+        ("neon_row_id", answer.at("neon_row_id").to_owned()),
+    ]))
+}
+
+/// Writes a payload that a human can read and edit.
+pub fn save(file: str, payload: json.Json) -> Result<(), str> needs { std.sys.Fs } {
+    (try files.write(file, "${payload.dumps_indent(2)}\n")).map_err { move e => usage.py.os_error(e, text.copy(file)) }
+}
+
+/// feedback_policy.py `sharing_policy`: whether brief observations of this project may go to `recipient`.
+pub fn policy(root: str, recipient: str) -> json.Json needs { std.sys.Fs } {
+    let saved = (if (try files.read_text(paths.join(root, ".agentcad/feedback-sharing.json"))).ok() is .Some(t) { json.parse(t).ok() } else { Option<json.Json>.None }) ?? json.Json.Null
+    let scope_ = paths.resolve(root).clone()
+    let enabled = (if saved.get("policy_version") is .Some(v) { seq.is(v.num(), 1.0) || seq.is(v.bool(), true) } else { false })
+        && seq.is(saved.bool_at("enabled"), true) && text.is(saved.str_at("recipient"), recipient) && seq.is(saved.str_at("scope"), scope_)
+    json.obj([
+        ("enabled", .Bool(enabled)),
+        ("policy_version", .Int(1)),
+        ("scope", .Str(scope_)),
+        ("recipient", .Str(text.copy(recipient))),
+        ("fields", json.arr(["summary", "agentcad_version"])),
+        ("brief_limit", .Int(BRIEF_LIMIT.to_i64())),
+    ])
+}
+
+pub const BRIEF_LIMIT: u64 = 2000

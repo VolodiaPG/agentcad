@@ -1,23 +1,13 @@
 // `agentcad render` (commands/render.py and commands/_input_recovery.py).
 namespace cmd_render
 
-priv const MAX_DIMENSION: i64 = 8192
-
-priv const MAX_PIXELS: i64 = 32_000_000
-
+/// The most pixels of a picture with antialiasing.
 priv const MAX_ANTIALIASED_PIXELS: i64 = 9_000_000
 
-/// `_parse_size`. Click words the refusals, so those lines go to Python.
-priv fn parse_size(value: str) -> Option<(i64, i64)> {
-    let (w, h) = text.split_once(value.replace("X", "x"), "x")?
-    if !parse_size_ok(w) || !parse_size_ok(h) { return .None }
-    let (w, h) = (text.int(w)?, text.int(h)?)
-    if w < 1 || h < 1 || w > MAX_DIMENSION || h > MAX_DIMENSION || w * h > MAX_PIXELS { return .None }
-    .Some((w, h))
-}
-
-priv fn parse_size_ok(t: str) -> bool {
-    !t.is_empty() && t.len() <= 5 && seq.all(text.bytes(t), { b => std.text.is_ascii_digit(b) })
+/// `--size`, which was checked with the command line.
+priv fn parse_size(value: str) -> (i64, i64) {
+    let sides: Vec<i64> = [text.int(side) ?? 0 for side in std.text.split_views(value.lower(), "x")]
+    (sides[0], sides[1])
 }
 
 priv fn parse_focus(text_: str) -> Result<[f64; 3], str> {
@@ -25,7 +15,7 @@ priv fn parse_focus(text_: str) -> Result<[f64; 3], str> {
     if parts.len() != 3 { return .Err(parse_focus_bad(text_)) }
     let out: [f64; 3] = [0.0; 3]
     for i in 0..3 {
-        out[i] = match (if render.spec.float(parts[i]) is .Some(v) && v.is_finite() { Option<f64>.Some(v) } else { Option<f64>.None }) { .Some(v) => v, .None => return .Err(parse_focus_bad(text_)) }
+        out[i] = match usage.py.float(parts[i]) { .Some(v) => v, .None => return .Err(parse_focus_bad(text_)) }
     }
     .Ok(out)
 }
@@ -129,38 +119,6 @@ priv fn missing_step(ctx: project.Ctx, command: str, step_file: str, move option
     ])
 }
 
-/// project.py `derived_dir("render", step_path)`
-priv fn derived_dir(ctx: project.Ctx, step: str) -> str needs { std.sys.Fs } fails { project.Stop } {
-    if !ctx.layout.configured() { return parent_of(step) }
-    let first = paths.resolve(step)
-    if paths.is_relative_to(first, ctx.layout.build_root) {
-        let parent = if paths.parent(first) is .Some(value) { value.to_owned() } else { "" }
-        return (ctx.layout.artifact_path(parent) catch { e => fail project.Stop.from_fault(e) }).clone()
-    }
-    let name = if paths.name(first) is .Some(n) { n.to_owned() } else { "" }
-    // `\w` of Python's `re` is not quite `is_alphanumeric`.
-    if !std.text.is_ascii(name) { fail project.Stop.Defer }
-    let stem: view str = match text.rfind(name, ".") { .Some(i) if i > 0 && i + 1 < name.len() => name[..i], _ => name }
-    let safe = {
-        let out = ""
-        let count: u64 = 0
-        for c in stem.chars() {
-            if count == 64 { break }
-            count += 1
-            out.push_scalar(if text.is_ascii_alnum(c) || "_.-".contains(text.of_char(c)) { c } else { '_' })
-        }
-        out
-    }
-    let digest = sha256.hex(text.bytes(first.clone()))
-    let folder = ctx.layout.artifact_path("derived/render/${safe}-${digest[..16]}") catch { e => fail project.Stop.from_fault(e) }
-    std.sys.Fs.make_dir_all(folder) catch { e => fail project.Stop.from_fault(project.layout.Fault.new(
-        "build_root_unwritable",
-        "Cannot create derived directory ${folder.clone()}: ${files.reason(e)}",
-        "Choose a writable directory with --build-dir or fix its permissions.",
-    )) }
-    folder.clone()
-}
-
 priv fn refused(mut ctx: project.Ctx, move message: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
     ctx.fail_(json.obj([
         ("command", .Str("render")),
@@ -191,10 +149,12 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     let shown = (args.str("view") ?? "").to_owned()
     let zoom = args.num("zoom") ?? 1.0
     let size_text = (args.str("size") ?? "800x600").to_owned()
-    let (width, height): (i64, i64) = match parse_size(size_text) { .Some(s) => s, .None => fail project.Stop.Defer }
+    let (width, height) = parse_size(size_text)
     let msaa = args.int("msaa") ?? 0
-    // cli.json has no lower bound for --msaa.
-    if msaa < 0 || (msaa != 0 && width * height > MAX_ANTIALIASED_PIXELS) { fail project.Stop.Defer }
+    if msaa != 0 && width * height > MAX_ANTIALIASED_PIXELS {
+        project.say(usage.raised(cmdline.spec(), ctx.argv, "invalid_value", "Invalid value for --size: antialiased output size must not exceed 9 million pixels").dumps())
+        fail .Exit(usage.EXIT)
+    }
     let name = args.str("name").cloned()
     let focus = args.str("focus").cloned()
     let no_fit = args.flag("no_fit")
@@ -202,11 +162,6 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     let section_spec = args.str("section_spec").cloned()
     let section_flip = args.flag("section_flip")
     let named = (if name is .Some(n) && !n.is_empty() { Option<view str>.Some(n) } else { Option<view str>.None }).cloned()
-    // Python's float() and `\s` know more than ASCII, and take underscores between digits.
-    let plain = std.text.is_ascii(shown) && (if focus is .Some(f) { std.text.is_ascii(f) } else { true }) && (if section_spec is .Some(s) { std.text.is_ascii(s) } else { true })
-    if !plain { fail project.Stop.Defer }
-    if ((if focus is .Some(f) { f.contains("_") } else { false }) || (shown.contains(":") || std.text.split_views(shown, ",").len() == 2)
-        && shown.replace("lower_iso", "").contains("_")) { fail project.Stop.Defer }
     let checked = checked_options(no_fit, focus, shown, named, section_spec, section_flip)
     let (focus_point, views, cut) = match move checked { .Ok(v) => v, .Err(message) => fail refused(mut ctx, message) }
     if step_file.is_empty() || !files.is_file(step_file) {
@@ -227,7 +182,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
         fail ctx.fail_(payload)
     }
     let step = join(".", step_file)
-    let parent = derived_dir(ctx, step)?
+    let parent = viewer.render.derived_dir(ctx.layout, "render", [step.clone()]) catch { e => fail project.Stop.from_fault(e) }
     let versioned = is_version_dir(parent)
     let folder = if versioned { join(parent, "renders") } else { parent.clone() }
     if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) { fail broken(mut ctx, "cannot make ${folder}: ${files.reason(e)}") }

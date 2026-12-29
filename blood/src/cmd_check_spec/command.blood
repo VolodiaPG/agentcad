@@ -342,12 +342,9 @@ priv fn load_spec(mut ctx: project.Ctx, shown: str) -> (json.Json, Vec<u8>) need
     let hint = "Pass a JSON file with a top-level features array."
     if !files.exists(path) { fail error(mut ctx, "error", "Spec file '${shown}' not found.", hint) }
     if !files.is_file(path) { fail error(mut ctx, "error", "Spec path '${shown}' is not a regular file.", hint) }
-    // Python also reads UTF-16 and UTF-32, and words its own errors for files it can't read.
-    let raw = files.read(path) catch { _ => fail project.Stop.Defer }
-    let body: view [u8] = if raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { raw[3..] } else { raw[..] }
-    if seq.contains(body, 0) { fail project.Stop.Defer }
-    let source = match text.utf8(body) { .Some(v) => v, .None => fail project.Stop.Defer }
-    let data = match json.parse(source) {
+    let raw = files.read(path) catch { e => fail error(mut ctx, "error", "Cannot read spec file '${shown}': ${files.reason(e)}.", hint) }
+    let read: Result<json.Json, str> = match usage.py.utf8(raw) { .Ok(source) => json.parse(text.strip_prefix(source, "\u{feff}") ?? source), .Err(why) => .Err(why) }
+    let data = match move read {
         .Ok(d) => d
         .Err(why) => {
             let message = if text.rfind(why, ": line ") is .Some(at) { why[..at].clone() } else { why }
@@ -368,17 +365,6 @@ priv fn load_spec(mut ctx: project.Ctx, shown: str) -> (json.Json, Vec<u8>) need
         ]))
     }
     (data, raw)
-}
-
-/// `uuid.uuid4().hex`.
-priv fn uuid4_hex() -> Result<str, str> needs { host.C } {
-    let b = host.random(16)
-    if b.len() != 16 { return .Err("The system gave no random bytes.") }
-    b[6] = (b[6] & 0x0f) | 0x40
-    b[8] = (b[8] & 0x3f) | 0x80
-    let out = ""
-    for byte in b { out.push(text.hex(byte.to_u64(), 2).clone()) }
-    .Ok(out)
 }
 
 /// `ctx.fail`, for a call that may have opted in to the experimental changes.
@@ -551,7 +537,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     let resolved = paths.resolve(file_path).clone()
     let resolved_spec = paths.resolve(spec_path).clone()
     // The declaration goes out first, so that a check that dies can't leave the file looking checked.
-    let declaration: Result<str, str> = match uuid4_hex() { .Ok(value) => declare_pending(file_path, spec_sha, spec, spec_path, value), .Err(e) => .Err(e) }
+    let declaration: Result<str, str> = match (try versioning.uuid4_hex()).map_err({ move e => e.message }) { .Ok(value) => declare_pending(file_path, spec_sha, spec, spec_path, value), .Err(e) => .Err(e) }
     let declaration = match move declaration {
         .Ok(id) => id
         .Err(why) => fail error(mut ctx, "error", why, "Make the folder of the file writable and retry.")

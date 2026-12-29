@@ -65,6 +65,9 @@ pub fn Error.os(move error: std.sys.IoError, path: str) -> Error {
     Error.of(Kind.Os, text_)
 }
 
+/// An `OSError` with its text.
+pub fn Error.os_text(message: str) -> Error { Error.of(Kind.Os, text.copy(message)) }
+
 /// Whether Python's `except (OSError, ValueError, TypeError, KeyError)` catches it.
 pub fn Error.caught(error: Error) -> bool { error.kind is .Value | .Type | .Store | .Os | .Key }
 

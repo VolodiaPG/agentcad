@@ -18,13 +18,38 @@ priv fn preferred_input(root: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Writes the manifest. False: one appeared while waiting for the lock.
-priv fn create_manifest(ctx: project.Ctx, manifest: json.Json, force: bool) -> bool needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
-    let _lock = versioning.version_lock(ctx.layout.build_root)?
+priv fn create_manifest(layout: project.layout.Layout, manifest: json.Json, force: bool) -> bool needs { host.C, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let _lock = versioning.version_lock(layout.build_root)?
     defer versioning.VersionLock.release(move _lock)
-    let path = ctx.layout.manifest_path()
+    let path = layout.manifest_path()
     if files.exists(path) && !force { return false }
     versioning.atomic_write_json(path, manifest)?
     true
+}
+
+/// `_bootstrap_manifest`: makes the project that `init` makes, for a command that needs one.
+pub fn bootstrap(layout: project.layout.Layout, runtime: Option<view str>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { versioning.Error } {
+    let runtime: view str = runtime ?? "build123d"
+    let name = (paths.name(layout.project_root) ?? "").to_owned()
+    let _ = create_manifest(layout, new_manifest(layout, name, runtime), false)?
+    match (try agent_setup.install_all(layout.project_root, runtime)) {
+        .Ok(_) => {}
+        .Err(.Fault(fault)) => fail versioning.Error.from_fault(fault)
+        .Err(.Io(why)) => fail versioning.Error.os_text(why)
+    }
+}
+
+/// The manifest of a project without versions.
+priv fn new_manifest(layout: project.layout.Layout, name: str, runtime: str) -> json.Json needs { std.sys.Clock } {
+    let manifest = json.obj([
+        ("name", .Str(text.copy(name))),
+        ("version", .Str(texts.version())),
+        ("created", .Str(clock.utc_iso())),
+        ("runtime", .Str(text.copy(runtime))),
+        ("versions", .Arr([])),
+    ])
+    if layout.configured() { manifest.set("project_root", .Str(layout.project_root.clone())) }
+    manifest
 }
 
 /// An error that no command of Python expects.
@@ -58,15 +83,8 @@ pub fn init(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Cl
         _ => if paths.name(root) is .Some(n) { n.to_owned() } else { "" }
     }
     let runtime = (chosen ?? "build123d").to_owned()
-    let manifest = json.obj([
-        ("name", .Str(name.clone())),
-        ("version", .Str(texts.version())),
-        ("created", .Str(clock.utc_iso())),
-        ("runtime", .Str(runtime.clone())),
-        ("versions", .Arr([])),
-    ])
-    if ctx.layout.configured() { manifest.set("project_root", .Str(root.clone())) }
-    let created = create_manifest(ctx, manifest, force) catch { e => fail internal(mut ctx, if files.is_dir(manifest_path) { "IsADirectoryError" } else { "OSError" }, e.message) }
+    let manifest = new_manifest(ctx.layout, name, runtime)
+    let created = create_manifest(ctx.layout, manifest, force) catch { e => fail internal(mut ctx, if files.is_dir(manifest_path) { "IsADirectoryError" } else { "OSError" }, e.message) }
     if !created {
         fail project.Stop.from_fault(project.layout.Fault.new(
             "already_initialized",

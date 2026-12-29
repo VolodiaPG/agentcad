@@ -56,6 +56,7 @@ def scrub(value, world, key=""):
     if not isinstance(value, str):
         return value
     text = value.replace(str(world.port), "PORT").replace(str(world.sink_port), "SINK")
+    text = re.sub(r"(HTTP Error \d+): [\w ]+", r"\1", text)  # only Python adds the service's reason
     text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?\+00:00", "TIME", text)
     text = re.sub(r'("(?:finished_at|seen)": )[0-9.e+]+', r"\1NUMBER", text)
     text = re.sub(r"\b(v|cfg)_[0-9a-f]{16}\b", r"\1_RANDOM", text)

@@ -1,28 +1,21 @@
 // `agentcad feedback` and `agentcad subscribe` (commands/feedback.py, subscribe.py, feedback_policy.py, session_log.py).
-//
-// Every upload goes to the Python command: it alone speaks HTTPS and words the failures.
 namespace cmd_feedback
-
-priv const URL: str = "https://agentcad.dev/api/feedback"
 
 priv const TEMPLATE: str = cmd_feedback.texts.TEMPLATE_MD
 
-priv const BRIEF_LIMIT: u64 = 2000
+priv const SUBSCRIBE_URL: str = "https://agentcad.dev/api/subscribe"
 
-/// `sys.version` and `platform.platform()` of the interpreter that goes with this program.
-priv fn interpreter() -> Option<(str, str)> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let python_ = std.sys.Env.var("AGENTCAD_PYTHON") ?? {
-        let here = (try std.sys.Process.self_path()).map { move p => paths.resolve(p) }.unwrap_or("")
-        let beside = paths.beside(here, "python")
-        if files.exists(beside) { beside.clone() } else { "python3" }
-    }
-    let script = "import json,platform,sys;print(json.dumps([sys.version,platform.platform()]))"
-    let (status, out) = host.capture([python_, "-I", "-c", script], []).ok()?
-    if status != 0 { return .None }
-    let value = json.parse(pyfmt.strip(text.utf8(out)?)).ok()?
-    let items = value.items()
-    if items.len() != 2 { return .None }
-    .Some((items[0].str()?.to_owned(), items[1].str()?.to_owned()))
+/// session_log.py `_environment_info`. Scripts run in the Python named here. Null: there is none.
+priv fn environment_info() -> json.Json needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let script = "import json,platform; print(json.dumps([sys.version,platform.platform()]))"
+    let found = host.capture(python.command(python.interpreter() ?? "/usr/bin/python3", script), []).ok()
+    let said: json.Json = if found is .Some((0, out)) { json.parse(text.lossy(out).trim_view()).unwrap_or(.Null) } else { .Null }
+    let items = said.items()
+    json.obj([
+        ("python_version", if items.len() == 2 { items[0].clone() } else { .Null }),
+        ("agentcad_version", .Str(texts.version())),
+        ("platform", if items.len() == 2 { items[1].clone() } else { .Null }),
+    ])
 }
 
 priv fn action(ctx: project.Ctx, words: [str]) -> str {
@@ -50,43 +43,34 @@ priv fn read_bytes(name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fai
     std.sys.Stdio.read_all_bytes(std.u64.MAX)?.into_vec()
 }
 
-/// The `json.load` check of a reviewed payload. It never returns Ok: a good payload is an upload.
-priv fn reviewed(ctx: project.Ctx, name: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
-    // Python has to read standard input itself.
-    if name == "-" { return project.Stop.Defer }
+/// The JSON object that a human reviewed.
+priv fn reviewed(ctx: project.Ctx, name: str) -> json.Json needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
     let text_ = match (try read_bytes(name)) {
         .Ok(data) => match usage.py.utf8(data) {
             .Ok(t) => usage.py.newlines(t)
-            .Err(why) => return reviewed_wrong(ctx, why)
+            .Err(why) => fail reviewed_wrong(ctx, why)
         }
-        .Err(e) => return reviewed_wrong(ctx, usage.py.os_error(e, name))
+        .Err(e) => fail reviewed_wrong(ctx, usage.py.os_error(e, name))
     }
     if text_.starts_with("\u{feff}") {
-        return reviewed_wrong(ctx, "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)")
+        fail reviewed_wrong(ctx, "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)")
     }
-    match json.parse(text_) {
-        .Err(why) => reviewed_wrong(ctx, why)
-        .Ok(value) => if !value.is_obj() || !value.truthy() { bad(ctx, "--send-diagnostics", "Reviewed payload must be a nonempty JSON object.") } else { project.Stop.Defer }
-    }
+    let value = match json.parse(text_) { .Ok(value) => value, .Err(why) => fail reviewed_wrong(ctx, why) }
+    if !value.is_obj() || !value.truthy() { fail bad(ctx, "--send-diagnostics", "Reviewed payload must be a nonempty JSON object.") }
+    value
+}
+
+/// Nothing was sent if the local copy can't be saved.
+priv fn unsaved(mut ctx: project.Ctx, move why: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    ctx.fail_(json.obj([
+        ("command", .Str("feedback")),
+        ("status", .Str("error")),
+        ("submitted", .Bool(false)),
+        ("message", .Str("Cannot save feedback in the build directory: ${why}. Nothing was sent.")),
+    ]))
 }
 
 priv fn reviewed_wrong(ctx: project.Ctx, move why: str) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } { bad(ctx, "--send-diagnostics", "Cannot read reviewed JSON: ${why}") }
-
-/// feedback_policy.py `sharing_policy`.
-priv fn policy(root: str, recipient: str) -> json.Json needs { std.sys.Fs } {
-    let saved = (if (try files.read_text(paths.join(root, ".agentcad/feedback-sharing.json"))).ok() is .Some(t) { json.parse(t).ok() } else { Option<json.Json>.None }) ?? json.Json.Null
-    let scope_ = paths.resolve(root).clone()
-    let enabled = (if saved.get("policy_version") is .Some(v) { seq.is(v.num(), 1.0) || seq.is(v.bool(), true) } else { false })
-        && seq.is(saved.bool_at("enabled"), true) && text.is(saved.str_at("recipient"), recipient) && seq.is(saved.str_at("scope"), scope_)
-    json.obj([
-        ("enabled", .Bool(enabled)),
-        ("policy_version", .Int(1i64)),
-        ("scope", .Str(scope_)),
-        ("recipient", .Str(text.copy(recipient))),
-        ("fields", json.arr(["summary", "agentcad_version"])),
-        ("brief_limit", .Int(BRIEF_LIMIT.to_i64())),
-    ])
-}
 
 priv fn line_break(c: u32) -> bool { match c { '\n' | '\r' | 11 | 12 | 28 | 29 | 30 | 133 | 8232 | 8233 => true, _ => false } }
 
@@ -119,7 +103,7 @@ priv fn summary(report: str) -> str {
 }
 
 /// `SessionLogger.get_session_bundle`. Python stops on a damaged line of the log; such a line is left out here.
-priv fn bundle_(root: str, title: str, max: i64, python_: (str, str)) -> json.Json needs { std.sys.Fs } {
+priv fn bundle_(root: str, title: str, max: i64) -> json.Json needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let log = (try files.read(paths.join(root, ".agentcad/session.jsonl"))).map { move b => text.lossy(b).clone() }.unwrap_or("")
     let entries = {
         let out: Vec<json.Json> = []
@@ -166,27 +150,11 @@ priv fn bundle_(root: str, title: str, max: i64, python_: (str, str)) -> json.Js
                 ("total_retries", .Int(retries.to_i64())),
             ]),
         ),
-        (
-            "environment",
-            json.obj([
-                ("python_version", .Str(python_.0.clone())),
-                ("agentcad_version", .Str(texts.version())),
-                ("platform", .Str(python_.1.clone())),
-            ]),
-        ),
+        ("environment", environment_info()),
     ])
 }
 
 priv fn bundle_status(e: json.Json) -> str { (e.at("result").str_at("status") ?? "").to_owned() }
-
-/// `uuid4().hex`.
-priv fn random_hex() -> Option<str> needs { host.C } {
-    let bytes = host.random(16)
-    if bytes.len() != 16 { return .None }
-    bytes[6] = (bytes[6] & 0x0f) | 0x40
-    bytes[8] = (bytes[8] & 0x3f) | 0x80
-    .Some(std.enc.hex_str(bytes))
-}
 
 priv fn template(mut ctx: project.Ctx, output: Option<view str>) needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
     let response = json.obj([
@@ -238,15 +206,9 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     if diagnostics && send {
         fail usage_error(ctx, "--diagnostics only prepares a local preview; review it before --send-diagnostics FILE --send.")
     }
-    let recipient = if std.sys.Env.var("AGENTCAD_FEEDBACK_URL") is .Some(u) && !u.is_empty() { u } else { URL.clone() }
+    let recipient = viewer.feedback_url()
     let root = ctx.layout.build_root.clone()
-    // Decide about an upload before anything is written, and before standard input is read.
-    let automatic = file.is_none()
-        && (if message is .Some(m) { std.text.char_count(m) <= BRIEF_LIMIT && !pyfmt.strip(m).is_empty() } else { false }) && seq.is(policy(root, recipient).get("enabled"), .Bool(true))
     let reviewing = args.str("send_diagnostics")
-    let usable = recording && output.is_none() && !(message.is_some() && file.is_some()) && reviewing.is_none()
-    if usable && !local && !diagnostics && (send || automatic) { fail project.Stop.Defer }
-    let python_: Option<(str, str)> = if usable { match interpreter() { .Some(p) => .Some(p), .None => fail project.Stop.Defer } } else { .None }
     if recording { agent_setup.preflight(ctx)? }
     if reviewing is .Some(reviewing) {
         if !send || message.is_some() || file.is_some() || show || output.is_some() || diagnostics || local {
@@ -255,7 +217,8 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
                 "Use --send-diagnostics FILE --send alone, after human review and authorization of the complete payload.",
             )
         }
-        fail reviewed(ctx, reviewing)
+        let payload = reviewed(ctx, reviewing)?
+        return match cmd_feedback.upload.deliver(root, payload) { .Ok(answer) => ctx.emit(answer), .Err(why) => fail unsaved(mut ctx, why) }
     }
     if (show || (message.is_none() && file.is_none())) && (send || diagnostics || local) {
         fail usage_error(ctx, "Provide a MESSAGE or --file for recording, preview, or one-off sharing.")
@@ -283,9 +246,8 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     if pyfmt.strip(message).is_empty() {
         fail usage_error(ctx, "Feedback cannot be empty. Write an observation or fill in a report with --template.")
     }
-    let .Some(python_) = python_ else { fail project.Stop.Defer }
     let folder = paths.join(paths.join(root, ".agentcad"), "feedback")
-    match agent_setup.make_dirs(folder) { .Ok(v) => v, .Err(_) => fail project.Stop.Defer }
+    if agent_setup.make_dirs(folder) is .Err(why) { fail unsaved(mut ctx, why) }
     let now = clock.utc_iso()
     let stamp = {
         let out = ""
@@ -297,15 +259,17 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
         }
         out
     }
-    let .Some(id) = random_hex() else { fail project.Stop.Defer }
+    let id = versioning.uuid4_hex() catch { e => fail unsaved(mut ctx, e.message) }
     let bundle_file = paths.join(folder, "${stamp}Z-${id}.json")
     let title = if is_report { summary(message) } else { message.clone() }
-    let saved = bundle_(root, title, args.int("max_entries") ?? 10, python_)
+    let saved = bundle_(root, title, args.int("max_entries") ?? 10)
     if is_report {
         saved.set("report", .Str(message.clone()))
         saved.set("report_format", .Str("markdown"))
     }
-    files.write(bundle_file, "${saved.dumps_indent(2)}\n") catch { _ => fail project.Stop.Defer }
+    if cmd_feedback.upload.save(bundle_file, saved) is .Err(why) { fail unsaved(mut ctx, why) }
+    let sharing = cmd_feedback.upload.policy(root, recipient)
+    let automatic = sharing.at("enabled").truthy() && !is_report && std.text.char_count(message) <= cmd_feedback.upload.BRIEF_LIMIT
     let response = json.obj([
         ("command", .Str("feedback")),
         ("status", .Str("success")),
@@ -314,9 +278,15 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
         ("submitted", .Bool(false)),
         ("discord", json.Json.Null),
         ("neon_row_id", json.Json.Null),
-        ("sharing", policy(root, recipient)),
+        ("sharing", sharing),
         ("mode", .Str(if diagnostics { "diagnostic_preview" } else { "observation" })),
     ])
+    if !local && !diagnostics && (send || automatic) {
+        // An upload has the text and the version, and nothing of the session.
+        let brief = json.obj([("summary", .Str(message.clone())), ("agentcad_version", .Str(texts.version()))])
+        match cmd_feedback.upload.deliver(root, brief) { .Ok(answer) => response.update(answer), .Err(why) => fail unsaved(mut ctx, why) }
+        response.set("bundle_file", .Str(bundle_file.clone()))
+    }
     if diagnostics {
         response.set("payload", saved.clone())
         response.set("recipient", .Str(recipient.clone()))
@@ -335,8 +305,8 @@ priv fn run_unreadable(mut ctx: project.Ctx, move why: str) -> project.Stop need
     bad(ctx, "--file", "Cannot read report as UTF-8: ${why}. Convert the file to UTF-8 before submitting.")
 }
 
-/// A valid address is an upload. An invalid one is refused here.
-pub fn subscribe(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Stdio } fails { project.Stop } {
+/// Signs an address up. The service then asks its owner to confirm.
+pub fn subscribe(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
     ctx.quiet = true
     let email: view str = args.str("email") ?? ""
     let normalised = pyfmt.strip(email).lower()
@@ -356,7 +326,7 @@ pub fn subscribe(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Stdio
         }
         found
     } && !local.is_empty() && !more && inner_dot
-    if valid && std.text.char_count(normalised) <= 254 { fail project.Stop.Defer }
+    if valid && std.text.char_count(normalised) <= 254 { return sign_up(normalised)? }
     // This command has no project options, so Python adds no project fields.
     project.say(json.obj([
         ("command", .Str("subscribe")),
@@ -364,4 +334,21 @@ pub fn subscribe(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Stdio
         ("error", .Str("Invalid email address: ${usage.py.repr(email)}")),
     ]).dumps())
     fail .Exit(1)
+}
+
+priv fn sign_up(address: str) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let url = if std.sys.Env.var("AGENTCAD_SUBSCRIBE_URL") is .Some(u) && !u.is_empty() { u } else { SUBSCRIBE_URL.clone() }
+    let payload = json.obj([("email", .Str(text.copy(address))), ("source", .Str("cli")), ("agent_context", environment_info())])
+    match cmd_feedback.upload.post(url, [], payload) {
+        .Ok(body) => project.say(json.obj([
+            ("command", .Str("subscribe")),
+            ("status", .Str("success")),
+            ("email", .Str(text.copy(address))),
+            ("remote", body),
+        ]).dumps())
+        .Err(why) => {
+            project.say(json.obj([("command", .Str("subscribe")), ("status", .Str("error")), ("error", .Str(why)), ("remote", .Null)]).dumps())
+            fail .Exit(1)
+        }
+    }
 }

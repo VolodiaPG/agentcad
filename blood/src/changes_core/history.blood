@@ -208,7 +208,8 @@ priv fn ChangeHistory.checks(change_history: ChangeHistory, record: Record) -> j
 
 priv fn checks_list(receipt: json.Json, name: str) -> json.Json { .Arr(receipt.at(name).items().to_vec()) }
 
-priv fn ChangeHistory.describe(change_history: ChangeHistory, revision: str, selection: json.Json, state: json.Json) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
+/// `_show`: one revision, with a selection that was read before.
+pub fn ChangeHistory.describe(change_history: ChangeHistory, revision: str, selection: json.Json, state: json.Json) -> json.Json needs { std.sys.Fs } fails { versioning.Error } {
     let record = change_history.record(revision)?
     let request = record.saved.at("request")
     let outcome = record.saved.at("outcome")

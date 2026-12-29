@@ -32,6 +32,9 @@ def specs(folder):
     for name, spec in SPECS.items():
         (folder / f"{name}.json").write_text(json.dumps(spec))
     (folder / "broken.json").write_text('{"features": [}')
+    (folder / "marked.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(GOOD_SPEC).encode())
+    (folder / "wide.json").write_text(json.dumps(GOOD_SPEC), encoding="utf-16")
+    (folder / "latin.json").write_bytes(b'{"spec_id": "\xe9"}')
 
 
 def configured_spec(folder):
@@ -55,6 +58,10 @@ CASES += [case(f"on {name}", specs, name, "good.json") for name in
            "part.xyz", "folder.step", "absent.step", "open_shell.step", "holes.brep")]
 CASES += [
     case("placed-brep", specs, "holes.brep", "placed.json"),
+    case("marked", specs, "holes.step", "marked.json"),
+    # Python reads UTF-16 too, and stops with a traceback at bytes that are no text and at a file that it can't read.
+    case("wide", specs, "holes.step", "wide.json", native={"exit": 1, "status": "invalid_spec"}),
+    case("latin", specs, "holes.step", "latin.json", native={"exit": 1, "status": "invalid_spec"}),
     case("no-spec", specs, "holes.step", "absent.json"),
     case("spec-folder", specs, "holes.step", "below"),
     case("spec-missing", specs, "holes.step"),

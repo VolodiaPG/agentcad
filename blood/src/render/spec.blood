@@ -10,9 +10,6 @@ priv const SORTED: str = "back, bottom, front, iso, left, lower_iso, right, top"
 
 priv fn named(word: str) -> bool { seq.any(NAMED_VIEWS, { v => v == word }) }
 
-/// Python's `float()`, without its underscores between digits, which the caller hands over.
-pub fn float(text_: str) -> Option<f64> { text.float(text_.trim_view()) }
-
 /// `parse_view_spec`. An angle that is not finite is refused: Python stops with a traceback when it names the file.
 pub fn parse_view_spec(spec: str) -> Result<Vec<render.scene.View>, str> {
     let parts: Vec<str> = [p.trim_view().to_owned() for p in std.text.split_views(spec, ",")]
@@ -40,7 +37,7 @@ pub fn parse_view_spec(spec: str) -> Result<Vec<render.scene.View>, str> {
 }
 
 priv fn parse_view_spec_angle(a: str, e: str) -> Option<render.scene.View> {
-    match (float(a), float(e)) {
+    match (usage.py.float(a), usage.py.float(e)) {
         (.Some(a), .Some(e)) if a.is_finite() && e.is_finite() => .Some(.Angle(a, e))
         _ => .None
     }
