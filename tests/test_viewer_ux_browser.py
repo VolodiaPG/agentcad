@@ -486,3 +486,116 @@ def test_overlay_unnamed_previous_and_two_file_spec_close(engine, runner, isolat
         finally:
             browser.close()
             live.stop_service()
+
+
+@pytest.mark.browser
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_phone_layout_keeps_the_model_in_view(engine, runner, isolated_dir, monkeypatch):
+    """On a phone in portrait the panels are sheets under the model, never on top of it."""
+    if os.environ.get("AGENTCAD_BROWSER_SMOKE") != "1":
+        pytest.skip("set AGENTCAD_BROWSER_SMOKE=1")
+    from playwright.sync_api import sync_playwright
+
+    monkeypatch.setenv("AGENTCAD_VIEWER_HOME", str(isolated_dir / "runtime"))
+    _invoke(runner, "init", "--name", "phone-smoke", "--no-agent-setup")
+    script = isolated_dir / "assembly.py"
+    for label, height, options in (("v1-base", 8, ["--no-diff"]), ("v2-base", 12, [])):
+        script.write_text(
+            'show_object(Box(40, 30, 8), id="base", name="Base")\n'
+            f'show_object(Pos(0, 0, 8) * Box(14, 14, {height}), id="lid", name="Lid")\n'
+        )
+        built = _invoke(runner, "run", "assembly.py", "--label", label, "--no-preview", "--no-daemon", *options)
+
+    with sync_playwright() as playwright:
+        browser = getattr(playwright, engine).launch(headless=True)
+        context = browser.new_context(viewport={"width": 360, "height": 707}, is_mobile=True, has_touch=True)
+        page = context.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        try:
+            page.goto(built["project_viewer"]["url"])
+            frame = _wait_for_active_frame(page)
+
+            def box(selector):
+                return frame.locator(selector).bounding_box()
+
+            def settle():
+                frame.wait_for_timeout(150)
+
+            def assert_canvas_ends_at(selector):
+                canvas, sheet = box("#canvas"), box(selector)
+                assert canvas["width"] == 360
+                assert canvas["y"] + canvas["height"] == pytest.approx(sheet["y"], abs=1.5)
+
+            # The shell shows the status, and the menu holds the other items.
+            assert "Up to date" in page.locator("#status").inner_text()
+            assert page.locator("#feedback-toggle").is_hidden()
+            page.tap("#menu-toggle")
+            assert page.locator("#feedback-toggle").is_visible()
+            assert page.locator("#snapshot").is_visible()
+            page.touchscreen.tap(180, 600)
+            assert page.locator("#feedback-toggle").is_hidden()
+
+            # The part list starts closed, so the model gets most of the screen.
+            frame.tap("#btn-single-b")
+            frame.tap("#pause-btn")
+            settle()
+            assert frame.locator("#part-control-rows").is_hidden()
+            assert box("#canvas")["height"] > 707 * 0.6
+            assert_canvas_ends_at("#part-controls")
+            assert box("#modes")["height"] < 50
+            closed = frame.evaluate("window.agentcadViewer.captureState()")
+
+            frame.tap("#part-sheet-toggle")
+            settle()
+            assert frame.locator("#part-sheet-toggle").get_attribute("aria-expanded") == "true"
+            assert_canvas_ends_at("#part-controls")
+            assert not _boxes_overlap(box("#part-controls"), box("#viewer-tools"))
+            frame.tap('#part-controls [data-part-id="lid"] [data-action="hide"]')
+            opened = frame.evaluate("window.agentcadViewer.captureState()")
+            assert opened["partsOpen"] is True and opened["hidden"] == ["lid"]
+
+            # A rebuild restores the open sheet and the same camera, and closing the sheet returns the first view.
+            frame.tap("#part-sheet-toggle")
+            settle()
+            again = frame.evaluate("window.agentcadViewer.captureState()")
+            assert math.dist(again["position"], closed["position"]) < 1e-3
+            frame.evaluate("saved => window.agentcadViewer.restoreState(saved)", {**opened, "hidden": []})
+            settle()
+            restored = frame.evaluate("window.agentcadViewer.captureState()")
+            assert restored["partsOpen"] is True
+            assert math.dist(restored["position"], opened["position"]) < 1e-3
+            frame.tap("#part-sheet-toggle")
+
+            # Previous is above Current, and a tap in the lower half pins Current.
+            frame.tap("#btn-side")
+            settle()
+            canvas = box("#canvas")
+            middle = canvas["y"] + canvas["height"] / 2
+            assert box("#label-left")["y"] < middle < box("#label-right")["y"]
+            frame.tap("#comment-toggle-btn")
+            settle()
+            assert box("#comments-panel")["width"] == 360
+            assert_canvas_ends_at("#comments-panel")
+            frame.tap("#new-comment-btn")
+            settle()
+            assert not _boxes_overlap(box("#comment-placement-hud"), box("#modes"))
+            frame.tap("#cancel-placement-btn")
+            assert frame.evaluate("window.agentcadViewer.reviewDebugState().placement") is None
+            for role, share in (("a", 0.25), ("b", 0.75)):
+                frame.tap("#new-comment-btn")
+                settle()
+                canvas = box("#canvas")
+                page.touchscreen.tap(180, canvas["y"] + canvas["height"] * share)
+                settle()
+                assert frame.evaluate("window.agentcadViewer.reviewDebugState().pending_anchor?.role") == role
+                canvas, target = box("#canvas"), box("#comment-target-preview")
+                assert target["y"] + target["height"] / 2 == pytest.approx(
+                    canvas["y"] + canvas["height"] * share, abs=canvas["height"] * 0.1)
+                assert_canvas_ends_at("#comments-panel")
+                frame.tap("#cancel-comment-btn")
+            assert not errors
+        finally:
+            browser.close()
+            live.stop_service()

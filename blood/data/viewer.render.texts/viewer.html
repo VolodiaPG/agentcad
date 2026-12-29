@@ -2,6 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <link rel="icon" type="image/svg+xml" href="__FAVICON_URL__">
 <title>agentcad viewer</title>
@@ -92,12 +93,12 @@
   #overlay-controls {
     position: absolute; top: var(--controls-top, calc(var(--topbar-height, 48px) + 12px)); left: 12px;
     max-width: calc(var(--viewer-width, 100vw) - 24px); box-sizing: border-box;
-    background: rgba(255,255,255,0.92); padding: 10px 14px;
+    background: rgba(255,255,255,0.92); padding: 14px;
     border-radius: 6px; font-size: 12px; color: #333;
     box-shadow: 0 2px 8px rgba(0,0,0,0.1); user-select: none;
-    display: none; z-index: 20;
+    display: none; row-gap: 4px; z-index: 20;
   }
-  #overlay-controls .row { margin: 4px 0; display: flex; align-items: center; gap: 8px; }
+  #overlay-controls .row { display: flex; align-items: center; gap: 8px; }
   #overlay-controls .swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
   #overlay-controls input[type=range] { width: 120px; }
   #agent-view {
@@ -171,6 +172,7 @@
     padding: 10px 12px; border-bottom: 1px solid rgba(0,0,0,0.08);
   }
   #part-controls h3 { margin: 0; font-size: 13px; font-weight: 700; }
+  #part-controls #part-sheet-toggle { display: none; }
   #part-controls .actions { display: flex; gap: 6px; align-items: center; }
   #part-controls .actions button { white-space: nowrap; }
   #part-controls .handoff {
@@ -408,6 +410,9 @@
     padding: 2px 5px; border: 1px solid rgba(255,255,255,.4); border-radius: 4px;
     background: rgba(255,255,255,.1); color: #fff; font: 10px monospace;
   }
+  #comment-placement-hud #cancel-placement-btn {
+    padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer;
+  }
   #overlay-pin-target {
     display: none; align-items: center; gap: 5px;
     padding: 2px 6px; border-radius: 6px; background: rgba(255,255,255,0.08);
@@ -539,6 +544,124 @@
   #comment-composer .actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 7px; }
   #submit-review-btn { margin: 10px 12px 12px; }
   #comments-empty { color: #667085; padding: 18px 8px; font-size: 12px; line-height: 1.5; }
+
+  /* Phones: modes on top, tools at the bottom, and one panel at a time as a
+     sheet above the tools. The model keeps the space between them.
+     phoneLayout in the script uses the same width. */
+  @media (max-width: 599px) {
+    body { --tools-height: 60px; }
+    #canvas { top: var(--canvas-top, 44px); }
+
+    #viewer-topbar { padding: 0; gap: 0; flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
+    #modes {
+      position: relative; order: -1; margin: 0; flex: 0 0 auto; flex-wrap: nowrap;
+      overflow-x: auto; scrollbar-width: none; border-radius: 0; background: #fff;
+      box-shadow: 0 1px 0 rgba(0,0,0,0.12);
+    }
+    #modes::-webkit-scrollbar { display: none; }
+    #modes button { flex: 0 0 auto; height: 44px; padding: 0 14px; font-size: 13px; }
+    #modes button.disabled { order: 1; }
+    #label-left { align-self: flex-start; margin: 8px 0 0 8px; max-width: calc(100% - 160px); }
+    body.split-open #label-left {
+      left: 0; top: var(--canvas-top, 44px); max-width: calc(100% - 160px);
+    }
+    #label-left .label-copy-btn { padding: 6px 10px; font-size: 11px; }
+    #label-right {
+      left: 8px; top: calc(var(--canvas-top, 44px) + var(--viewer-height, 100vh) / 2 + 8px);
+      max-width: calc(100% - 16px);
+    }
+    #divider {
+      top: calc(var(--canvas-top, 44px) + var(--viewer-height, 100vh) / 2); bottom: auto; left: 0;
+      width: 100%; height: 1px;
+    }
+    #pause-btn, #export-gif-btn { top: calc(var(--canvas-top, 44px) + 8px); bottom: auto; height: 36px; }
+    #pause-btn { right: 8px; width: 36px; line-height: 36px; }
+    #export-gif-btn { right: 52px; border-radius: 18px; }
+    #export-progress { top: calc(var(--canvas-top, 44px) + 52px); bottom: auto; right: 8px; }
+    body.placing-comment #pause-btn, body.placing-comment #export-gif-btn { display: none; }
+    #info { left: 8px; right: 8px; bottom: calc(var(--dock-height, 60px) + 10px); text-align: center; pointer-events: none; }
+    #viewer-banners {
+      left: 8px; right: 8px; bottom: calc(var(--dock-height, 60px) + 8px); max-width: none; align-items: stretch;
+    }
+    #section-controls { width: auto; max-width: none; }
+    #section-controls button, #section-controls .sec-axes button { min-height: 36px; padding: 0 14px; font-size: 12px; }
+    #section-controls input[type=range] { height: 32px; }
+
+    /* The bottom padding keeps the buttons clear of the system gesture bar. */
+    #viewer-tools {
+      position: fixed; left: 0; right: 0; bottom: 0; height: var(--tools-height); box-sizing: border-box;
+      padding: 6px 8px 14px; background: #fff; border-top: 1px solid #d9dee7;
+    }
+    #viewer-tools button { flex: 1 1 auto; height: 40px; padding: 0 6px; box-shadow: none; }
+
+    #part-controls, #overlay-controls, #spec-panel, #comments-panel {
+      position: fixed; top: auto; left: 0; right: 0; bottom: var(--tools-height);
+      width: auto; max-width: none; box-sizing: border-box; background: #fff;
+      border: 0; border-top: 1px solid #d9dee7; border-radius: 12px 12px 0 0;
+      box-shadow: 0 -2px 12px rgba(0,0,0,0.10);
+    }
+    body.spec-open #part-controls,
+    body:has(#comments-panel.open) :is(#part-controls, #overlay-controls, #spec-panel) { display: none !important; }
+
+    #part-controls { max-height: 45vh; }
+    #part-controls .head {
+      position: sticky; top: 0; z-index: 1; padding: 6px 8px 6px 14px; border-bottom: 0; background: #fff;
+    }
+    #part-controls h3 { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #part-controls button { min-height: 36px; padding: 0 10px; font-size: 12px; }
+    #part-controls .head .actions { position: relative; z-index: 1; }
+    #part-controls #part-sheet-toggle { display: block; order: -1; min-height: 0; padding: 0; border: 0; background: none; }
+    #part-sheet-toggle::before { content: '\25B4'; display: inline-block; font-size: 14px; }
+    #part-controls.expanded #part-sheet-toggle::before { content: '\25BC'; }
+    /* The whole header opens and closes the sheet. */
+    #part-sheet-toggle::after { content: ''; position: absolute; inset: 0; }
+    #part-controls .handoff { margin: 0 10px 10px; }
+    #part-controls:not(.expanded) :is(.rows, .foot) { display: none; }
+    #part-controls .rows { padding-top: 4px; }
+    #part-controls .part-row > div:not(.row-actions) { display: contents; }
+    #part-controls .name { grid-area: 1 / 2; justify-self: start; max-width: 100%; }
+    #part-controls .row-actions { grid-area: 1 / 3; }
+    #part-controls .sub { grid-area: 2 / 2 / auto / -1; margin: 0; font-size: 11px; }
+
+    #overlay-controls { padding: 10px 14px; grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; }
+    #overlay-controls .row { min-height: 36px; }
+    #overlay-controls .row > span:not(.swatch) { display: none; }
+    #overlay-controls .swatch { flex: 0 0 auto; }
+    #overlay-controls label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #overlay-controls input[type=range] { width: 96px; }
+
+    #spec-panel { height: 50vh; overflow: hidden; }
+    #spec-panel .head { padding: 10px 12px; }
+    #spec-panel .verdict { margin-bottom: 8px; }
+    #spec-panel .stat { padding: 6px 8px; }
+    #close-spec-btn { min-height: 36px; }
+
+    #comments-panel { max-height: 50vh; overflow: auto; }
+    #comments-panel .head { padding: 8px 12px; border-bottom: 0; }
+    #comments-panel button { min-height: 36px; padding: 0 12px; font-size: 12px; }
+    #comment-tools { padding: 0 12px 10px; }
+    #comments-panel #new-comment-btn { min-height: 40px; }
+    #comment-status:empty { display: none; }
+    #comments-empty { padding: 4px 2px 10px; }
+    /* A 16px field stops iOS from zooming the page when it gets the focus. */
+    #comments-panel :is(textarea, select) { font-size: 16px; }
+    /* Placement needs the model, so only the status line stays. */
+    body.placing-comment #comments-panel :is(.head, #new-comment-btn, #comments-list, #submit-review-btn) { display: none !important; }
+    body.placing-comment #comment-tools { padding: 10px 14px; border: 0; }
+    body.placing-comment #comment-placement-hint { display: none; }
+    #comment-placement-hud { width: max-content; }
+    #comment-placement-hud kbd { display: none; }
+    #comment-placement-hud #cancel-placement-btn, #overlay-pin-target button {
+      min-height: 36px; padding: 0 12px; border: 1px solid rgba(255,255,255,.4); border-radius: 6px;
+    }
+    #cancel-placement-btn::first-letter { text-transform: uppercase; }
+    /* The composer needs the space of the list. */
+    #comments-panel:has(#comment-composer.open) :is(.head, #comment-tools, #comments-list, #submit-review-btn) { display: none !important; }
+
+    #agent-view, #parts-view { top: var(--topbar-height, 44px); bottom: var(--tools-height); padding: 12px; }
+    #agent-view .agent-state-grid { grid-template-columns: 100px minmax(0, 1fr); }
+    #parts-view .panel { padding: 14px; }
+  }
 </style>
 </head>
 <body>
@@ -629,6 +752,7 @@
 <div id="part-controls">
   <div class="head">
     <h3 id="part-controls-heading">Part controls</h3>
+    <button id="part-sheet-toggle" type="button" aria-expanded="false" aria-controls="part-control-rows" aria-label="Show or hide the part list"></button>
     <div class="actions">
       <button id="ghost-rest-btn" title="Make non-selected parts transparent">Ghost rest</button>
       <button id="reset-parts-btn" title="Show every part and clear isolate state">Reset</button>
@@ -722,7 +846,7 @@
     <button type="button" data-overlay-target="a" id="overlay-target-a">Previous</button>
     <button type="button" data-overlay-target="b" id="overlay-target-b">Current</button>
   </div>
-  <kbd>Esc</kbd><span>cancel</span>
+  <button id="cancel-placement-btn" type="button"><kbd>Esc</kbd> <span>cancel</span></button>
 </div>
 <div id="comment-target-preview"></div>
 <div id="comment-pins"></div>
@@ -799,6 +923,9 @@ const PREVIOUS_PARTS = __COMMENT_PARTS_JSON__;
 const COMMENT_PARTS = [...new Map([...PREVIOUS_PARTS, ...PARTS].map(p => [p.id, p])).values()];
 
 const hasB = MODEL_B_URL.length > 0;
+// Same width as the phone styles: the panels are sheets at the bottom.
+const phoneLayout = window.matchMedia('(max-width: 599px)');
+const touchInput = window.matchMedia('(pointer: coarse)');
 const liveProject = parent !== window && new URLSearchParams(location.search).get('live') === '1';
 const hasAgentImgs = PREVIEW_PNG_URL.length > 0 || DIFF_SIDE_PNG_URL.length > 0 || DIFF_OVERLAY_PNG_URL.length > 0 || DIFF_VOLUME_PNG_URL.length > 0;
 const hasAgentState = Boolean(PART_REVIEW);
@@ -853,6 +980,7 @@ function currentModelIdentityKey() {
 function captureLiveState() {
   return {
     commentsOpen: document.getElementById('comments-panel').classList.contains('open'),
+    partsOpen: document.getElementById('part-controls').classList.contains('expanded'),
     selectedCommentId,
     modelKey: currentModelIdentityKey(),
     mode: currentMode, hasB,
@@ -896,7 +1024,12 @@ function restoreLiveState(state, { handoff = false } = {}) {
   if (state.hasB && !hasB && mode === 'single-b') mode = 'single-a';
   const button = [...document.querySelectorAll('#modes button')].find(b => b.dataset.mode === mode);
   const fallback = !button || isModeButtonDisabled(button);
+  setPartSheet(Boolean(state.partsOpen));
   setMode(fallback ? (hasB ? 'single-b' : 'single-a') : mode);
+  // Open the sheets before the camera is set: on phones they change the canvas
+  // shape, and that moves the camera.
+  selectedCommentId = state.selectedCommentId || null;
+  if (state.commentsOpen && !['parts', 'agent-view'].includes(currentMode)) setCommentPanel(true, { preserveCamera: true });
   setAutoRotate(false);
   setPanMode(Boolean(state.panEnabled));
   const vector = v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
@@ -928,8 +1061,6 @@ function restoreLiveState(state, { handoff = false } = {}) {
   if (state.section && typeof state.section === 'object') {
     setSectionState(state.section);
   }
-  selectedCommentId = state.selectedCommentId || null;
-  if (state.commentsOpen && !['parts', 'agent-view'].includes(currentMode)) setCommentPanel(true, { preserveCamera: true });
   renderReviewComments();
   publishViewerDebugState();
   return fallback;
@@ -1406,8 +1537,17 @@ function makeStaticPartRow(part) {
   return li;
 }
 
+// Only phones have a closed state. Wider windows always show the list.
+function setPartSheet(open) {
+  document.getElementById('part-controls').classList.toggle('expanded', open);
+  document.getElementById('part-sheet-toggle').setAttribute('aria-expanded', String(open));
+}
+
 function setupPartControls() {
   setupPartHandoff();
+  document.getElementById('part-sheet-toggle').addEventListener('click', () => {
+    setPartSheet(!document.getElementById('part-controls').classList.contains('expanded'));
+  });
   const rows = document.getElementById('part-control-rows');
   rows.innerHTML = '';
   document.getElementById('part-controls-heading').textContent = hasGroups
@@ -1835,17 +1975,12 @@ function commentableModel(event=null) {
   }
   if (currentMode === 'side-by-side' && event) {
     const rect = canvas.getBoundingClientRect();
-    const halfWidth = rect.width / 2;
-    const isRight = event.clientX >= rect.left + halfWidth;
+    const second = splitHalf('b', rect);
+    const role = event.clientX >= second.left && event.clientY >= second.top ? 'b' : 'a';
     return {
-      model: isRight ? reviewSplitModelB : reviewSplitModelA,
-      role: isRight ? 'b' : 'a',
-      viewport: {
-        left: rect.left + (isRight ? halfWidth : 0),
-        top: rect.top,
-        width: halfWidth,
-        height: rect.height,
-      },
+      model: role === 'b' ? reviewSplitModelB : reviewSplitModelA,
+      role,
+      viewport: splitHalf(role, rect),
     };
   }
   return { model: null, role: null };
@@ -2783,17 +2918,10 @@ function updateCommentPins() {
 function projectCommentPoint(world, role, rect=canvas.getBoundingClientRect()) {
   const projected = world.clone().project(camera);
   if (projected.z < -1 || projected.z > 1) return null;
-  if (currentMode === 'side-by-side') {
-    const halfWidth = rect.width / 2;
-    const left = rect.left + (role === 'b' ? halfWidth : 0);
-    return {
-      x: left + (projected.x + 1) * halfWidth / 2,
-      y: rect.top + (-projected.y + 1) * rect.height / 2,
-    };
-  }
+  const view = currentMode === 'side-by-side' ? splitHalf(role, rect) : rect;
   return {
-    x: rect.left + (projected.x + 1) * rect.width / 2,
-    y: rect.top + (-projected.y + 1) * rect.height / 2,
+    x: view.left + (projected.x + 1) * view.width / 2,
+    y: view.top + (-projected.y + 1) * view.height / 2,
   };
 }
 
@@ -2885,6 +3013,7 @@ function setupReviewComments() {
   document.getElementById('close-comments-btn').addEventListener('click', () => setCommentPanel(false));
   document.getElementById('new-comment-btn').addEventListener('click', beginCommentPlacement);
   document.getElementById('cancel-comment-btn').addEventListener('click', cancelCommentPlacement);
+  document.getElementById('cancel-placement-btn').addEventListener('click', cancelCommentPlacement);
   document.getElementById('save-comment-btn').addEventListener('click', () => savePendingComment());
   document.getElementById('send-comment-btn').addEventListener('click', () => savePendingComment({ send: true }));
   document.getElementById('comment-part-select').addEventListener('change', event => {
@@ -3675,21 +3804,84 @@ if (typeof ResizeObserver !== 'undefined') {
   const bannersEl = document.getElementById('viewer-banners');
   if (bannersEl) new ResizeObserver(updateTopbarMetrics).observe(bannersEl);
 }
-function resize() {
+// The Previous ('a') or Current ('b') half of a split view in the area of rect.
+// Phones put one above the other, because half of a phone's width is too narrow.
+function splitHalf(role, { left, top, width, height }) {
+  const second = role === 'b';
+  if (phoneLayout.matches) {
+    const half = Math.floor(height / 2);
+    return { left, top: top + (second ? half : 0), width, height: second ? height - half : half };
+  }
+  const half = Math.floor(width / 2);
+  return { left: left + (second ? half : 0), top, width: second ? width - half : half, height };
+}
+
+// Half of the view angle that decides how far away a model must be to fit.
+function fitHalfAngle() {
+  // Parts and Agent views hide the canvas, making its client size zero even
+  // when model loading is still in progress. The renderer retains its size.
+  const { x: width, y: height } = renderer.getSize(new THREE.Vector2());
+  const view = splitMode ? splitHalf('a', { left: 0, top: 0, width, height }) : { width, height };
+  const halfFov = THREE.MathUtils.degToRad(camera.fov / 2);
+  return Math.min(halfFov, Math.atan(Math.tan(halfFov) * view.width / view.height));
+}
+
+// The space between the modes and the tools or open sheet of the phone layout.
+function phoneCanvasArea() {
+  const top = Math.ceil(document.getElementById('modes').getBoundingClientRect().bottom);
+  let bottom = window.innerHeight;
+  for (const id of ['viewer-tools', 'part-controls', 'overlay-controls', 'spec-panel', 'comments-panel']) {
+    const rect = document.getElementById(id).getBoundingClientRect();
+    if (rect.height > 0) bottom = Math.min(bottom, Math.floor(rect.top));
+  }
+  return { top, height: Math.max(1, bottom - top) };
+}
+
+let framedHalfAngle = null;
+// With keepFraming, a model that fits the canvas still fits after the canvas
+// changes shape. A canvas that stays wider than tall needs no camera move.
+function resize({ keepFraming = phoneLayout.matches } = {}) {
   // Must NOT pass updateStyle=false here — that leaves the canvas CSS at its
   // previous size and the canvas ends up 2x the viewport on high-DPR displays,
   // pushing the model off-screen.
+  const phone = phoneLayout.matches;
   const specEl = document.getElementById('spec-panel');
-  const specWidth = currentMode === "spec" && hasReview ? (specEl?.offsetWidth || 396) : 0;
+  const specWidth = !phone && currentMode === "spec" && hasReview ? (specEl?.offsetWidth || 396) : 0;
   const panel = document.getElementById('comments-panel');
-  const commentWidth = panel.classList.contains('open') ? panel.offsetWidth : 0;
+  const commentWidth = !phone && panel.classList.contains('open') ? panel.offsetWidth : 0;
   const width = Math.max(1, window.innerWidth - specWidth - commentWidth);
   panel.style.right = `${specWidth}px`;
   document.body.style.setProperty('--viewer-width', `${width}px`);
-  renderer.setSize(width, window.innerHeight);
+  const { top, height } = phone ? phoneCanvasArea() : { top: 0, height: window.innerHeight };
+  document.body.style.setProperty('--canvas-top', `${top}px`);
+  document.body.style.setProperty('--viewer-height', `${height}px`);
+  document.body.style.setProperty('--dock-height', `${window.innerHeight - top - height}px`);
+  const size = renderer.getSize(new THREE.Vector2());
+  if (size.x !== width || size.y !== height) renderer.setSize(width, height);
+  const halfAngle = fitHalfAngle();
+  if (keepFraming && framedHalfAngle && halfAngle !== framedHalfAngle) {
+    camera.position.sub(controls.target)
+      .multiplyScalar(Math.sin(framedHalfAngle) / Math.sin(halfAngle)).add(controls.target);
+  }
+  framedHalfAngle = halfAngle;
   updateTopbarMetrics();
 }
-window.addEventListener('resize', resize);
+window.addEventListener('resize', () => {
+  framedHalfAngle = fitHalfAngle();
+  resize({ keepFraming: true });
+});
+if (typeof ResizeObserver !== 'undefined') {
+  // A sheet can open or grow without a mode change. Draw at once, because a
+  // canvas with a new size is empty.
+  const sheets = new ResizeObserver(() => {
+    if (!phoneLayout.matches || !viewerReady) return;
+    resize();
+    renderFrame();
+  });
+  for (const id of ['part-controls', 'overlay-controls', 'spec-panel', 'comments-panel']) {
+    sheets.observe(document.getElementById(id));
+  }
+}
 
 const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 10000);
 camera.position.set(50, 50, 50);
@@ -4051,13 +4243,7 @@ function fitCamera(box=combinedBox, preserveDirection=false, directionOverride=n
     : new THREE.Vector3(1.2, 0.8, 1.2).normalize();
   const center = box.getCenter(new THREE.Vector3());
   const radius = Math.max(box.getBoundingSphere(new THREE.Sphere()).radius, 0.01);
-  // Parts and Agent views hide the canvas, making its client size zero even
-  // when model loading is still in progress. The renderer retains its size.
-  const viewport = renderer.getSize(new THREE.Vector2());
-  const aspect = viewport.x / viewport.y / (splitMode ? 2 : 1);
-  const halfFov = THREE.MathUtils.degToRad(camera.fov / 2);
-  const limitingHalfFov = Math.min(halfFov, Math.atan(Math.tan(halfFov) * aspect));
-  const distance = radius / Math.sin(limitingHalfFov) * 1.12;
+  const distance = radius / Math.sin(fitHalfAngle()) * 1.12;
   controls.target.copy(center);
   camera.position.copy(center).addScaledVector(direction, distance);
   camera.near = radius * 0.001;
@@ -4196,8 +4382,11 @@ function setMode(mode) {
   }
   document.body.classList.toggle('spec-open', mode === 'spec');
   document.body.classList.toggle('split-open', mode === 'side-by-side');
-  document.querySelectorAll('#modes button').forEach(b => {
+  const modesEl = document.getElementById('modes');
+  modesEl.querySelectorAll('button').forEach(b => {
     b.classList.toggle('active', b.dataset.mode === mode);
+    // Phones scroll the modes sideways. Keep the active one in view.
+    if (b.dataset.mode === mode) modesEl.scrollLeft = b.offsetLeft - (modesEl.clientWidth - b.offsetWidth) / 2;
   });
   const btnSpec = document.getElementById('btn-spec');
   if (btnSpec) {
@@ -4284,7 +4473,7 @@ function setMode(mode) {
   } else if (mode === 'overlay') {
     clearReviewMarkers();
     currentScene = sceneOverlay;
-    overlayPanel.style.display = 'block';
+    overlayPanel.style.display = 'grid';
   } else if (mode === 'spec') {
     currentScene = sceneA_single;
     if (hasParts && PARTS_MODEL === 'a') partControls.style.display = 'block';
@@ -4296,7 +4485,7 @@ function setMode(mode) {
       selectFirstReviewRow();
     }
   }
-  updateTopbarMetrics();
+  resize();
   syncOverlayPinTargetUI();
   updateSectionControlsUI();
   if (viewerReady) {
@@ -4739,10 +4928,13 @@ function setPanMode(enabled) {
   controls.touches.ONE = enabled ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
   canvas.classList.toggle('pan-mode', enabled);
   document.getElementById('pan-btn').setAttribute('aria-pressed', String(enabled));
-  document.getElementById('info').textContent = enabled
+  document.getElementById('info').textContent = touchInput.matches
+    ? (enabled ? 'drag to pan · two fingers to zoom' : 'drag to orbit · two fingers to zoom and pan')
+    : enabled
     ? 'drag to pan · Shift + drag to orbit · scroll to zoom'
     : 'drag to orbit · Shift + drag to pan · scroll to zoom';
 }
+setPanMode(false);
 document.getElementById('pan-btn').addEventListener('click', () => {
   setPanMode(controls.mouseButtons.LEFT !== THREE.MOUSE.PAN);
 });
@@ -4755,15 +4947,16 @@ function renderFrame() {
   const w = renderer.domElement.clientWidth;
   const h = renderer.domElement.clientHeight;
   if (splitMode) {
-    const halfW = Math.floor(w / 2);
-    camera.aspect = halfW / h;
-    camera.updateProjectionMatrix();
-    renderer.setViewport(0, 0, halfW, h);
-    renderer.setScissor(0, 0, halfW, h);
-    renderer.render(sceneA_split, camera);
-    renderer.setViewport(halfW, 0, w - halfW, h);
-    renderer.setScissor(halfW, 0, w - halfW, h);
-    renderer.render(sceneB_split, camera);
+    for (const [role, scene] of [['a', sceneA_split], ['b', sceneB_split]]) {
+      const view = splitHalf(role, { left: 0, top: 0, width: w, height: h });
+      // The renderer counts y from the bottom.
+      const area = [view.left, h - view.top - view.height, view.width, view.height];
+      camera.aspect = view.width / view.height;
+      camera.updateProjectionMatrix();
+      renderer.setViewport(...area);
+      renderer.setScissor(...area);
+      renderer.render(scene, camera);
+    }
   } else {
     camera.aspect = w / h;
     camera.updateProjectionMatrix();

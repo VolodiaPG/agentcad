@@ -22,8 +22,32 @@ body.experimental #frames { top:108px }
 #feedback-panel label { display:block; margin:12px 0 }
 #feedback-payload { width:100%; height:220px; font:12px monospace; white-space:pre; overflow:auto }
 #feedback-panel p { overflow-wrap:anywhere }
+#menu-toggle { display:none }
+/* Phones: the status and a menu button. The menu holds the other header items. */
+@media (max-width:599px) {
+  header, body.experimental header { position:absolute; inset:0 0 auto; z-index:6; height:auto; min-height:46px;
+    flex-wrap:wrap; gap:0 8px; padding:0 4px 0 12px; background:#efefef }
+  header > * { order:3 }
+  header strong, header:not(.open) > :not(#status, #latest-build, #menu-toggle) { display:none }
+  #status, body.experimental #status { order:0; flex:1 1 0; min-width:0; max-height:none; font-size:13px; line-height:17px;
+    overflow:hidden; overflow-wrap:anywhere; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2 }
+  header.open #status { display:block; padding:12px 0 }
+  #latest-build { order:1 }
+  #menu-toggle { display:block; order:2; width:44px; height:44px; padding:0; border:0; background:none; font-size:20px }
+  header.open { padding-bottom:8px; box-shadow:0 0 0 100vmax #0004 }
+  /* A tap outside the open menu closes it. */
+  header.open::after { content:''; position:fixed; inset:0; z-index:-1 }
+  header.open > :not(#status, #latest-build, #menu-toggle) { flex:1 0 100%; min-height:44px; padding:12px 0; border:0;
+    border-top:1px solid #ccc; background:none; color:#365a74; font-size:14px; text-align:left; text-decoration:none }
+  #frames, body.experimental #frames { top:46px }
+  #evidence-panel { top:46px; max-height:calc(100% - 46px) }
+  #feedback-panel { inset:0; width:auto; max-height:none; border:0 }
+  #feedback-panel button, #feedback-panel input[type=file] { min-height:40px }
+  #feedback-payload { font-size:16px }
+}
 </style></head><body>
 <header><button id="feedback-toggle">Feedback sharing: loading…</button><strong>AgentCAD · Live</strong><span id="status" role="status">Connecting…</span>
+<button id="menu-toggle" aria-label="Project menu" aria-expanded="false">⋮</button>
 <button id="pin" hidden>Pin this revision</button><button id="follow" hidden>Follow working</button>
 <a id="accepted" hidden>Review accepted</a><a id="latest-build" hidden>Latest build</a><button id="evidence-toggle" hidden>Checks and diagnostics</button>
 <a id="snapshot" target="_blank" rel="noopener" hidden>Version snapshot ↗</a></header>
@@ -46,6 +70,18 @@ body.experimental #frames { top:108px }
 </aside>
 <aside id="evidence-panel" hidden><h2>Checks and diagnostics</h2><div id="evidence-content"></div></aside>
 <script>
+const header = document.querySelector('header');
+const menuToggle = document.querySelector('#menu-toggle');
+function setMenu(open) {
+  header.classList.toggle('open', open);
+  menuToggle.setAttribute('aria-expanded', String(open));
+}
+// The menu button toggles. Any other item, or a tap outside, closes the menu.
+header.addEventListener('click', event => {
+  if (event.target === menuToggle) setMenu(!header.classList.contains('open'));
+  else if (event.target.id !== 'status') setMenu(false);
+});
+window.addEventListener('keydown', event => { if (event.key === 'Escape') setMenu(false); });
 const feedbackPanel = document.querySelector('#feedback-panel');
 const feedbackToggle = document.querySelector('#feedback-toggle');
 const feedbackEnabled = document.querySelector('#feedback-enabled');
