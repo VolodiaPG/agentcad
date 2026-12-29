@@ -36,15 +36,14 @@ priv fn started(move program: Vec<str>, arguments: [str]) -> Vec<str> {
     program
 }
 
-/// Starts the daemon once, so that the CAD library is loaded by the time a script has to run. One that runs already
-/// is kept. Like the daemon that `agentcad run` starts, it stays until `agentcad daemon stop`. This doesn't go through
-/// `agentcad daemon start`, which would leave a line in the project's log.
-priv fn warm_up(mut warmed: bool) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if warmed || cloud.python.env_set("AGENTCAD_DAEMON").is_some() { return }
-    warmed = true
+/// Starts the daemon once somebody asks for it, so that the CAD library is loaded by the time a script has to run. One that
+/// runs already is kept. Like the daemon that `agentcad run` starts, it stays until `agentcad daemon stop`.
+pub fn warm_up(asked: std.sync.WaitFlag) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    while !asked.wait_timeout(3_600_000_000_000) {}
+    if cloud.python.env_set("AGENTCAD_DAEMON").is_some() { return }
     let .Some(interpreter) = python.interpreter() else { return }
     // Without it, a script only takes longer.
-    let _ = host.spawn_detached(started([interpreter], python.arguments("from agentcad.daemon import start_daemon; start_daemon()")), "/", "/dev/null")
+    let _ = daemon.do_start(daemon.state.Place.of(python.prefix(interpreter) ?? ""), interpreter)
 }
 
 priv fn execute(words: [str], cwd: str, input: str) -> Result<(i64, str, str), str> needs { host.C } {
@@ -56,11 +55,11 @@ priv fn execute(words: [str], cwd: str, input: str) -> Result<(i64, str, str), s
 }
 
 /// `_invoke`: runs one command and reads its response.
-priv fn invoke(a: json.Json, move words: Vec<str>, input: str, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn invoke(a: json.Json, move words: Vec<str>, input: str, warm: std.sync.WaitFlag) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let cwd = word(a, "cwd")
     if !cwd.is_empty() { entered(cwd)? }
     // Reading the documentation says nothing about a script to come.
-    if words[0] != "docs" { warm_up(mut warmed) }
+    if words[0] != "docs" { warm.notify_all() }
     let (status, out, errors) = execute(started([program()], words), cwd, input)?
     if json.parse(out) is .Ok(result) && result.is_obj() {
         let result = result
@@ -80,37 +79,7 @@ pub fn text_result(shown: str, is_error: bool) -> json.Json {
     json.obj([("content", .Arr([json.obj([("type", .Str("text")), ("text", .Str(text.copy(shown)))])])), ("isError", .Bool(is_error))])
 }
 
-priv fn plain(result: json.Json) -> json.Json { text_result(mcp.wire.pretty(result), false) }
-
-priv fn helper(tool: str, a: json.Json, result: json.Json, ui: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let request = json.obj([("tool", .Str(text.copy(tool))), ("arguments", a.clone()), ("result", result.clone()), ("ui", .Bool(ui))])
-    let (_, out, errors) = execute(started([python.interpreter() ?? "python3"], python.arguments(mcp.texts.HELPER_PY)), "", request.dumps())?
-    match json.parse(last_line(out)) {
-        .Ok(value) => .Ok(value)
-        .Err(_) => .Err("The Python helper failed: ${last_line(errors)}")
-    }
-}
-
-priv fn last_line(shown: str) -> str { (text.last_part(shown.trim_view(), "\n") ?? "").to_owned() }
-
-/// `image_reference`, for the views that `render` writes. Anything unusual is left to Python.
-priv fn image_reference(source: str) -> Option<json.Json> needs { std.sys.Fs } {
-    if !source.lower().ends_with(".png") || text.is(paths.name(paths.parent(source) ?? ""), "inspection") { return .None }
-    let info = (try std.sys.Fs.stat(source)).ok()?
-    if info.kind != .File || info.len < 8 || info.len > 128 * 1024 * 1024 { return .None }
-    let data = (try files.read(source)).ok()?
-    if !seq.starts_with(data, inspection.png.PNG_START) { return .None }
-    .Some(json.obj([("source_path", .Str(text.copy(source))), ("sha256", .Str(sha256.hex(data))), ("mime_type", .Str("image/png")), ("total_bytes", .Int(data.len().to_i64()))]))
-}
-
-/// `str(Path(os.path.abspath(Path(cwd) / file)))`.
-priv fn absolute_under(cwd: str, file: str) -> str needs { std.sys.Fs } { paths.absolute(paths.join(cwd, file)) }
-
-/// Whether `_with_images` has work beyond putting the response in a text block.
-priv fn needs_python(result: json.Json, media: json.Json) -> bool {
-    let delivery = field(result, "delivery")
-    media.truthy() || text.is(delivery.str_at("scope"), "complete_response") || text.among(delivery.str_at("status") ?? "", ["snapshot_unavailable", "resource_limit"])
-}
+priv fn plain(result: json.Json) -> json.Json { mcp.images.Answer.plain(result.clone()).result(.None) }
 
 /// A command line in the making. An option takes its name from the argument that it carries: `wait_timeout` gives
 /// `--wait-timeout`.
@@ -158,22 +127,23 @@ priv fn refusal(command: str, code: i64, reason: str, message: str) -> json.Json
 }
 
 /// `_build_args` appends the build root at the end.
-priv fn run(a: json.Json, move line: Line, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn run(a: json.Json, move line: Line, warm: std.sync.WaitFlag) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     line.options(a, ["build_dir"])
-    invoke(a, line.words, "", mut warmed)
+    invoke(a, line.words, "", warm)
 }
 
-/// Runs one local tool with validated arguments `a`. An Err is the message of the exception that Python raises.
-pub fn call(tool: str, a: json.Json, ui: bool, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Runs one local tool with validated arguments `a`. `ui` is the metadata of the tool, if the client can show the image
+/// viewer. An Err is the message of the exception that Python raises.
+pub fn call(tool: str, a: json.Json, ui: Option<json.Json>, warm: std.sync.WaitFlag) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     match tool {
-        "deliver_image" => return helper(tool, a, .Null, ui)
-        "feedback" => return feedback(a, mut warmed)
-        "import_cad" => return import_cad(a, ui, mut warmed)
-        "render" => return render(a, ui, mut warmed)
-        "inspect" => return inspect(a, ui, mut warmed)
+        "deliver_image" => return .Ok(deliver_image(a))
+        "feedback" => return feedback(a, warm)
+        "import_cad" => return import_cad(a, ui, warm)
+        "render" => return render(a, ui, warm)
+        "inspect" => return inspect(a, ui, warm)
         _ => {}
     }
-    if text.strip_prefix(tool, "review_").cloned() is .Some(action) { return review(action, a, mut warmed) }
+    if text.strip_prefix(tool, "review_").cloned() is .Some(action) { return review(action, a, warm) }
     let line = Line { words: command(tool, a) }
     match tool {
         "run" => {
@@ -246,7 +216,7 @@ pub fn call(tool: str, a: json.Json, ui: bool, mut warmed: bool) -> Result<json.
         "export" | "diff" => {}
         _ => return .Err("Unknown tool: ${text.copy(tool)}")
     }
-    .Ok(plain(run(a, line, mut warmed)?))
+    .Ok(plain(run(a, line, warm)?))
 }
 
 /// The command of a tool and the arguments that it always has.
@@ -269,7 +239,7 @@ priv fn command(tool: str, a: json.Json) -> Vec<str> {
     }
 }
 
-priv fn feedback(a: json.Json, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn feedback(a: json.Json, warm: std.sync.WaitFlag) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let reviewed = given(a, "reviewed_payload")
     if reviewed && (given(a, "message") || given(a, "report")) { return .Ok(plain(refusal("feedback", 2, "", "Supply reviewed_payload alone with send=True."))) }
     let line = Line { words: ["feedback"] }
@@ -286,10 +256,10 @@ priv fn feedback(a: json.Json, mut warmed: bool) -> Result<json.Json, str> needs
         input = word(a, "report")
     }
     if given(a, "message") { seq.append(mut line.words, ["--", word(a, "message")]) }
-    .Ok(plain(invoke(a, line.words, input, mut warmed)?))
+    .Ok(plain(invoke(a, line.words, input, warm)?))
 }
 
-priv fn import_cad(a: json.Json, ui: bool, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn import_cad(a: json.Json, ui: Option<json.Json>, warm: std.sync.WaitFlag) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let line = Line { words: ["import", word(a, "file")] }
     line.flags(a, ["experimental_changes", "experimental_inspect"])
     if seq.is(a.bool_at("report"), true) { line.words.push("--report") }
@@ -306,33 +276,54 @@ priv fn import_cad(a: json.Json, ui: bool, mut warmed: bool) -> Result<json.Json
     line.flags(a, ["defer_checks", "stage", "inspection_background"])
     line.options(a, ["inspection_wait_timeout"])
     line.delivery(a)
-    let result = run(a, line, mut warmed)?
-    if needs_python(result, field(result, "inspection").at("media")) { helper("import_cad", a, result, ui) } else { .Ok(plain(result)) }
+    let result = run(a, line, warm)?
+    let report = field(result, "inspection").to_owned()
+    let wish = mcp.images.Wish {
+        cwd: word(a, "cwd"),
+        image_root: report.at("inventory").str_at("image_root").cloned(),
+        keep_core: true,
+        full_response: truthy(a, "full_response"),
+    }
+    .Ok(mcp.images.attached(result, report.at("media").items().to_vec(), wish)?.result(.None))
 }
 
-priv fn render(a: json.Json, ui: bool, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Copies one saved picture into a folder of the client. Nothing is drawn.
+priv fn deliver_image(a: json.Json) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } {
+    let reference = json.obj([
+        ("source_path", .Str(mcp.images.absolute(word(a, "cwd"), word(a, "file")))),
+        ("sha256", field(a, "sha256").to_owned()),
+        ("mime_type", .Str("image/png")),
+    ])
+    let delivery = mcp.images.copied([reference], word(a, "delivery_dir"), word(a, "cwd"))
+    let failed = delivery.text("status") == "failed"
+    plain(json.obj([
+        ("command", .Str("deliver_image")),
+        ("status", .Str(if failed { "error" } else { "success" })),
+        ("workspace_delivery", delivery),
+        ("_exit_code", .Int(if failed { 1 } else { 0 })),
+    ]))
+}
+
+priv fn render(a: json.Json, ui: Option<json.Json>, warm: std.sync.WaitFlag) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let line = Line { words: ["render", word(a, "step_file"), "--view", word(a, "view")] }
     line.options(a, ["highlight", "section"])
     line.flags(a, ["section_flip"])
     line.options(a, ["zoom"])
     line.filled(a, ["name", "focus"])
     line.flags(a, ["no_fit"])
-    let result = run(a, line, mut warmed)?
-    let drawn = text.is(result.str_at("status"), "success") && truthy(result, "renders")
-    if ui || (drawn && given(a, "delivery_dir")) { return helper("render", a, result, ui) }
-    if drawn {
-        let references: Vec<json.Json> = []
-        for (name, path) in field(result, "renders").entries() {
-            let .Some(reference) = image_reference(absolute_under(word(a, "cwd"), path.str() ?? "")) else { return helper("render", a, result, ui) }
-            reference.set("view", .Str(name.clone()))
-            references.push(reference)
-        }
-        result.set("image_artifacts", .Arr(references))
+    let result = run(a, line, warm)?
+    if text.is(result.str_at("status"), "success") && truthy(result, "renders") {
+        mcp.images.name_views(mut result, word(a, "cwd"), a.str_at("delivery_dir"))
     }
-    .Ok(plain(result))
+    let .Some(meta) = ui else { return .Ok(plain(result)) }
+    let (pictures, shown, failed) = mcp.images.views(result.at("image_artifacts").items())
+    let errors = result.at("image_artifact_errors").items().to_vec()
+    errors.append_move(failed)
+    let given = mcp.images.presented(meta, "Rendered views", result, pictures, shown, errors)
+    .Ok(mcp.images.Answer.plain(result).result(.Some(given)))
 }
 
-priv fn inspect(a: json.Json, ui: bool, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn inspect(a: json.Json, ui: Option<json.Json>, warm: std.sync.WaitFlag) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let report = truthy(a, "report")
     if given(a, "delivery_dir") && (!truthy(a, "image") || report || given(a, "artifact") || given(a, "job_id") || truthy(a, "background") || given(a, "response_snapshot")) {
         let message = "delivery_dir requires a direct image=True request. Deliver saved report/job/artifact PNGs with deliver_image and their SHA-256."
@@ -363,20 +354,34 @@ priv fn inspect(a: json.Json, ui: bool, mut warmed: bool) -> Result<json.Json, s
     line.options(a, ["limit"])
     line.flags(a, ["no_limit"])
     line.delivery(a)
-    let result = run(a, line, mut warmed)?
-    let image_made = text.is(field(result, "image").str_at("status"), "success")
-    let media = if text.is(result.str_at("operation"), "geometry_search") { field(result, "media").to_owned() } else if !report { json.Json.Null }
-        else if result.get("inspection") is .Some(found) { field(found, "media").to_owned() } else { field(result, "media").to_owned() }
-    let mapped = result.has("region_map")
-    if ui || needs_python(result, media) || (image_made && (truthy(a, "image") || mapped)) { return helper("inspect", a, result, ui) }
-    if !mapped && text.is(field(result, "delivery").str_at("scope"), "geometry_search") {
-        let answer = text_result(result.dumps(), false)
-        let flagged = answer.remove("isError") ?? json.Json.Bool(false)
-        answer.set("structuredContent", mcp.wire.without_nulls(result))
-        answer.set("isError", flagged)
-        return .Ok(answer)
+    let result = run(a, line, warm)?
+    if result.has("region_map") { return .Ok(mcp.images.region_map(result, word(a, "cwd")).result(.None)) }
+    let part = if result.get("inspection") is .Some(found) { found.to_owned() } else { result.clone() }
+    let media = if text.is(result.str_at("operation"), "geometry_search") { result.at("media").items().to_vec() } else if report { part.at("media").items().to_vec() } else { [] }
+    let image = result.at("image").to_owned()
+    if truthy(a, "image") && image.text("status") == "success" {
+        media = [json.obj([("png", image.at("png").to_owned()), ("sha256", image.at("png_sha256").to_owned())])]
+        if a.str_at("delivery_dir") is .Some(folder) {
+            let reference = json.obj([
+                ("source_path", .Str(mcp.images.absolute(word(a, "cwd"), image.text("png")))),
+                ("sha256", image.at("png_sha256").to_owned()),
+                ("mime_type", .Str("image/png")),
+            ])
+            result.set("workspace_delivery", mcp.images.copied([reference], folder, word(a, "cwd")))
+        }
     }
-    .Ok(plain(result))
+    let wish = mcp.images.Wish {
+        cwd: word(a, "cwd"),
+        image_root: if report && !media.is_empty() { part.at("inventory").str_at("image_root").cloned() } else { .None },
+        keep_core: false,
+        full_response: false,
+    }
+    let answer = mcp.images.attached(result, media.clone(), wish)?
+    let given: Option<json.Json> = match ui {
+        .Some(meta) => .Some(mcp.images.presented(meta, "Inspection", answer.body, answer.pictures, media, []))
+        .None => .None
+    }
+    .Ok(answer.result(given))
 }
 
 /// A point as the command line takes it, or None if the list isn't three numbers.
@@ -386,7 +391,7 @@ priv fn point(value: json.Json) -> Option<str> {
     .Some(text.join([cloud.python.repr(v) for v in value.items()], ","))
 }
 
-priv fn review(action: str, a: json.Json, mut warmed: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn review(action: str, a: json.Json, warm: std.sync.WaitFlag) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let line = Line { words: ["review"] }
     if given(a, "build_dir") { seq.append(mut line.words, ["--build-dir", word(a, "build_dir")]) }
     line.words.push(action.replace("_", "-"))
@@ -416,7 +421,7 @@ priv fn review(action: str, a: json.Json, mut warmed: bool) -> Result<json.Json,
         "reopen" => line.options(a, ["message"])
         _ => return .Err("Unknown tool: review_${text.copy(action)}")
     }
-    .Ok(plain(invoke(a, line.words, "", mut warmed)?))
+    .Ok(plain(invoke(a, line.words, "", warm)?))
 }
 
 /// The cloud tools run in the server's own process, through the same client as the CLI.

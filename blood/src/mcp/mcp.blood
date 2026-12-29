@@ -67,8 +67,6 @@ priv struct Server {
     ready: bool,
     /// Whether the client says that it can show the image viewer.
     viewer: bool,
-    /// Whether the daemon was started.
-    warmed: bool,
 }
 
 /// A cloud tool to run beside the server: the request's id, the tool and its arguments.
@@ -78,7 +76,7 @@ priv struct Errand {
     arguments: json.Json,
 }
 
-priv fn Server.call(mut server: Server, id: json.Json, params: json.Json) -> Result<json.Json, Errand> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn Server.call(server: Server, id: json.Json, params: json.Json, warm: std.sync.WaitFlag) -> Result<json.Json, Errand> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let name = params.text("name")
     let given = if params.at("arguments").is_obj() { params.at("arguments").to_owned() } else { json.obj([]) }
     for key in ["experimental_geometry_search", "experimental_inspect", "experimental_changes"] {
@@ -98,7 +96,7 @@ priv fn Server.call(mut server: Server, id: json.Json, params: json.Json) -> Res
         .Err(message) => return .Ok(refused(id, "Error executing tool ${name}: $message"))
     }
     if cloud_tool { return .Err(Errand { id: id.clone(), tool: name.to_owned(), arguments }) }
-    match mcp.tools.call(name, arguments, server.viewer, mut server.warmed) {
+    match mcp.tools.call(name, arguments, if server.viewer { .Some(tool.at("_meta").to_owned()) } else { .None }, warm) {
         .Ok(result) => .Ok(response(id, result))
         .Err(message) => .Ok(refused(id, "Error executing tool ${name}: $message"))
     }
@@ -133,12 +131,12 @@ priv fn Server.resource(server: Server, id: json.Json, params: json.Json) -> jso
 priv fn listed(id: json.Json, key: str, move value: json.Json) -> json.Json { response(id, .Obj([(text.copy(key), value)])) }
 
 /// The answer to a request, or the cloud call that will give it.
-priv fn Server.request(mut server: Server, id: json.Json, method: str, params: json.Json) -> Result<json.Json, Errand> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn Server.request(mut server: Server, id: json.Json, method: str, params: json.Json, warm: std.sync.WaitFlag) -> Result<json.Json, Errand> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !known(method, params) { return .Ok(invalid(id)) }
     if method == "initialize" { return .Ok(server.initialize(id, params)) }
     if method == "ping" { return .Ok(response(id, json.obj([]))) }
     if !server.ready { return .Ok(invalid(id)) }
-    if method == "tools/call" { return server.call(id, params) }
+    if method == "tools/call" { return server.call(id, params, warm) }
     .Ok(match method {
         "tools/list" => listed(id, "tools", server.data.at("tools").to_owned())
         "resources/list" => listed(id, "resources", server.data.at("resources").to_owned())
@@ -151,14 +149,14 @@ priv fn Server.request(mut server: Server, id: json.Json, method: str, params: j
 }
 
 /// Reads one message. None if it needs no answer.
-priv fn Server.line(mut server: Server, output: std.sync.Mutex<Vec<str>>, line: str) -> Option<Result<json.Json, Errand>> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn Server.line(mut server: Server, output: std.sync.Mutex<Vec<str>>, warm: std.sync.WaitFlag, line: str) -> Option<Result<json.Json, Errand>> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Ok(message) = json.parse(line) else { return .Some(.Ok(complaint())) }
     if message.text("jsonrpc") != "2.0" { return .Some(.Ok(complaint())) }
     let params = message.at("params")
     let .Some(method) = message.str_at("method") else { return .Some(.Ok(complaint())) }
     if !params.is_null() && !params.is_obj() { return .Some(.Ok(complaint())) }
     let id = message.at("id")
-    if id.int().is_some() || id.str().is_some() { return .Some(server.request(id, method, params)) }
+    if id.int().is_some() || id.str().is_some() { return .Some(server.request(id, method, params, warm)) }
     // Without a usable id, the message is a notification.
     if method == "notifications/cancelled" && params.some("requestId") is .Some(target) && finish(output, target.dumps()) { return .Some(.Ok(failure(target, 0, "Request cancelled"))) }
     .None
@@ -178,18 +176,21 @@ priv fn do_errands(output: std.sync.Mutex<Vec<str>>, queue: std.sync.Channel<Err
 
 /// Reads requests until standard input ends, and then ends the process.
 pub fn serve() needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
-    let server = Server { data: json.parse(mcp.texts.SERVER_JSON).unwrap_or(.Null), ready: false, viewer: false, warmed: false }
+    let server = Server { data: json.parse(mcp.texts.SERVER_JSON).unwrap_or(.Null), ready: false, viewer: false }
     let output: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     defer drop_output(move output)
     let queue: std.sync.Channel<Errand> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move queue)
+    let warm = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move warm)
     let buffer = std.bytes.Bytes.new()
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0..ERRANDS { workers.push_linear(fork { do_errands(output, queue) }) }
+        workers.push_linear(fork { mcp.tools.warm_up(warm) })
         loop {
             let .Some(line) = next_line(mut buffer) else { break }
-            match move server.line(output, line) {
+            match move server.line(output, warm, line) {
                 .None => {}
                 .Some(.Ok(message)) => send(output, message)
                 .Some(.Err(errand)) => {
@@ -202,6 +203,7 @@ pub fn serve() needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.P
         // Cloud calls that still run are dropped, as in Python.
         host.leave<()>(0)
         queue.close()
+        warm.notify_all()
         for worker in move workers { std.tasks.Task.join_ok(move worker) }
     }
 }

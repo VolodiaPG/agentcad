@@ -1,0 +1,351 @@
+// The pictures in the answers of local tools: `_with_images`, `_with_region_map_image` and `_workspace_images` of
+// mcp/server.py, and image_ui.py.
+namespace mcp.images
+
+/// The viewer gets at most this much, whatever the model's own budget is.
+priv const VIEWER_BYTES: u64 = 16 * 1024 * 1024
+priv const VIEWER_IMAGES: u64 = 9
+priv const PRESENTATION: str = "Use the delivered_path with the client-supported file presentation. Copied bytes do not establish that a link opens or displays inline. Do not invent a sandbox: URI for a Mac filesystem path."
+
+/// A PNG inside an answer.
+pub struct Picture {
+    /// Its bytes in base64.
+    data: str,
+    sha256: str,
+    size: u64,
+}
+
+/// What a tool says. A structured answer has its response as JSON too, in the exact text that a budget was measured with.
+pub struct Answer {
+    body: json.Json,
+    pictures: Vec<Picture>,
+    structured: bool,
+}
+
+pub fn Answer.plain(move body: json.Json) -> Answer { Answer { body, pictures: [], structured: false } }
+
+/// The protocol's `CallToolResult`. `meta` is what only the client sees.
+pub fn Answer.result(answer: Answer, meta: Option<json.Json>) -> json.Json {
+    if !answer.structured && meta.is_none() { return mcp.tools.text_result(mcp.wire.pretty(answer.body), false) }
+    let content: Vec<json.Json> = [json.obj([("type", .Str("text")), ("text", .Str(answer.body.dumps()))])]
+    for one in answer.pictures { content.push(json.obj([("type", .Str("image")), ("data", .Str(one.data.clone())), ("mimeType", .Str("image/png"))])) }
+    let out = json.obj([])
+    if meta is .Some(meta) { out.set("_meta", meta.clone()) }
+    out.set("content", .Arr(content))
+    out.set("structuredContent", answer.body.clone())
+    out.set("isError", .Bool(false))
+    out
+}
+
+priv fn picture(data: [u8]) -> Picture { Picture { data: viewer.proc.base64(data), sha256: sha256.hex(data), size: data.len() } }
+
+/// `Path(folder) / path`.
+priv fn under(folder: str, path: str) -> str { if path.starts_with("/") { text.copy(path) } else { paths.join(folder, path) } }
+
+/// `str(Path(os.path.abspath(Path(cwd) / file)))`.
+pub fn absolute(cwd: str, file: str) -> str needs { std.sys.Fs } { paths.absolute(under(cwd, file)) }
+
+/// The part of a response that holds the report.
+priv fn report_of(result: json.Json) -> json.Json { result.get("inspection").cloned() ?? result.clone() }
+
+priv fn package(move body: json.Json, move pictures: Vec<Picture>) -> Answer {
+    let scope_ = body.at("delivery").text("scope")
+    let structured = !pictures.is_empty() || scope_ == "complete_response" || scope_ == "geometry_search"
+    Answer { body, pictures, structured }
+}
+
+/// inspection_delivery.py `finalize_mcp`: the response within its budget, now that it has all its fields.
+priv fn finalize(move result: json.Json, delivered: bool) -> Result<json.Json, str> {
+    let audit = result.at("delivery").to_owned()
+    if audit.text("scope") == "complete_response" && result.has("response_snapshot") {
+        return (try inspection.delivery.constrain(result, audit.at("requested"), result.at("response_snapshot"), delivered)).map_err { move e => e.message }
+    }
+    if text.among(audit.text("status"), ["snapshot_unavailable", "resource_limit"]) { measure(mut result) }
+    .Ok(result)
+}
+
+/// Writes the size of the response into the response, which changes its size a little.
+priv fn measure(mut result: json.Json) {
+    for _ in 0..4 {
+        let tokens = inspection.delivery.estimate(result)
+        result.edit_at("delivery") { mut audit => audit.set("estimated_text_tokens", .Int(tokens)) }
+    }
+}
+
+/// How `attached` treats a response.
+pub struct Wish {
+    cwd: str,
+    /// The folder that the names of the pictures belong to.
+    image_root: Option<str>,
+    /// An import stays good without its pictures.
+    keep_core: bool,
+    full_response: bool,
+}
+
+/// `_with_images`: the response with the pictures that `media` names, if their bytes are still the saved ones.
+pub fn attached(move result: json.Json, move media: Vec<json.Json>, wish: Wish) -> Result<Answer, str> needs { host.C, std.sys.Clock, std.sys.Fs } {
+    let result = finalize(result, true)?
+    let root = wish.image_root.clone()
+    if result.at("delivery").text("scope") == "complete_response" {
+        let report = report_of(result)
+        media = if result.at("delivery").at("budget_satisfied").truthy() { report.at("media").items().to_vec() } else { [] }
+        root = report.at("inventory").str_at("image_root").cloned()
+    }
+    if media.is_empty() { return .Ok(package(result, [])) }
+    let why = match (try saved(result, media, wish.cwd, root)) {
+        .Ok(pictures) => return .Ok(package(result, pictures))
+        .Err(e) => {
+            // A project that can't be used isn't a lost picture.
+            if e.kind == "ProjectError" { return .Err(e.message) }
+            e.message
+        }
+    }
+    let count: json.Json = .Int(media.len().to_i64())
+    let failed = json.obj([("status", .Str("failed")), ("attached", .Int(0)), ("requested", count.clone()), ("message", .Str(why.clone()))])
+    if result.text("operation") == "geometry_search" {
+        failed.set("message", .Str(text.start(why, 160).to_owned()))
+        result.set("media", .Arr([]))
+        result.set("image_delivery", failed)
+        result.edit_at("delivery") { mut audit =>
+            audit.update(json.obj([
+                ("images_returned", .Int(0)),
+                ("images_omitted", count.clone()),
+                ("estimated_image_tokens", .Int(0)),
+                ("image_omission_reason", .Str("image_delivery_failed")),
+            ]))
+        }
+        measure(mut result)
+        result.edit_at("delivery") { mut audit =>
+            let limit = audit.at("limits").int_at("text_tokens")
+            let within = if limit is .Some(limit) { (audit.int_at("estimated_text_tokens") ?? 0) + inspection.delivery.RESERVE <= limit } else { true }
+            audit.set("budget_satisfied", .Bool(within))
+        }
+        return .Ok(package(result, []))
+    }
+    if wish.keep_core && result.at("core").text("status") == "success" {
+        let warnings = result.at("warnings").items().to_vec()
+        warnings.push(.Str("CAD import succeeded; inspection images could not be attached."))
+        failed.set("next_actions", json.arr([again(result, wish.full_response)]))
+        result.set("warnings", .Arr(warnings))
+        result.set("image_delivery", failed)
+        return .Ok(package(finalize(result, false)?, []))
+    }
+    result.set("status", .Str("error"))
+    result.set("_exit_code", .Int(1))
+    result.set("image", json.obj([("status", .Str("failed")), ("message", .Str(why))]))
+    .Ok(package(finalize(result, false)?, []))
+}
+
+/// The command that makes the report of an import again, with the budgets of this one.
+priv fn again(result: json.Json, full_response: bool) -> str {
+    let action: Vec<str> = ["agentcad", "inspect", result.at("outputs").text("step").to_owned(), "--report"]
+    if full_response { action.push("--full-response") }
+    let budget = result.at("inspection").at("budget")
+    for (field, option) in [("max_images", "--max-images"), ("text_tokens", "--text-budget")] {
+        if budget.get(field) is .Some(value) { seq.append(mut action, [option.clone(), cloud.python.str_of(value)]) }
+    }
+    if result.at("build_root").truthy() { seq.append(mut action, ["--build-dir", result.text("build_root").to_owned()]) }
+    let asked = result.at("delivery").at("requested")
+    for key in ["context_window", "response_budget", "response_text_budget", "image_budget", "vision_profile"] {
+        if asked.some(key) is .Some(value) {
+            seq.append(mut action, ["--${key.replace("_", "-")}", if value.is_obj() { value.dumps() } else { cloud.python.str_of(value) }])
+        }
+    }
+    shlex.join(action)
+}
+
+/// Reads the pictures under the lease of their cache, so that nothing removes them in between.
+priv fn saved(result: json.Json, media: [json.Json], cwd: str, root: Option<str>) -> Vec<Picture> needs { host.C, std.sys.Clock, std.sys.Fs } fails { inspection.Failure } {
+    let files_: Vec<str> = []
+    for item in media {
+        let path = item.text("png").to_owned()
+        if root is .Some(root) { path = under(root, path) }
+        files_.push(paths.resolve(under(cwd, path)))
+    }
+    let layout = project.layout.Layout {
+        project_root: (result.str_at("project_root") ?? cwd).to_owned(),
+        build_root: (result.str_at("build_root") ?? cwd).to_owned(),
+        source: "default",
+    }
+    let declared = report_of(result).at("retention").to_owned()
+    if !declared.truthy() { declared = result.at("image").at("retention").to_owned() }
+    let folder = inspection.util.parent(inspection.util.parent(files_[0]))
+    let lease = inspection.cache.Lease.open(layout, .Some(folder), files_)?
+    defer inspection.cache.Lease.close(move lease)
+    lease.validate(files_, declared.str_at("expires_at"))?
+    let search = result.text("operation") == "geometry_search"
+    let out: Vec<Picture> = []
+    for i in 0..files_.len() {
+        if search { lease.validate([files_[i].clone()], media[i].at("retention").str_at("expires_at"))? }
+        let data = files.read(files_[i]) catch { e => fail inspection.util.io(e, files_[i]) }
+        let one = picture(data)
+        if !text.is(media[i].str_at("sha256"), one.sha256) { fail inspection.Failure.value("Image changed before attachment; retry the image request.") }
+        if !seq.starts_with(data, inspection.png.PNG_START) { fail inspection.Failure.value("Inspection image is not a PNG; retry the image request.") }
+        out.push(one)
+    }
+    out
+}
+
+/// `_with_region_map_image`: the picture of a saved region map.
+pub fn region_map(move result: json.Json, cwd: str) -> Answer needs { std.sys.Fs } {
+    let image = result.at("image").to_owned()
+    if image.text("status") != "success" { return Answer.plain(result) }
+    let folder = if result.at("project_root").truthy() { result.text("project_root").to_owned() } else if cwd.is_empty() { "." } else { text.copy(cwd) }
+    let path = under(folder, image.text("png"))
+    let why = match (try files.read(path)) {
+        .Ok(data) => {
+            let one = picture(data)
+            if text.is(image.str_at("png_sha256"), one.sha256) { return Answer { body: result, pictures: [one], structured: true } }
+            "The region map PNG changed before attachment; retry the inspect call."
+        }
+        .Err(e) => geom_manifest.os_text(e, path)
+    }
+    image.set("status", .Str("failed"))
+    image.set("message", .Str(why))
+    result.set("status", .Str("error"))
+    result.set("error_kind", .Str("image_unavailable"))
+    result.set("image", image)
+    result.set("suggestion", .Str("Retry the inspect call; the region records and selectors above are still usable."))
+    Answer.plain(result)
+}
+
+/// `_workspace_images`: copies of saved pictures in a folder that the client can show. Its failures are not those of the
+/// command that made the pictures.
+pub fn copied(references: [json.Json], delivery_dir: str, cwd: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } {
+    let rows: Vec<json.Json> = []
+    let good: u64 = 0
+    for reference in references {
+        let (source, hash) = (reference.text("source_path"), reference.text("sha256"))
+        let row = reference.clone()
+        match (try inspection.png.deliver_png(source, hash, delivery_dir)) {
+            .Ok(delivered) => {
+                good += 1
+                row.update(delivered)
+            }
+            .Err(e) => row.update(json.obj([
+                ("status", .Str("failed")),
+                ("delivered_path", .Null),
+                ("reason", json.of(e.reason.clone())),
+                ("message", .Str(e.message.clone())),
+                (
+                    "retry",
+                    json.obj([
+                        ("tool", .Str("deliver_image")),
+                        (
+                            "arguments",
+                            json.obj([
+                                ("file", .Str(source.to_owned())),
+                                ("sha256", .Str(hash.to_owned())),
+                                ("delivery_dir", .Str(text.copy(delivery_dir))),
+                                ("cwd", .Str(text.copy(cwd))),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]))
+        }
+        rows.push(row)
+    }
+    let status = if rows.is_empty() { "no_images" } else if good == rows.len() { "copied" } else if good > 0 { "partial" } else { "failed" }
+    json.obj([
+        ("status", .Str(status.clone())),
+        ("directory", .Str(text.copy(delivery_dir))),
+        ("files", .Arr(rows)),
+        ("display_status", .Str("not_verified")),
+        ("presentation", .Str(PRESENTATION.clone())),
+    ])
+}
+
+/// Names the saved views of a rendered response, and copies them if the client wants that.
+pub fn name_views(mut result: json.Json, cwd: str, delivery_dir: Option<view str>) needs { host.C, std.sys.Clock, std.sys.Fs } {
+    let (references, failures): (Vec<json.Json>, Vec<json.Json>) = ([], [])
+    for (name, path) in result.at("renders").entries() {
+        let source = absolute(cwd, path.str() ?? "")
+        match (try inspection.png.image_reference(source)) {
+            .Ok(reference) => {
+                reference.set("view", .Str(name.clone()))
+                references.push(reference)
+            }
+            .Err(e) => failures.push(json.obj([
+                ("view", .Str(name.clone())),
+                ("source_path", .Str(source)),
+                ("status", .Str("failed")),
+                ("delivered_path", .Null),
+                ("reason", json.of(e.reason.clone())),
+                ("message", .Str(e.message.clone())),
+            ]))
+        }
+    }
+    result.set("image_artifacts", .Arr(references.clone()))
+    if !failures.is_empty() { result.set("image_artifact_errors", .Arr(failures.clone())) }
+    let .Some(folder) = delivery_dir else { return }
+    let delivery = copied(references, folder, cwd)
+    if !failures.is_empty() {
+        let rows = delivery.at("files").items().to_vec()
+        rows.append_move(failures)
+        let some = seq.any(rows, { row => text.among(row.text("status"), ["copied", "reused"]) })
+        delivery.set("files", .Arr(rows))
+        delivery.set("status", .Str(if some { "partial" } else { "failed" }))
+    }
+    result.set("workspace_delivery", delivery)
+}
+
+/// image_ui.py `render_attachments`: the pictures, their references, and what went wrong.
+pub fn views(references: [json.Json]) -> (Vec<Picture>, Vec<json.Json>, Vec<json.Json>) needs { host.C, std.sys.Clock, std.sys.Fs } {
+    let (pictures, shown, errors): (Vec<Picture>, Vec<json.Json>, Vec<json.Json>) = ([], [], [])
+    let total: u64 = 0
+    for reference in references {
+        if pictures.len() >= VIEWER_IMAGES || (reference.int_at("total_bytes") ?? 0).to_u64() > VIEWER_BYTES - total {
+            errors.push(json.obj([("message", .Str("Additional views exceed the viewer limit. Saved image references remain in the tool response."))]))
+            continue
+        }
+        match (try inspection.png.read_saved_png(reference.text("source_path"), reference.text("sha256"), VIEWER_BYTES - total)) {
+            .Ok(data) => {
+                total += data.len()
+                pictures.push(picture(data))
+                shown.push(reference.clone())
+            }
+            .Err(e) => errors.push(json.obj([
+                ("view", reference.at("view").to_owned()),
+                ("reason", json.of(e.reason.clone())),
+                ("message", .Str(e.message.clone())),
+            ]))
+        }
+    }
+    (pictures, shown, errors)
+}
+
+/// image_ui.py `present`: what the image viewer of the client gets, beside `meta`, the tool's own. The model doesn't see it.
+/// It says what was prepared, and not that anybody saw it.
+pub fn presented(meta: json.Json, title: str, body: json.Json, pictures: [Picture], descriptors: [json.Json], move errors: Vec<json.Json>) -> json.Json {
+    let images: Vec<json.Json> = []
+    let total: u64 = 0
+    for i in 0..pictures.len() {
+        let one = pictures[i]
+        if images.len() >= VIEWER_IMAGES || total + one.size > VIEWER_BYTES {
+            errors.push(json.obj([("message", .Str("Additional images exceed the viewer limit. Saved image references remain in the tool response."))]))
+            continue
+        }
+        total += one.size
+        let known = if i < descriptors.len() { descriptors[i].clone() } else { json.obj([]) }
+        let label = if known.at("view").truthy() { known.at("view").to_owned() } else if known.at("label").truthy() { known.at("label").to_owned() } else { json.Json.Str("Image ${i + 1}") }
+        images.push(json.obj([
+            ("data", .Str(one.data.clone())),
+            ("mimeType", .Str("image/png")),
+            ("label", label),
+            ("sha256", .Str(one.sha256.clone())),
+        ]))
+    }
+    let status = if images.is_empty() { "no_images" } else if errors.is_empty() { "ready" } else { "partial" }
+    let out = meta.clone()
+    out.set("agentcad/imageViewer", json.obj([
+        ("title", .Str(text.copy(title))),
+        ("entity_id", body.at("entity").at("id").to_owned()),
+        ("images", .Arr(images)),
+        ("errors", .Arr(errors)),
+        ("operation_status", body.at("status").to_owned()),
+        ("status", .Str(status.clone())),
+        ("display_status", .Str("not_verified")),
+    ]))
+    out
+}

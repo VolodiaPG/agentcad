@@ -10,6 +10,7 @@ must be equal byte for byte once times, random names and ports are replaced. Clo
 service of fake_cloud.py, and every other service address points at a closed port.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,15 @@ import projects  # noqa: E402
 
 NATIVE = [os.environ.get("AGENTCAD_MCP", str(HERE.parent / "build" / "bin" / "agentcad_mcp"))]
 PYTHON = [sys.executable, "-m", "agentcad.mcp"]
+# Servers whose commands only print the file that they are given, so that an answer can hold anything.
+MADE_UP = [sys.executable, "-c", """
+import json, os
+from pathlib import Path
+from agentcad.mcp import server
+server._invoke = lambda args, cwd=None, **_: {**json.loads((Path(cwd) / args[1]).read_text()), "_exit_code": 0}
+server.mcp.run()
+"""]
+PRINTER = '#!/bin/sh\ncat "$2"\n'
 CATALOG = json.loads((HERE.parent / "data" / "mcp.texts" / "server.json").read_text())
 
 
@@ -152,12 +162,65 @@ def good():
         ("import_cad", {"file": step, "label": "imported", "view": False, "report": False}),
         ("import_cad", {"file": step, "label": "imported2", "view": False, "max_images": 1}),
         ("deliver_image", {"file": "v1_first/preview.png", "sha256": "0" * 64, "delivery_dir": "/nonexistent"}),
+        ("inspect", {"file": step, "image": True, "entity_id": "solid_v1_1", "delivery_dir": "{folder}/below"}),
+        ("inspect", {"file": step, "report": True, "response_text_budget": 900}),
+        ("inspect", {"file": step, "report": True, "context_window": 200000, "vision_profile": {"name": "host", "tokens_per_image": 1000}}),
+        ("inspect", {"file": step, "report": True, "image_budget": 2500, "vision_profile": {"name": "host", "tokens_per_image": 1000}}),
+        ("inspect", {"file": step, "report": True, "full_response": True, "max_images": 1}),
+        ("inspect", {"file": step, "experimental_geometry_search": True, "query": {"kind": "face", "surface": "plane"}, "search_images": 1}),
+        ("import_cad", {"file": step, "label": "imported3", "view": False, "response_text_budget": 700}),
+        ("import_cad", {"file": step, "label": "imported4", "view": False, "full_response": True, "max_images": 1}),
+        ("render", {"step_file": step, "view": "front,top", "delivery_dir": "{folder}/below"}),
     ]
     yield "pictures", [call(n, {"cwd": here, **a}) for n, a in pictures], True
-    yield "viewer-ui", [call(n, {"cwd": here, **a}) for n, a in [pictures[0], pictures[2], pictures[1]]], "ui"
+    deliveries = [{"file": "v1_first/preview.png", "sha256": "{preview}"}, {"file": "{folder}/v1_first/preview.png", "sha256": "{preview}"},
+                  {"file": "v1_first/preview.png", "sha256": "0" * 64}, {"file": "v1_first/preview.png", "sha256": "x"}, {"file": "plate.py", "sha256": "0" * 64},
+                  {"file": "no.png", "sha256": "0" * 64}, {"file": "text.png", "sha256": "0" * 64}, {"file": "link.png", "sha256": "{preview}"},
+                  {"file": "v1_first/preview.png", "sha256": "{preview}", "delivery_dir": "below"}, {"file": "v1_first/preview.png", "sha256": "{preview}", "delivery_dir": "{folder}/taken"},
+                  {"file": "v1_first/preview.png", "sha256": "{preview}", "delivery_dir": "{folder}/plate.py"}]
+    yield "deliveries", [call("deliver_image", {"cwd": here, "delivery_dir": "{folder}/below", **a}) for a in deliveries], True
+    yield "viewer-ui", [call(n, {"cwd": here, **a}) for n, a in [pictures[0], pictures[1], pictures[8]]], "ui"  # without an entity_id, Python's viewer fails on the empty entity
     places = [("context", {"cwd": "/nonexistent"}), ("context", {"cwd": "plate.py"}), ("context", {"cwd": ""}), ("context", {"cwd": "below"}),
               ("context", {"cwd": here, "build_dir": "elsewhere"}), ("docs", {"cwd": None}), ("review_list", {"cwd": here, "build_dir": "below"})]
     yield "folders", [call(n, a) for n, a in places], True
+
+
+def made_up():
+    """Answers that a command seldom gives. `answers` writes them."""
+    calls = [("inspect", {"file": f"{n}.json", "image": True}) for n in ("image", "image-changed", "image-lost", "image-text", "map", "map-changed", "map-lost", "map-failed", "no-root")]
+    calls += [("inspect", {"file": f"{n}.json"}) for n in ("search", "search-changed", "search-expired", "unsaved")]
+    calls += [("inspect", {"file": f"{n}.json", "report": True, "max_images": 2}) for n in ("report", "report-expired", "report-changed")]
+    calls += [("import_cad", {"file": f"{n}.json", **more}) for n in ("import", "import-changed", "import-failed") for more in ({}, {"full_response": True})]
+    calls += [("render", {"step_file": f"{n}.json", "view": "iso", **more}) for n in ("render", "render-lost", "render-many") for more in ({}, {"delivery_dir": "{folder}/below"})]
+    yield "made-up", [call(n, {"cwd": ".", **a}) for n, a in calls], True
+    yield "made-up-ui", [call(n, {"cwd": ".", **a}) for n, a in calls], "ui"
+
+
+def answers(folder):
+    digest = lambda name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+    good = {"png": "v1_first/preview.png", "sha256": digest("v1_first/preview.png")}
+    late = {"expires_at": "2020-01-01T00:00:00Z"}
+    old, lost, text = {**good, "sha256": "0" * 64}, {**good, "png": "no.png"}, {"png": "text.png", "sha256": digest("text.png")}
+    image = lambda one: {"command": "inspect", "status": "success", "entity": {"id": "face_v1_1"}, "image": {"status": "success", "png": one["png"], "png_sha256": one["sha256"]}, "project_root": str(folder), "build_root": str(folder)}
+    region = lambda one, **more: {**image(one), "region_map": {"items": 1, "none": None}, **more}
+    search = lambda one, limit: {"command": "inspect", "status": "success", "operation": "geometry_search", "build_root": str(folder), "media": [{"retention": {}, **one}], "delivery": {
+        "scope": "geometry_search", "limits": {"text_tokens": limit}, "images_returned": 1, "images_omitted": 0, "estimated_text_tokens": 100, "estimated_image_tokens": None, "budget_satisfied": True}}
+    report = lambda *media, **more: {"command": "inspect", "status": "success", "media": list(media), "inventory": {"image_root": str(folder)}, "project_root": str(folder), "build_root": str(folder), **more}
+    added = lambda *media: {"command": "import", "status": "success", "outputs": {"step": "v 1/output.step"}, "core": {"status": "success"}, "build_root": str(folder), "warnings": ["w"],
+                            "inspection": {"media": list(media), "inventory": {"image_root": str(folder)}, "budget": {"max_images": 3, "text_tokens": 2000}},
+                            "delivery": {"scope": "other", "requested": {"context_window": 1000, "image_budget": None, "vision_profile": {"name": "a b", "tokens_per_image": 9}}}}
+    views = lambda **found: {"command": "render", "status": "success", "renders": found}
+    made = {
+        "image": image(good), "image-changed": image(old), "image-lost": image(lost), "image-text": image(text),
+        "map": region(good), "map-changed": region(old), "map-lost": region(lost), "map-failed": region(good, image={"status": "failed"}),
+        "search": search(good, 500), "search-changed": search(old, 100), "search-expired": search({**good, "retention": late}, None),
+        "no-root": {**image(good), "build_root": "."}, "unsaved": {"command": "inspect", "status": "success", "delivery": {"status": "snapshot_unavailable", "estimated_text_tokens": 0}},
+        "report": report(good, good), "report-expired": report(good, retention=late), "report-changed": report(good, old),
+        "import": added(good), "import-changed": added(good, old), "import-failed": {**added(lost), "core": {"status": "failed"}},
+        "render": views(iso=good["png"], top="v2_second/preview.png"), "render-lost": views(iso=good["png"], top="no.png", front="text.png", back="link.png"),
+        "render-many": views(**{f"view{i}": good["png"] for i in range(11)}),
+    }
+    for name, value in made.items(): (folder / f"{name}.json").write_text(json.dumps(value))
 
 
 def cloud():
@@ -306,6 +369,11 @@ def converse(program, messages, mode, folder, env):
 def prepare(folder):
     values = projects.built(folder)
     (folder / "spec.json").write_text(json.dumps({"features": [{"name": "holes", "type": "cylinder", "diameter_mm": 6, "count": 4}]}))
+    (folder / "text.png").write_text("not a picture")
+    (folder / "link.png").symlink_to("v1_first/preview.png")
+    (folder / "taken").mkdir()
+    (folder / "taken" / f"agentcad-{hashlib.sha256((folder / 'v1_first/preview.png').read_bytes()).hexdigest()}.png").write_text("other bytes")
+    answers(folder)
     return values
 
 
@@ -326,6 +394,10 @@ def main():
         folder.mkdir()
         prepare(folder)
         folder.rename(master)
+        preview = hashlib.sha256((master / "v1_first/preview.png").read_bytes()).hexdigest()
+        printer = temp / "printer"
+        printer.write_text(PRINTER)
+        printer.chmod(0o755)
         base = {k: v for k, v in os.environ.items() if not k.startswith("AGENTCAD_") and not k.lower().endswith("_proxy")}
         base.update(HOME=str(home), AGENTCAD_PYTHON=sys.executable, AGENTCAD_NO_BROWSER="1", BROWSER="true", PYTHONPATH=str(HERE.parent.parent / "src"),
                     AGENTCAD_FEEDBACK_URL=CLOSED, AGENTCAD_DOCS_URL=CLOSED, AGENTCAD_ACCOUNT_URL=CLOSED)
@@ -334,15 +406,18 @@ def main():
         if os.environ.get("AGENTCAD_CLI"):
             base["AGENTCAD_CLI"] = os.environ["AGENTCAD_CLI"]
         keys = {"AGENTCAD_KEY_ID": fake.KEY_ID, "AGENTCAD_KEY_SECRET": fake.KEY_SECRET}
-        for source in (protocol, fuzz, good, cloud, concurrent):
+        for source in (protocol, fuzz, good, made_up, cloud, concurrent):
             for name, messages, mode in source():
                 if options.k not in name:
                     continue
                 env = {**base, **keys, "AGENTCAD_API_URL": url(slow if source is concurrent else failing if mode == "http422" else service)}
                 if mode == "unconfigured":
                     env = base
+                if source is made_up:
+                    env["AGENTCAD_CLI"] = str(printer)
+                messages = json.loads(json.dumps(messages).replace("{folder}", str(folder)).replace("{preview}", preview))
                 results = []
-                for program in (PYTHON, NATIVE):
+                for program in (MADE_UP if source is made_up else PYTHON, NATIVE):
                     shutil.rmtree(folder, ignore_errors=True)
                     shutil.rmtree(home)
                     home.mkdir()
@@ -353,7 +428,7 @@ def main():
                 (want, slow_times), (got, fast_times) = results
                 want = [[normal(x, folder) for x in step] for step in want]
                 got = [[normal(x, folder) for x in step] for step in got]
-                if name in ("pictures", "viewer-ui"):
+                if name in ("pictures", "deliveries", "viewer-ui") or source is made_up:
                     want = [[drawn(x) for x in step] for step in want]
                     got = [[drawn(x) for x in step] for step in got]
                 wrong = [i for i in range(len(want)) if i >= len(got) or want[i] != got[i]]

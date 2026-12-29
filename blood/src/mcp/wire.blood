@@ -90,12 +90,3 @@ pub fn pretty(value: json.Json) -> str {
     write(value, mut out, Style { indent: 2, constants: true }, 0)
     out
 }
-
-/// `exclude_none` on a dictionary.
-pub fn without_nulls(value: json.Json) -> json.Json {
-    match value {
-        .Obj(items) => .Obj([(k.clone(), without_nulls(v)) for (k, v) in items if !v.is_null()])
-        .Arr(items) => .Arr([without_nulls(v) for v in items])
-        other => other.clone()
-    }
-}
