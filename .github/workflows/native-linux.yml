@@ -1,0 +1,137 @@
+name: Native program on Linux
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &paths [blood/**, src/agentcad/**, flake.nix, flake.lock, uv.lock, pyproject.toml, .github/workflows/native-linux.yml]
+  push:
+    paths: *paths
+
+# Both jobs compile OpenCascade, which takes most of their first run. They keep it in the cache of GitHub, so later runs
+# compile it only when its recipe changes.
+jobs:
+  compare:
+    name: build.sh and the comparison with Python
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      BLOOD_VERSION: 0.0.26
+      BLOOD_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install the tools and libraries of blood/README.md
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang lld cmake ninja-build libgl-dev libx11-dev libssl-dev \
+            zlib1g-dev libcurl4-openssl-dev xvfb xauth libgl1-mesa-dri lsof
+
+      - name: Install Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/blood.tgz" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tgz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood" && tar xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Install agentcad and the packages that the comparison needs
+        run: pip install -e ".[mcp,dev,cadquery]"
+
+      - name: Look for OpenCascade in the cache
+        id: opencascade
+        uses: actions/cache/restore@v4
+        with:
+          path: blood/build/opencascade
+          key: opencascade-ubuntu-24.04-${{ hashFiles('blood/opencascade.sh') }}
+
+      - name: Compile OpenCascade
+        if: steps.opencascade.outputs.cache-hit != 'true'
+        run: blood/opencascade.sh "$(nproc)"
+
+      - name: Keep OpenCascade in the cache
+        if: steps.opencascade.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: blood/build/opencascade
+          key: ${{ steps.opencascade.outputs.cache-primary-key }}
+
+      - name: Build the programs
+        run: blood/build.sh
+
+      - name: Check and test the Blood sources
+        working-directory: blood
+        run: |
+          blood check
+          blood test
+
+      - name: Compare with the Python program
+        run: JOBS=$(nproc) xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" blood/parity/all.sh
+
+  package:
+    name: nix build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v32
+
+      - name: Find the store path of OpenCascade
+        id: path
+        run: echo "opencascade=$(nix eval --raw .#default.native.opencascade.outPath)" >> "$GITHUB_OUTPUT"
+
+      - name: Look for OpenCascade in the cache
+        id: opencascade
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/opencascade
+          key: ${{ steps.path.outputs.opencascade }}
+
+      - name: Take OpenCascade from the cache
+        if: steps.opencascade.outputs.cache-hit == 'true'
+        run: nix copy --no-check-sigs --from "file://$HOME/opencascade" "${{ steps.path.outputs.opencascade }}"
+
+      - name: Compile OpenCascade
+        if: steps.opencascade.outputs.cache-hit != 'true'
+        run: |
+          nix build -L --no-link .#default.native.opencascade
+          nix copy --to "file://$HOME/opencascade" "${{ steps.path.outputs.opencascade }}"
+
+      - name: Keep OpenCascade in the cache
+        if: steps.opencascade.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/opencascade
+          key: ${{ steps.path.outputs.opencascade }}
+
+      - name: Build the package
+        run: nix build -L
+
+      - name: Use the package in a new project
+        run: |
+          sudo apt-get update && sudo apt-get install --no-install-recommends -y xvfb xauth
+          # A program from Nix can't use the OpenGL driver of Ubuntu.
+          mesa=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#mesa)
+          package=$PWD/result
+          mkdir "$RUNNER_TEMP/project" && cd "$RUNNER_TEMP/project"
+          cat > box.py <<'PY'
+          from build123d import *
+          result = Box(10, 20, 30) - Cylinder(3, 40)
+          PY
+          try() {
+            echo "agentcad $*"
+            env LD_LIBRARY_PATH="$mesa/lib" LIBGL_DRIVERS_PATH="$mesa/lib/dri" __GLX_VENDOR_LIBRARY_NAME=mesa \
+              xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" "$package/bin/agentcad" "$@" > answer.json || { cat answer.json; return 1; }
+            jq -e '.status == "success"' answer.json || { cat answer.json; return 1; }
+          }
+          export AGENTCAD_NO_BROWSER=1
+          try init --runtime build123d
+          try run box.py --label first
+          try render v1_first/output.step --view iso
+          try export v1_first/output.step --format stl,glb
