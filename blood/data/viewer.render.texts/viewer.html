@@ -1552,6 +1552,8 @@ function detectPartId(mesh, parts=PARTS) {
   return null;
 }
 
+// forceSinglePass: three.js otherwise draws a see-through material with two
+// sides twice, and prepares it again for each of the two.
 function cloneMaterialForPart(mesh) {
   if (Array.isArray(mesh.material)) {
     mesh.userData.originalMaterial = mesh.material.map(m => m.clone());
@@ -1560,6 +1562,7 @@ function cloneMaterialForPart(mesh) {
       g.transparent = true;
       g.opacity = 0.16;
       g.depthWrite = false;
+      g.forceSinglePass = true;
       return g;
     });
   } else if (mesh.material) {
@@ -1568,6 +1571,7 @@ function cloneMaterialForPart(mesh) {
     mesh.userData.ghostMaterial.transparent = true;
     mesh.userData.ghostMaterial.opacity = 0.16;
     mesh.userData.ghostMaterial.depthWrite = false;
+    mesh.userData.ghostMaterial.forceSinglePass = true;
   }
 }
 
