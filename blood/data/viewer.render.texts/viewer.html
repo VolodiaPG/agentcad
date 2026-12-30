@@ -706,6 +706,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const MODEL_A_URL = "__MODEL_A_URL__";
 const MODEL_B_URL = "__MODEL_B_URL__";
@@ -753,6 +754,11 @@ let currentMode = null;
 let lastNonSpecMode = null;
 let overlayPinTarget = 'b';
 let viewerReady = false;
+// The canvas is drawn again only after requestFrame(). Camera moves request a
+// frame themselves. All other code that changes the picture or the comment pins
+// must call it.
+let needsFrame = true;
+function requestFrame() { needsFrame = true; }
 let partState = {
   selected: (PART_REVIEW && (PART_REVIEW.selected || PART_REVIEW.focus)) || null,
   focus: (PART_REVIEW && PART_REVIEW.focus) || null,
@@ -1970,7 +1976,7 @@ function partRelativeAtWorldPoint(partId, point, model=null) {
   }
   if (!meshes.length) return null;
   const box = new THREE.Box3();
-  for (const mesh of meshes) box.expandByObject(mesh);
+  for (const mesh of meshes) expandByMesh(box, mesh);
   const size = box.getSize(new THREE.Vector3());
   return [
     size.x > 1e-9 ? (point.x - box.min.x) / size.x : 0.5,
@@ -1998,7 +2004,7 @@ function closestVisiblePartId(clientX, clientY, active) {
     const partId = mesh.userData.partId || detectPartId(mesh, COMMENT_PARTS);
     if (!partId) return;
     if (!boxes.has(partId)) boxes.set(partId, new THREE.Box3());
-    boxes.get(partId).expandByObject(mesh);
+    expandByMesh(boxes.get(partId), mesh);
   });
   let closest = null;
   let closestDistance = Infinity;
@@ -2522,7 +2528,7 @@ function pointFromPartRelative(anchor, partId, role, useCurrentParts=false) {
   const meshes = commentPartMeshes(partId, role, useCurrentParts);
   if (!meshes.length) return null;
   const box = new THREE.Box3();
-  for (const mesh of meshes) box.expandByObject(mesh);
+  for (const mesh of meshes) expandByMesh(box, mesh);
   const relative = anchor.part_relative;
   const candidate = new THREE.Vector3(
     THREE.MathUtils.lerp(box.min.x, box.max.x, relative[0]),
@@ -2557,7 +2563,7 @@ function commentWorldPoint(comment, requestedRole=null) {
     const meshes = commentPartMeshes(partId, role);
     if (!meshes.length) return null;
     const box = new THREE.Box3();
-    for (const mesh of meshes) box.expandByObject(mesh);
+    for (const mesh of meshes) expandByMesh(box, mesh);
     return box.getCenter(new THREE.Vector3());
   }
   if (anchor.kind !== 'surface' || !Array.isArray(anchor.point_mm)) return null;
@@ -2839,6 +2845,7 @@ function renderReviewComments() {
   }
   renderPartCommentBadges();
   updateCommentPins();
+  requestFrame();
 }
 
 function updateCommentPins() {
@@ -3010,7 +3017,7 @@ window.agentcadViewer.selectedPartScreenPoint = () => {
   const meshes = partState.selected ? (partObjects.get(partState.selected) || []) : [];
   if (!meshes.length) return null;
   const box = new THREE.Box3();
-  for (const mesh of meshes) box.expandByObject(mesh);
+  for (const mesh of meshes) expandByMesh(box, mesh);
   const projected = box.getCenter(new THREE.Vector3()).project(camera);
   const rect = canvas.getBoundingClientRect();
   return {
@@ -3032,6 +3039,7 @@ function syncHideButton(button, hidden, label) {
 
 function applyPartState() {
   if (!hasParts) return;
+  requestFrame();
   for (const p of PARTS) {
     const row = partRows.get(p.id);
     if (row) {
@@ -3146,7 +3154,7 @@ function focusPart(partId) {
   const meshes = partObjects.get(partId) || [];
   if (!meshes.length) return;
   const box = new THREE.Box3();
-  for (const mesh of meshes) box.expandByObject(mesh);
+  for (const mesh of meshes) expandByMesh(box, mesh);
   if (box.isEmpty()) return;
   const center = box.getCenter(new THREE.Vector3());
   const size = box.getSize(new THREE.Vector3());
@@ -3170,7 +3178,7 @@ function focusPartIds(partIds) {
   const meshes = partIds.flatMap(id => partObjects.get(id) || []);
   if (!meshes.length) return;
   const box = new THREE.Box3();
-  for (const mesh of meshes) box.expandByObject(mesh);
+  for (const mesh of meshes) expandByMesh(box, mesh);
   if (box.isEmpty()) return;
   const center = box.getCenter(new THREE.Vector3());
   const size = box.getSize(new THREE.Vector3());
@@ -3458,6 +3466,7 @@ function setupChangeReceiptPanel() {
 }
 
 function clearReviewMarkers() {
+  requestFrame();
   reviewMarkerGroup.traverse(child => {
     if (child.geometry) child.geometry.dispose();
     if (child.material) child.material.dispose();
@@ -3783,6 +3792,7 @@ function resize({ keepFraming = phoneLayout.matches } = {}) {
     keepFraming = true;
   }
   windowSize = nextSize;
+  requestFrame();
   if (laidOutForPhone !== phoneLayout.matches) {
     laidOutForPhone = phoneLayout.matches;
     setPartSheet(!laidOutForPhone);
@@ -3826,6 +3836,8 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.05;
 controls.autoRotate = true;
 controls.autoRotateSpeed = 0.5;
+controls.addEventListener('change', requestFrame);
+canvas.addEventListener('webglcontextrestored', requestFrame);
 
 const pmrem = new THREE.PMREMGenerator(renderer);
 const envTex = pmrem.fromScene(new RoomEnvironment()).texture;
@@ -3871,6 +3883,43 @@ const combinedBox = new THREE.Box3();
 
 const loader = new GLTFLoader();
 
+// The model file has one mesh for each CAD face, and each mesh costs a draw
+// call. Join the faces of a solid that have the same material. A mesh that is a
+// node of the file can be a part of its own, so it stays separate.
+function mergeFaces({ scene: model, parser }) {
+  const groups = new Map();
+  model.traverse(mesh => {
+    if (!mesh.isMesh || parser.associations.get(mesh)?.nodes !== undefined) return;
+    const key = `${mesh.parent.uuid} ${mesh.material.uuid}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(mesh);
+  });
+  for (const faces of groups.values()) {
+    if (faces.length < 2) continue;
+    const geometry = mergeGeometries(faces.map(face => face.geometry));
+    if (!geometry) continue;  // the faces have different attributes
+    const [first, ...others] = faces;
+    first.userData.faceBoxes = faces.map(({ geometry: face }) => {
+      if (!face.boundingBox) face.computeBoundingBox();
+      return face.boundingBox;
+    });
+    first.geometry = geometry;
+    for (const face of others) face.removeFromParent();
+  }
+}
+
+// Like box.expandByObject(mesh), but with the boxes of the single faces. The
+// box around a turned part is larger if it comes from one box for all faces,
+// and saved comments store their place relative to this box.
+function expandByMesh(box, mesh) {
+  if (!mesh.userData.faceBoxes) return box.expandByObject(mesh);
+  mesh.updateWorldMatrix(false, false);
+  for (const faceBox of mesh.userData.faceBoxes) {
+    box.union(faceBox.clone().applyMatrix4(mesh.matrixWorld));
+  }
+  return box;
+}
+
 function attach(scene, url, { material, onMesh, alignToCenter=false }) {
   return new Promise((resolve, reject) => {
     if (!url) { resolve(null); return; }
@@ -3908,6 +3957,11 @@ function attach(scene, url, { material, onMesh, alignToCenter=false }) {
       const axes = new THREE.AxesHelper(maxDim * 0.8);
       axes.position.set(box.min.x - maxDim * 0.3, box.min.y + 0.02, box.min.z - maxDim * 0.3);
       scene.add(axes);
+
+      // Overlay blends the two models face by face. With whole solids, equal
+      // models would get patches in the color of the one that is drawn last.
+      if (!material) mergeFaces(gltf);
+      requestFrame();
 
       // All scene copies get an index once, so pin updates never need to
       // traverse the assembly or match mesh names on each animation frame.
@@ -3969,7 +4023,7 @@ document.getElementById('agent-handoff-dismiss-btn')?.addEventListener('click', 
 function boxForPartIds(partIds) {
   const meshes = partIds.flatMap(id => partObjects.get(id) || []);
   const box = new THREE.Box3();
-  for (const mesh of meshes) box.expandByObject(mesh);
+  for (const mesh of meshes) expandByMesh(box, mesh);
   return box;
 }
 
@@ -3980,7 +4034,7 @@ function visibleModelBox() {
   const box = new THREE.Box3();
   for (const model of models) {
     model?.traverseVisible(mesh => {
-      if (mesh.isMesh) box.expandByObject(mesh);
+      if (mesh.isMesh) expandByMesh(box, mesh);
     });
   }
   return box.isEmpty() ? combinedBox : box;
@@ -4197,7 +4251,7 @@ function fitVisibleModels() {
   const box = new THREE.Box3();
   for (const model of models) {
     model?.traverseVisible(mesh => {
-      if (mesh.isMesh) box.expandByObject(mesh);
+      if (mesh.isMesh) expandByMesh(box, mesh);
     });
   }
   pauseAutoRotate();
@@ -4621,6 +4675,7 @@ function applyClippingToModel(model, plane, enabled) {
 }
 
 function syncSectionToScenes() {
+  requestFrame();
   const size = combinedBox.isEmpty() ? new THREE.Vector3(100, 100, 100) : combinedBox.getSize(new THREE.Vector3());
   const capSize = Math.max(size.x, size.y, size.z, 20) * 4;
   for (const entry of sectionScenes) {
@@ -4809,6 +4864,7 @@ for (const axBtn of document.querySelectorAll('#section-controls [data-section-a
 // Overlay mode UI wiring
 document.getElementById('opacity-a').addEventListener('input', e => {
   tintA.opacity = e.target.value / 100;
+  requestFrame();
   if (currentMode === 'overlay') {
     syncOverlayPinTargetUI();
     updateCommentPins();
@@ -4816,6 +4872,7 @@ document.getElementById('opacity-a').addEventListener('input', e => {
 });
 document.getElementById('opacity-b').addEventListener('input', e => {
   tintB.opacity = e.target.value / 100;
+  requestFrame();
   if (currentMode === 'overlay') {
     syncOverlayPinTargetUI();
     updateCommentPins();
@@ -4823,6 +4880,7 @@ document.getElementById('opacity-b').addEventListener('input', e => {
 });
 document.getElementById('visible-a').addEventListener('change', e => {
   if (overlayModelA) overlayModelA.visible = e.target.checked;
+  requestFrame();
   if (currentMode === 'overlay') {
     syncOverlayPinTargetUI();
     updateCommentPins();
@@ -4830,6 +4888,7 @@ document.getElementById('visible-a').addEventListener('change', e => {
 });
 document.getElementById('visible-b').addEventListener('change', e => {
   if (overlayModelB) overlayModelB.visible = e.target.checked;
+  requestFrame();
   if (currentMode === 'overlay') {
     syncOverlayPinTargetUI();
     updateCommentPins();
@@ -4910,6 +4969,8 @@ function animate() {
   controls.update();
 
   if (currentMode === 'agent-view' || currentMode === 'parts') { return; }  // nothing to render
+  if (!needsFrame) return;
+  needsFrame = false;
 
   renderFrame();
   updateCommentPins();

@@ -1,3 +1,4 @@
+import json
 import math
 import os
 
@@ -130,5 +131,71 @@ reviewComments = Array.from({length: 20}, (_, i) => ({
             # Split view uses separate, visible copies of those same parts.
             page.click("#btn-side")
             check_pins(40)
+        finally:
+            browser.close()
+
+
+@pytest.mark.browser
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_faces_of_a_solid_are_one_mesh_and_a_still_view_is_not_redrawn(engine, tmp_path):
+    sync_playwright = _require_playwright()
+    from build123d import Box, Compound, Pos, export_gltf
+
+    glb = tmp_path / "assembly.glb"
+    export_gltf(
+        Compound(children=[Box(10, 10, 2), Pos(0, 0, -5) * Box(10, 10, 4)]), str(glb), binary=True
+    )
+    # build123d writes no part names, so name the nodes that have the meshes.
+    data = glb.read_bytes()
+    end = 20 + int.from_bytes(data[12:16], "little")
+    gltf = json.loads(data[20:end])
+    assert [len(mesh["primitives"]) for mesh in gltf["meshes"]] == [6, 6]
+    for node in gltf["nodes"]:
+        if "mesh" in node:
+            node["name"] = ("lid", "base")[node["mesh"]]
+    text = json.dumps(gltf).encode()
+    text += b" " * (-len(text) % 4)
+    size = len(data) - end + 20 + len(text)
+    glb.write_bytes(
+        data[:8] + size.to_bytes(4, "little") + len(text).to_bytes(4, "little") + data[16:20] + text + data[end:]
+    )
+    html = tmp_path / "viewer.html"
+    _render_unified(html, glb, parts=[{"id": "lid"}, {"id": "base"}], parts_model="a")
+    with sync_playwright() as playwright:
+        browser = getattr(playwright, engine).launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page.add_init_script("""
+          window.draws = 0;
+          const draw = WebGL2RenderingContext.prototype.drawElements;
+          WebGL2RenderingContext.prototype.drawElements = function (...args) {
+            window.draws += 1;
+            return draw.apply(this, args);
+          };
+        """)
+        try:
+            page.goto(html.as_uri())
+            page.wait_for_function("window.agentcadViewer?.debugState().ready", timeout=45_000)
+            state = page.evaluate("window.agentcadViewer.debugState()")
+            assert {p["id"]: p["mesh_count"] for p in state["parts"]} == {"lid": 1, "base": 1}
+
+            def settle():
+                page.wait_for_function("""async () => {
+                  const before = window.draws;
+                  await new Promise(done => setTimeout(done, 300));
+                  return window.draws === before;
+                }""")
+
+            page.click("#pause-btn")
+            settle()
+            for button in (
+                '#part-controls [data-part-id="lid"] [data-action="hide"]',
+                "#section-btn",
+                "#section-flip-btn",
+            ):
+                before = page.evaluate("window.draws")
+                page.click(button)
+                page.wait_for_function("before => window.draws > before", arg=before)
+                settle()
         finally:
             browser.close()
