@@ -1,13 +1,14 @@
 # The native program for Nix, for Macs with Apple silicon and x86_64 Linux. ../flake.nix adds the Python that runs the scripts.
 #
-#   bin/agentcad, bin/agentcad_mcp, bin/libagentcad_kernel.*   what build.sh makes
+#   bin/agentcad, bin/agentcad_mcp, bin/libagentcad_kernel.*   what build.sh makes. The library is a link to its own package.
 #   pillow                                   the libraries that draw the labels. The kernel looks for them there.
-{ lib, stdenv, fetchurl, cmake, ninja, perl, python3, curl, pillow
+{ lib, stdenv, fetchurl, runCommand, cmake, ninja, perl, python3, curl, pillow, zlib
 , sigtool, apple-sdk_26 # only for macOS
-, llvmPackages, patchelf, libGL, libx11, openssl, zlib # only for Linux
+, llvmPackages, patchelf, libGL, libx11, openssl # only for Linux
 }:
 let
   inherit (stdenv.hostPlatform) isDarwin system;
+  inherit ((lib.importTOML ../pyproject.toml).project) version;
 
   # The compiler of the release that package.blood names. To move to another one, change the version and the hashes here
   # and `toolchain` there.
@@ -64,36 +65,66 @@ let
     '';
     installPhase = "mv build/opencascade $out";
   };
-in
-stdenv.mkDerivation {
-  pname = "agentcad-native";
-  inherit ((lib.importTOML ../pyproject.toml).project) version;
-  src = lib.fileset.toSource {
-    root = ./.;
-    fileset = lib.fileset.unions [ ./base ./build.sh ./data ./embed.sh ./native ./package.blood ./src ];
+
+  # The geometry library. It has its own derivation and no version, so a change of only the Blood sources doesn't build it again.
+  kernel = stdenv.mkDerivation {
+    name = "agentcad-kernel";
+    src = lib.fileset.toSource {
+      root = ./.;
+      fileset = lib.fileset.unions [ ./kernel.sh ./native/kernel ];
+    };
+    nativeBuildInputs = [ python3 ] ++ (if isDarwin then [ sigtool ] else [ llvmPackages.clang llvmPackages.bintools ]);
+    buildInputs = [ zlib ] ++ (if isDarwin then [ apple-sdk_26 ] else [ libGL libx11 openssl ]);
+    OPENCASCADE = opencascade;
+    dontConfigure = true;
+    buildPhase = "PYTHONPATH=${pillow}/${python3.sitePackages} bash kernel.sh";
+    # The library contains the needed parts of OpenCascade, so nothing else refers to its folder. Without the file in
+    # nix-support, the garbage collector deletes that folder, and the next change here compiles OpenCascade again.
+    installPhase = ''
+      install -D -t $out/bin build/bin/libagentcad_kernel.*
+      cp -r build/pillow $out/pillow
+      mkdir $out/nix-support
+      echo ${opencascade} > $out/nix-support/opencascade
+    '';
+    dontFixup = true; # on macOS the library is signed
   };
-  nativeBuildInputs = [ compiler python3 ] ++ (if isDarwin then [ sigtool ] else [ llvmPackages.clang llvmPackages.bintools patchelf ]);
-  # On macOS only the header of curl is used: the program loads the libcurl of the system.
-  buildInputs = [ curl ] ++ (if isDarwin then [ apple-sdk_26 ] else [ libGL libx11 openssl zlib ]);
-  # Blood looks for a clang without the wrapper of Nix, and that one finds no headers.
-  BLOOD_CC = if isDarwin then null else "${llvmPackages.clang}/bin/clang";
-  BLOOD_TOOLCHAIN = "local";
-  BLOOD_OFFLINE = "1";
-  OPENCASCADE = opencascade;
-  dontConfigure = true;
-  buildPhase = ''
-    export HOME=$TMPDIR # the compiler keeps its cache there
-    mkdir build
-    PYTHONPATH=${pillow}/${python3.sitePackages} bash build.sh agentcad agentcad_mcp
-  '';
-  installPhase = ''
-    install -D -t $out/bin build/bin/agentcad build/bin/agentcad_mcp build/bin/libagentcad_kernel.*
-    cp -r build/pillow $out/pillow
-  '' + lib.optionalString (!isDarwin) ''
-    patchelf --add-rpath ${lib.getLib curl}/lib $out/bin/agentcad $out/bin/agentcad_mcp # they load libcurl when they need it
-  '';
-  dontFixup = true; # on macOS both files are signed
-  doInstallCheck = true;
-  installCheckPhase = "$out/bin/agentcad --help > /dev/null";
-  passthru = { inherit compiler opencascade; };
-}
+
+  # The programs, without the geometry library that they load when they need it
+  programs = stdenv.mkDerivation {
+    pname = "agentcad-programs";
+    inherit version;
+    src = lib.fileset.toSource {
+      root = ./.;
+      fileset = lib.fileset.unions [ ./base ./data ./embed.sh (lib.fileset.fileFilter (file: file.hasExt "c") ./native) ./package.blood ./programs.sh ./src ];
+    };
+    nativeBuildInputs = [ compiler ] ++ lib.optionals (!isDarwin) [ llvmPackages.clang llvmPackages.bintools patchelf ];
+    # On macOS only the header of curl is used: the program loads the libcurl of the system.
+    buildInputs = [ curl ] ++ lib.optional isDarwin apple-sdk_26;
+    # Blood looks for a clang without the wrapper of Nix, and that one finds no headers.
+    BLOOD_CC = if isDarwin then null else "${llvmPackages.clang}/bin/clang";
+    BLOOD_TOOLCHAIN = "local";
+    BLOOD_OFFLINE = "1";
+    dontConfigure = true;
+    buildPhase = ''
+      export HOME=$TMPDIR # the compiler keeps its cache there
+      bash programs.sh agentcad agentcad_mcp
+    '';
+    installPhase = ''
+      install -D -t $out/bin build/bin/agentcad build/bin/agentcad_mcp
+    '' + lib.optionalString (!isDarwin) ''
+      patchelf --add-rpath ${lib.getLib curl}/lib $out/bin/agentcad $out/bin/agentcad_mcp # they load libcurl when they need it
+    '';
+    dontFixup = true; # on macOS the programs are signed
+    doInstallCheck = true;
+    installCheckPhase = "$out/bin/agentcad --help > /dev/null";
+  };
+in
+# The programs look for the library beside their own file, with links followed, so they are copies. The files in nix-support
+# keep the separate results from the garbage collector.
+runCommand "agentcad-native-${version}" { passthru = { inherit compiler kernel opencascade programs; }; } ''
+  mkdir -p $out/bin $out/nix-support
+  cp ${programs}/bin/* $out/bin/
+  ln -s ${kernel}/bin/libagentcad_kernel.* $out/bin/
+  ln -s ${kernel}/pillow $out/pillow
+  echo ${programs} > $out/nix-support/programs
+''

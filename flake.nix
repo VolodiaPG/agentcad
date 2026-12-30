@@ -34,6 +34,21 @@
             (lib.composeManyExtensions [
               pyproject-build-systems.overlays.wheel
               (workspace.mkPyprojectOverlay { sourcePreference = "wheel"; })
+              # Only the files of the Python package, so that other changes don't build it again
+              (final: prev: {
+                agentcad = prev.agentcad.overrideAttrs {
+                  src = lib.fileset.toSource {
+                    root = ./.;
+                    fileset = lib.fileset.unions [
+                      ./LICENSE ./MANIFEST.in ./README.md ./pyproject.toml ./setup.py ./src
+                      # the pages that setup.py copies
+                      ./blood/data/viewer.render.texts/viewer.html
+                      ./blood/data/viewer.texts/favicon.svg
+                      ./blood/data/viewer.texts/page.html
+                    ];
+                  };
+                };
+              })
             ]);
           # The Python that runs the scripts
           environment = pythonSet.mkVirtualEnv "agentcad-scripts" workspace.deps.default;

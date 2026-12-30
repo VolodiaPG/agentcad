@@ -53,6 +53,8 @@ On Linux, the programs run on every x86_64 CPU. If yours has AVX2, you can set `
 
 `nix build` in the folder above does the same as `build.sh`. It downloads the compiler too, which `package.nix` names.
 
+Nix builds OpenCascade, the geometry library, the programs and the Python for scripts separately, and keeps each result. A change in `src`, `base` or `data` builds the programs again, and a change in `native/kernel` builds only the geometry library again. Both take less than a minute. OpenCascade is compiled again only if `opencascade.sh`, its recipe in `package.nix`, or nixpkgs changes. The package refers to the compiled OpenCascade (about 150 MB), so the garbage collector of Nix does not delete it while the package is in use.
+
 On GitHub, `.github/workflows/native-linux.yml` does both on x86_64 Linux after each change: the four commands above on Ubuntu 24.04, and `nix build`.
 
 ## Test
