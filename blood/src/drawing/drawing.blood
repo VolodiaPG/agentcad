@@ -1,0 +1,38 @@
+// Technical drawings of parts: three views with their dimensions and a picture, on A4 paper.
+//
+//     flat      the edges of a shape as seen from one side
+//     features  the planes, holes, cylinders and rounded edges that get a dimension
+//     figure    one view with its dimensions around it
+//     sheet     the pages
+//     page      what a page consists of, and svg, pdf and picture write it
+namespace drawing
+
+/// The pens in the order in which they draw. A visible edge covers a hidden one at the same place.
+pub const ORDER: [drawing.page.Pen; 6] = [.Hidden, .Center, .Smooth, .Thin, .Frame, .Edge]
+
+/// Everything about one part that the command writes.
+pub struct Drawing {
+    sheet: drawing.sheet.Sheet,
+    /// None if the part is too large for printing it in true size.
+    printed: Option<drawing.sheet.Printed>,
+    features: drawing.features.Features,
+}
+
+/// Draws `shape`. `parts` are the shapes in it that are separate parts, or `shape` itself if it is one part.
+pub fn of(shape: i64, parts: [i64], title: drawing.sheet.Title) -> Result<Drawing, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let features = drawing.features.find(parts)?
+    let size = features.size()
+    let sides = drawing.flat.sides()
+    let views = drawing.sheet.Views {
+        flat: [
+            drawing.flat.look(shape, sides[0].toward, sides[0].right, size)?,
+            drawing.flat.look(shape, sides[1].toward, sides[1].right, size)?,
+            drawing.flat.look(shape, sides[2].toward, sides[2].right, size)?,
+        ],
+        picture: drawing.flat.look(shape, drawing.sheet.PICTURE_TOWARD, drawing.sheet.PICTURE_RIGHT, size)?,
+    }
+    if views.picture.is_empty() { return .Err("This shape has no edges to draw.") }
+    let sheet = drawing.sheet.best(title, views, features)?
+    let printed = drawing.sheet.printed(title, sheet, views, features)
+    .Ok(Drawing { sheet, printed, features })
+}

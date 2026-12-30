@@ -96,7 +96,8 @@ priv fn check_ids(items: [json.Json], ids: [str]) -> (Vec<str>, Vec<str>) {
     (missing, available)
 }
 
-priv fn slug(values: [str]) -> str {
+/// The values as a file name.
+pub fn slug(values: [str]) -> str {
     let raw = text.join([v.clone() for v in values if !v.is_empty()], "_")
     let out = ""
     let replaced = false

@@ -1,0 +1,87 @@
+// A page as SVG, in millimeters.
+namespace drawing.svg
+
+priv fn n(value: f64) -> str { drawing.page.number(value, 3) }
+
+/// The text inside an element.
+priv fn escaped(shown: str) -> str {
+    let out = ""
+    for c in shown.chars() {
+        match c {
+            '&' => out.push("&amp;")
+            '<' => out.push("&lt;")
+            '>' => out.push("&gt;")
+            // XML has no way to write the other control characters.
+            _ => if c >= 32 { out.push_scalar(c) }
+        }
+    }
+    out
+}
+
+priv fn at(p: [f64; 2], height: f64) -> str { "${n(p[0])} ${n(height - p[1])}" }
+
+priv fn arc(center: [f64; 2], radius: f64, from: f64, to: f64, height: f64) -> str {
+    let r = n(radius)
+    let (start, end) = (drawing.page.on_circle(center, radius, from), drawing.page.on_circle(center, radius, to))
+    if to - from >= 2.0 * std.f64.PI - 1.0e-6 {
+        // An arc can't end where it starts, so a circle has two.
+        let middle = drawing.page.on_circle(center, radius, from + std.f64.PI)
+        return "M${at(start, height)}A$r $r 0 0 0 ${at(middle, height)}A$r $r 0 0 0 ${at(start, height)}"
+    }
+    let large = if to - from > std.f64.PI { "1" } else { "0" }
+    "M${at(start, height)}A$r $r 0 $large 0 ${at(end, height)}"
+}
+
+/// The lines that one pen draws, as one path.
+priv fn path(marks: [drawing.page.Mark], pen: drawing.page.Pen, height: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    for mark in marks {
+        match mark {
+            .Line { points, pen: own } => if own == pen {
+                let start = "M"
+                for p in points {
+                    out.push_str("$start${at(p, height)}")
+                    start = "L"
+                }
+            }
+            .Arc { center, radius, from, to, pen: own } => if own == pen { out.push_str(arc(center, radius, from, to, height)) }
+            _ => {}
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn write(title: str, page: drawing.page.Page) -> str {
+    let (w, h) = (n(page.width), n(page.height))
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}mm\" height=\"${h}mm\" viewBox=\"0 0 $w $h\">\n")
+    out.push_str("<title>${escaped(title)}</title>\n<rect width=\"$w\" height=\"$h\" fill=\"#fff\"/>\n")
+    out.push_str("<g fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
+    // Hidden edges come first, so that a visible edge at the same place covers them.
+    for pen in drawing.ORDER {
+        let lines = path(page.marks, pen, page.height)
+        if lines.is_empty() { continue }
+        let look = pen.look()
+        let level = (look.gray * 255.0).round().to_i64()
+        let dash = if look.dash.is_empty() { "" } else { " stroke-dasharray=\"${text.join([n(d) for d in look.dash], " ")}\" stroke-linecap=\"butt\"" }
+        out.push_str("<path d=\"$lines\" stroke=\"rgb($level,$level,$level)\" stroke-width=\"${n(look.width)}\"$dash/>\n")
+    }
+    out.push_str("</g>\n<g font-family=\"Helvetica, Arial, sans-serif\">\n")
+    for mark in page.marks {
+        match mark {
+            .Arrow { tip, along } => {
+                let points = text.join(["${n(p[0])},${n(page.height - p[1])}" for p in drawing.page.arrow(tip, along)], " ")
+                out.push_str("<polygon points=\"$points\"/>\n")
+            }
+            .Text { at, size, shown, anchor, turned } => {
+                let (x, y) = (n(at[0]), n(page.height - at[1]))
+                let side = match anchor { .Start => "", .Middle => " text-anchor=\"middle\"", .End => " text-anchor=\"end\"" }
+                let turn = if turned { " transform=\"rotate(-90 $x $y)\"" } else { "" }
+                out.push_str("<text x=\"$x\" y=\"$y\" font-size=\"${n(size)}\"$side$turn>${escaped(shown)}</text>\n")
+            }
+            _ => {}
+        }
+    }
+    out.push_str("</g>\n</svg>\n")
+    out.into_str_lossy()
+}

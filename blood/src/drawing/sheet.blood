@@ -1,0 +1,288 @@
+// The A4 pages of a drawing: one sheet with every view, and the same views in the part's true size.
+//
+// The views are placed as ISO 128 and Europe do it (first angle): the top view is below the front view, and the view from
+// the left is at its right.
+namespace drawing.sheet
+
+/// The part, as the title block names it.
+pub struct Title {
+    name: str,
+    /// Where it comes from, such as the project and the version.
+    source: str,
+}
+
+pub struct Views {
+    /// In the order of `flat.sides`.
+    flat: [drawing.flat.View; 3],
+    picture: drawing.flat.View,
+}
+
+/// What `render --view iso` looks from.
+pub const PICTURE_TOWARD: [f64; 3] = [1.0, -1.0, 1.0]
+pub const PICTURE_RIGHT: [f64; 3] = [1.0, 1.0, 0.0]
+
+/// The scales of ISO 5455, the largest first.
+priv const SCALES: [(f64, str); 15] = [
+    (50.0, "50:1"), (20.0, "20:1"), (10.0, "10:1"), (5.0, "5:1"), (2.0, "2:1"), (1.0, "1:1"), (0.5, "1:2"), (0.2, "1:5"), (0.1, "1:10"), (0.05, "1:20"), (0.02, "1:50"),
+    (0.01, "1:100"), (0.005, "1:200"), (0.002, "1:500"), (0.001, "1:1000"),
+]
+
+/// A4, wide and tall.
+priv const PAPERS: [[f64; 2]; 2] = [[297.0, 210.0], [210.0, 297.0]]
+/// Printers reach to about 5 mm from the edge of the paper.
+priv const MARGIN: f64 = 10.0
+priv const TITLE_HEIGHT: f64 = 16.0
+/// How much neighboring pieces of a large view share.
+priv const OVERLAP: f64 = 10.0
+/// More pages than this are no longer of use.
+pub const MOST_PAGES: u64 = 60
+
+/// The part of a page above the title block: left, bottom, width and height.
+priv fn area(paper: [f64; 2]) -> [f64; 4] { [MARGIN, MARGIN + TITLE_HEIGHT, paper[0] - 2.0 * MARGIN, paper[1] - 2.0 * MARGIN - TITLE_HEIGHT] }
+
+priv fn shifted(mark: drawing.page.Mark, by: [f64; 2]) -> drawing.page.Mark {
+    match mark {
+        .Line { points, pen } => .Line { points: [drawing.flat.moved(p, 1.0, by) for p in points], pen }
+        .Arc { center, radius, from, to, pen } => .Arc { center: drawing.flat.moved(center, 1.0, by), radius, from, to, pen }
+        .Arrow { tip, along } => .Arrow { tip: drawing.flat.moved(tip, 1.0, by), along }
+        .Text { at, size, shown, anchor, turned } => .Text { at: drawing.flat.moved(at, 1.0, by), size, shown: shown.clone(), anchor, turned }
+    }
+}
+
+priv fn place(mut page: drawing.page.Page, marks: [drawing.page.Mark], at: [f64; 2]) { for mark in marks { page.marks.push(shifted(mark, at)) } }
+
+priv fn text_mark(at: [f64; 2], size: f64, shown: str) -> drawing.page.Mark { .Text { at, size, shown: text.copy(shown), anchor: .Start, turned: false } }
+
+/// The symbol of first-angle projection, 14 mm wide: a cone without its tip, and the same from the left.
+priv fn symbol(mut page: drawing.page.Page, at: [f64; 2]) {
+    let (x, y) = (at[0], at[1])
+    page.marks.push(.Line { points: [[x, y - 1.4], [x, y + 1.4], [x + 5.5, y + 2.8], [x + 5.5, y - 2.8], [x, y - 1.4]], pen: .Thin })
+    page.marks.push(.Line { points: [[x - 1.0, y], [x + 6.5, y]], pen: .Center })
+    for radius in [1.4f64, 2.8] { page.marks.push(.Arc { center: [x + 11.0, y], radius, from: 0.0, to: 2.0 * std.f64.PI, pen: .Thin }) }
+    page.marks.push(.Line { points: [[x + 7.4, y], [x + 14.6, y]], pen: .Center })
+    page.marks.push(.Line { points: [[x + 11.0, y - 3.6], [x + 11.0, y + 3.6]], pen: .Center })
+}
+
+/// A page with its frame and title block.
+priv fn page(paper: [f64; 2], title: Title, features: drawing.features.Features, scale: str, shows: str) -> drawing.page.Page {
+    let out = drawing.page.Page { width: paper[0], height: paper[1], marks: [], shared: .None }
+    let (left, bottom, right, top) = (MARGIN, MARGIN, paper[0] - MARGIN, paper[1] - MARGIN)
+    let line = MARGIN + TITLE_HEIGHT
+    out.marks.push(.Line { points: [[left, bottom], [right, bottom], [right, top], [left, top], [left, bottom]], pen: .Frame })
+    out.marks.push(.Line { points: [[left, line], [right, line]], pen: .Frame })
+    let b = features.box
+    let size = text.join([drawing.page.number(b[i][1] - b[i][0], 2) for i in 0..3], " \u{d7} ")
+    let fields: [(str, str, f64); 3] = [
+        ("SIZE X \u{d7} Y \u{d7} Z, IN MM", size, 46.0),
+        ("SCALE", text.copy(scale), 17.0),
+        // Whoever prints the page can measure this to see that the printer kept the scale.
+        ("PRINT AT 100 %", "frame is ${drawing.page.number(right - left, 0)} mm wide", 36.0),
+    ]
+    let x = right - 20.0
+    symbol(mut out, [x + 3.0, bottom + TITLE_HEIGHT / 2.0])
+    out.marks.push(.Line { points: [[x, bottom], [x, line]], pen: .Thin })
+    for (caption, value, width) in fields {
+        x -= width
+        out.marks.push(.Line { points: [[x, bottom], [x, line]], pen: .Thin })
+        out.marks.push(text_mark([x + 1.8, line - 4.0], 2.0, caption))
+        out.marks.push(text_mark([x + 1.8, bottom + 4.6], 3.2, drawing.page.fitted(value, 3.2, width - 3.0)))
+    }
+    let room = x - left - 4.0
+    out.marks.push(text_mark([left + 2.0, line - 5.6], 4.2, drawing.page.fitted(title.name, 4.2, room)))
+    out.marks.push(text_mark([left + 2.0, bottom + 5.6], 2.4, drawing.page.fitted(shows, 2.4, room)))
+    out.marks.push(text_mark([left + 2.0, bottom + 2.0], 2.4, drawing.page.fitted(title.source, 2.4, room)))
+    out
+}
+
+/// One sheet with every view.
+pub struct Sheet {
+    page: drawing.page.Page,
+    scale: str,
+    views: Vec<str>,
+    omitted: i64,
+}
+
+/// The sheet at one scale and on one paper, if everything fits.
+priv fn arranged(title: Title, views: Views, features: drawing.features.Features, scale: (f64, str), paper: [f64; 2]) -> Option<Sheet> {
+    let sides = drawing.flat.sides()
+    let b = features.box
+    let (x, y, z) = ((b[0][1] - b[0][0]) * scale.0, (b[1][1] - b[1][0]) * scale.0, (b[2][1] - b[2][0]) * scale.0)
+    let area = area(paper)
+    // Without the dimensions, it is quick to see that a scale is too large.
+    if x + y + 16.0 > area[2] || z + y + 16.0 > area[3] { return .None }
+    let front = drawing.figure.draw(sides[0], views.flat[0], features, scale.0, true)
+    let top = drawing.figure.draw(sides[1], views.flat[1], features, scale.0, true)
+    let left = drawing.figure.draw(sides[2], views.flat[2], features, scale.0, true)
+    let (before, after) = (front.around[0].max(top.around[0]), front.around[2].max(top.around[2]))
+    let (above, below) = (front.around[3].max(left.around[3]), front.around[1].max(left.around[1]))
+    let wide = before + x + after + left.around[0] + y + left.around[2]
+    let tall = above + z + below + top.around[3] + y + top.around[1]
+    if wide > area[2] || tall > area[3] { return .None }
+    // The room that is left goes between the views, but not more than looks good.
+    let (gap_x, gap_y) = (((area[2] - wide) / 3.0).min(16.0), ((area[3] - tall) / 3.0).min(16.0))
+    let front_at = [area[0] + gap_x + before, area[1] + area[3] - gap_y - above - z]
+    let left_at = [front_at[0] + x + after + gap_x + left.around[0], front_at[1]]
+    let top_at = [front_at[0], front_at[1] - below - gap_y - top.around[3] - y]
+    let shows = "All views, first-angle projection. Positions are measured from the lines at 0."
+    if features.tilted_planes + features.tilted_cylinders + features.other_faces > 0 { shows.push(" Some tilted or curved faces have no dimensions.") }
+    let page = page(paper, title, features, scale.1, shows)
+    place(mut page, front.marks, front_at)
+    place(mut page, top.marks, top_at)
+    place(mut page, left.marks, left_at)
+    let shown: Vec<str> = [side.name.clone() for side in sides]
+    // The picture takes the corner at the right of the top view and below the view from the left.
+    let corner = [front_at[0] + x + after + 4.0, area[1] + 3.0]
+    let (corner_wide, corner_tall) = (area[0] + area[2] - 3.0 - corner[0], front_at[1] - below - 3.0 - corner[1])
+    let box = views.picture.bounds()
+    let (own_wide, own_tall) = (box[2] - box[0], box[3] - box[1])
+    let picture_scale = (corner_wide / own_wide).min((corner_tall - 7.0) / own_tall).min(scale.0)
+    if picture_scale > 0.0 && picture_scale * own_wide.max(own_tall) >= 15.0 {
+        let at = [
+            corner[0] + (corner_wide - own_wide * picture_scale) / 2.0 - box[0] * picture_scale,
+            corner[1] + (corner_tall - 7.0 - own_tall * picture_scale) / 2.0 - box[1] * picture_scale,
+        ]
+        views.picture.draw(mut page.marks, picture_scale, at, false)
+        let name = if picture_scale < scale.0 { "ISO (not to scale)" } else { "ISO" }
+        page.marks.push(text_mark([at[0] + box[0] * picture_scale, at[1] + box[3] * picture_scale + 3.0], 2.6, name))
+        shown.push("iso")
+    }
+    .Some(Sheet { page, scale: scale.1.clone(), views: shown, omitted: front.omitted + top.omitted + left.omitted })
+}
+
+/// The sheet at one scale, on wide paper if that is enough.
+priv fn at_scale(title: Title, views: Views, features: drawing.features.Features, scale: (f64, str)) -> Option<Sheet> {
+    for paper in PAPERS { if arranged(title, views, features, scale, paper) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// The sheet at the largest scale that fits.
+pub fn best(title: Title, views: Views, features: drawing.features.Features) -> Result<Sheet, str> {
+    for scale in SCALES { if at_scale(title, views, features, scale) is .Some(found) { return .Ok(found) } }
+    .Err("The part is too large for a drawing: a scale of 1:1000 doesn't fit on A4.")
+}
+
+/// How many pieces of a page cover a length.
+priv fn pieces(length: f64, window: f64) -> u64 { if length <= window { 1 } else { ((length - OVERLAP) / (window - OVERLAP) - 1.0e-9).ceil().to_u64() } }
+
+/// Where the first piece starts, so that all of them cover `length` from `low`. The view goes in the middle, or beside it if
+/// that takes the lines between the pieces further away from the centers of holes.
+priv fn first_piece(low: f64, length: f64, count: u64, step: f64, centers: [f64]) -> f64 {
+    let left = count.to_f64() * step + OVERLAP - length
+    let (best, room): (f64, f64) = (low - left / 2.0, -1.0)
+    for k in 0..41 {
+        let beside = ((k + 1) / 2).to_f64() / 40.0
+        let start = low - left * (if k % 2 == 0 { 0.5 + beside } else { 0.5 - beside })
+        // Further away than this is no better.
+        let near: f64 = 25.0
+        for i in 1..count { for c in centers { near = near.min((start + i.to_f64() * step + OVERLAP / 2.0 - c).abs()) } }
+        if near > room + 1.0e-6 {
+            best = start
+            room = near
+        }
+    }
+    best
+}
+
+/// `A`, `B` and so on for the columns of a large view.
+priv fn letter(i: u64) -> str { if i < 26 { text.of_char('A' + i.to_u32()) } else { "${letter(i / 26 - 1)}${letter(i % 26)}" } }
+
+/// The pages in true size, and what each one shows.
+pub struct Printed {
+    document: drawing.page.Document,
+    pages: Vec<json.Json>,
+}
+
+priv fn row(count: u64, view: str, scale: str) -> json.Json { json.obj([("page", .Int(count.to_i64())), ("view", .Str(text.copy(view))), ("scale", .Str(text.copy(scale)))]) }
+
+/// One view on as many pages as it needs. None if these are too many.
+priv fn enlarged(mut out: Printed, title: Title, view: drawing.flat.View, side: drawing.flat.Side, features: drawing.features.Features) -> bool {
+    let figure = drawing.figure.draw(side, view, features, 1.0, true)
+    for paper in PAPERS {
+        let area = area(paper)
+        let (wide, tall) = (figure.around[0] + figure.width + figure.around[2], figure.around[1] + figure.height + figure.around[3])
+        if wide > area[2] || tall > area[3] { continue }
+        let page = page(paper, title, features, "1:1", "View from the ${side.name}, in true size")
+        place(mut page, figure.marks, [area[0] + (area[2] - wide) / 2.0 + figure.around[0], area[1] + (area[3] - tall) / 2.0 + figure.around[1]])
+        out.document.pages.push(page)
+        out.pages.push(row(out.document.pages.len(), side.name, "1:1"))
+        return true
+    }
+    // The dimensions are on the first page, so the pieces have only the view.
+    let figure = drawing.figure.draw(side, view, features, 1.0, false)
+    let (wide, tall) = (figure.around[0] + figure.width + figure.around[2], figure.around[1] + figure.height + figure.around[3])
+    let paper = PAPERS[0]
+    let other = area(PAPERS[1])
+    if pieces(wide, other[2]) * pieces(tall, other[3]) < pieces(wide, area(paper)[2]) * pieces(tall, area(paper)[3]) { paper = PAPERS[1] }
+    let area = area(paper)
+    let (columns, rows) = (pieces(wide, area[2]), pieces(tall, area[3]))
+    if out.document.pages.len() + columns * rows > MOST_PAGES { return false }
+    let (step_x, step_y) = (area[2] - OVERLAP, area[3] - OVERLAP)
+    // The upper left corner of the first piece. Down the page, places are counted from above, so they are negative.
+    let (left, top) = (-figure.around[0], -figure.height - figure.around[3])
+    let start = [
+        first_piece(left, wide, columns, step_x, [c[0] for c in figure.centers]),
+        -first_piece(top, tall, rows, step_y, [-c[1] for c in figure.centers]),
+    ]
+    // Neighbors share a line with diamonds on it. A cross could pass for the center of a hole.
+    for i in 0..columns {
+        for j in 0..rows {
+            let (x, y) = (start[0] + i.to_f64() * step_x, start[1] - j.to_f64() * step_y)
+            if i > 0 { joint(mut figure.marks, [x + OVERLAP / 2.0, y - area[3]], [x + OVERLAP / 2.0, y]) }
+            if j > 0 { joint(mut figure.marks, [x, y - OVERLAP / 2.0], [x + area[2], y - OVERLAP / 2.0]) }
+        }
+    }
+    let index = out.document.shared.len()
+    for j in 0..rows {
+        for i in 0..columns {
+            let piece = "${letter(i)}${j + 1}"
+            let all = columns * rows
+            let shows = if all == 1 { "View from the ${side.name}, in true size" } else { "View from the ${side.name}, in true size, piece $piece of $all. Cut one piece at the line with the diamonds, and lay it on the other so that the diamonds meet." }
+            let page = page(paper, title, features, "1:1", shows)
+            page.shared = .Some(drawing.page.Shared {
+                index,
+                at: [area[0] - start[0] - i.to_f64() * step_x, area[1] + area[3] - start[1] + j.to_f64() * step_y],
+                window: area,
+            })
+            out.document.pages.push(page)
+            let row = row(out.document.pages.len(), side.name, "1:1")
+            if all > 1 {
+                row.set("piece", .Str(piece))
+                row.set("pieces", .Int(all.to_i64()))
+            }
+            out.pages.push(row)
+        }
+    }
+    out.document.shared.push(figure.marks)
+    true
+}
+
+/// The line at which two pieces of a view meet, with diamonds that show how they fit together.
+priv fn joint(mut marks: Vec<drawing.page.Mark>, from: [f64; 2], to: [f64; 2]) {
+    marks.push(.Line { points: [from, to], pen: .Thin })
+    for part in [0.2f64, 0.8] {
+        let (x, y) = (from[0] + (to[0] - from[0]) * part, from[1] + (to[1] - from[1]) * part)
+        marks.push(.Line { points: [[x - 2.0, y], [x, y - 2.0], [x + 2.0, y], [x, y + 2.0], [x - 2.0, y]], pen: .Thin })
+    }
+}
+
+/// The pages for a printer. A part that fits has one page with every view in true size. For a larger one, `sheet` is the
+/// first page, and the views follow in true size. None if that needs more than MOST_PAGES.
+pub fn printed(title: Title, sheet: Sheet, views: Views, features: drawing.features.Features) -> Option<Printed> {
+    let out = Printed { document: drawing.page.Document { title: title.name.clone(), pages: [], shared: [] }, pages: [] }
+    if at_scale(title, views, features, (1.0, "1:1")) is .Some(whole) {
+        out.document.pages.push(whole.page)
+        out.pages.push(row(1, "all", "1:1"))
+        return .Some(out)
+    }
+    out.document.pages.push(sheet.page.clone())
+    out.pages.push(row(1, "all", sheet.scale))
+    let sides = drawing.flat.sides()
+    for i in 0..3 { if !enlarged(mut out, title, views.flat[i], sides[i], features) { return .None } }
+    let count = out.document.pages.len()
+    for i in 0..count {
+        let page = seq.lent(out.document.pages[i])
+        let at = [page.width - MARGIN, page.height - MARGIN + 1.2]
+        out.document.pages[i].marks.push(.Text { at, size: 2.4, shown: "page ${i + 1} of $count", anchor: .End, turned: false })
+    }
+    .Some(out)
+}

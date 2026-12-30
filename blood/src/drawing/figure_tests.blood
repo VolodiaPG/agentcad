@@ -1,0 +1,29 @@
+// The labels of a drawing must not cover each other, and each must stay close to what it belongs to.
+namespace drawing.figure.tests
+
+test "labels keep their order and their distance, and stay where they are if there is room" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let count = 1 + t.pick(12)
+        let (at, gaps): (Vec<f64>, Vec<f64>) = ([], [])
+        let last: f64 = 0.0
+        for i in 0..count {
+            last += t.pick(1000).to_f64() / 100.0
+            at.push(last)
+            if i > 0 { gaps.push(1.0 + t.pick(500).to_f64() / 100.0) }
+        }
+        let placed = drawing.figure.spread(at, gaps)
+        assert placed.len() == at.len()
+        let fits = true
+        for i in 1..at.len() {
+            assert placed[i] - placed[i - 1] >= gaps[i - 1] - 1.0e-9
+            fits = fits && at[i] - at[i - 1] >= gaps[i - 1]
+        }
+        // Moving all labels together brings them no closer.
+        let moved = 0.0
+        for i in 0..at.len() {
+            moved += placed[i] - at[i]
+            assert !fits || (placed[i] - at[i]).abs() < 1.0e-9
+        }
+        assert moved.abs() < 1.0e-6
+    }
+}

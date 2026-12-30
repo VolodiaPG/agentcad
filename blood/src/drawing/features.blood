@@ -1,0 +1,391 @@
+// What gets a dimension: the size of a part, its flat faces, its holes and round bodies, and its rounded edges. Only those
+// that lie along the X, Y or Z axis have a true size in one of the three views. A tilted hole has a note at the place where it
+// starts. The rest is counted.
+namespace drawing.features
+
+/// A full cylinder of a hole or a round body. `low` and `high` are places on the axis in the part's own coordinates.
+@derive(Copy)
+pub struct Step {
+    diameter: f64,
+    low: f64,
+    high: f64,
+    /// Whether a hole is open at the low end and at the high end.
+    open: [bool; 2],
+}
+
+pub fn Step.through(step: Step) -> bool { step.open[0] && step.open[1] }
+
+/// Holes or round bodies with the same steps, each at a center of its own. A counterbored hole has two steps.
+pub struct Bore {
+    axis: u64,
+    hollow: bool,
+    steps: Vec<Step>,
+    centers: Vec<[f64; 3]>,
+}
+
+/// Tilted holes with the same size and tilt that are seen best from the same side.
+pub struct Tilted {
+    /// The axis that is closest to the hole's own, and the angle between them in degrees.
+    axis: u64,
+    angle: f64,
+    diameter: f64,
+    /// Along the hole's own axis.
+    depth: f64,
+    through: bool,
+    /// Where the axis of each hole enters the part, and where it ends. A through hole enters at the side that the view shows.
+    places: Vec<[[f64; 3]; 2]>,
+}
+
+/// Edges or corners that are rounded with the same radius around the same axis.
+pub struct Round {
+    axis: u64,
+    hollow: bool,
+    radius: f64,
+    /// A point in the middle of each rounded face.
+    middles: Vec<[f64; 3]>,
+}
+
+pub struct Features {
+    /// The lowest and highest coordinate on each axis.
+    box: [[f64; 2]; 3],
+    /// For each axis, where the flat faces across it are, and how large they are.
+    levels: [Vec<(f64, f64)>; 3],
+    bores: Vec<Bore>,
+    tilted: Vec<Tilted>,
+    rounds: Vec<Round>,
+    tilted_planes: i64,
+    tilted_cylinders: i64,
+    other_faces: i64,
+}
+
+pub const AXES: [str; 3] = ["x", "y", "z"]
+
+/// Lengths closer than this are the same.
+priv const SAME: f64 = 1.0e-3
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() <= SAME }
+
+/// The axis along which a direction points, if it is one of the three.
+priv fn axis_of(d: [f64; 3]) -> Option<u64> {
+    for i in 0..3 { if d[i].abs() > 1.0 - 1.0e-9 { return .Some(i) } }
+    .None
+}
+
+/// One face of a cylinder.
+@derive(Copy)
+priv struct Wall {
+    /// Its outermost places along the axis, and where the axis leaves the cylinder. They differ for a tilted hole.
+    low: f64,
+    high: f64,
+    start: f64,
+    stop: f64,
+    angle: f64,
+    middle: [f64; 3],
+}
+
+/// The faces of one cylinder.
+priv struct Tube {
+    /// Its largest part is positive. Places along it are measured from `center`, the point of the axis that is closest to the
+    /// origin, so they are coordinates if the cylinder lies along X, Y or Z.
+    direction: [f64; 3],
+    center: [f64; 3],
+    radius: f64,
+    hollow: bool,
+    walls: Vec<Wall>,
+}
+
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// The point at a distance along a direction.
+priv fn along(from: [f64; 3], direction: [f64; 3], distance: f64) -> [f64; 3] {
+    [from[0] + direction[0] * distance, from[1] + direction[1] * distance, from[2] + direction[2] * distance]
+}
+
+/// The axis that is closest to a direction.
+priv fn nearest(d: [f64; 3]) -> u64 {
+    if d[0].abs() > d[1].abs() + 1.0e-9 && d[0].abs() > d[2].abs() + 1.0e-9 { 0 } else if d[1].abs() > d[2].abs() + 1.0e-9 { 1 } else { 2 }
+}
+
+priv fn tubes(rows: [json.Json]) -> Vec<Tube> {
+    let out: Vec<Tube> = []
+    for row in rows {
+        let direction = geom_base.point(row.get("direction"))
+        let sign = if direction[nearest(direction)] > 0.0 { 1.0 } else { -1.0 }
+        let turned = along([0.0, 0.0, 0.0], direction, sign)
+        if axis_of(direction) is .Some(axis) {
+            turned = [0.0, 0.0, 0.0]
+            turned[axis] = 1.0
+        }
+        let location = geom_base.point(row.get("location"))
+        let offset = dot(location, turned)
+        let center = along(location, turned, -offset)
+        let (a, b) = (offset + sign * geom_base.num(row, "from"), offset + sign * geom_base.num(row, "to"))
+        let (c, d) = (offset + sign * geom_base.num(row, "start"), offset + sign * geom_base.num(row, "stop"))
+        let wall = Wall { low: a.min(b), high: a.max(b), start: c.min(d), stop: c.max(d), angle: geom_base.num(row, "angle"), middle: geom_base.point(row.get("middle")) }
+        let radius = geom_base.num(row, "radius")
+        let hollow = seq.is(row.bool_at("hollow"), true)
+        let known = seq.position(out, { t =>
+            t.hollow == hollow && close(t.radius, radius) && geom_base.dist(t.center, center) <= SAME && geom_base.dist(t.direction, turned) <= 1.0e-6
+        })
+        match known {
+            .Some(i) => out[i].walls.push(wall)
+            .None => out.push(Tube { direction: turned, center, radius, hollow, walls: [wall] })
+        }
+    }
+    out
+}
+
+/// A cylinder that goes all the way around, between its ends.
+priv struct Full {
+    direction: [f64; 3],
+    center: [f64; 3],
+    hollow: bool,
+    step: Step,
+    /// Where the axis leaves it.
+    start: f64,
+    stop: f64,
+}
+
+/// Points just past one end of a cylinder, close to its wall. A hole is closed where one of them is in the material.
+priv fn beyond(full: Full, end: f64, outward: f64) -> Vec<json.Json> {
+    let radius = full.step.diameter / 2.0
+    let reach = (radius / 10.0).min(0.01)
+    let middle = along(full.center, full.direction, end + outward * reach)
+    let d = full.direction
+    // Two directions across the axis: the first is also across X or Z.
+    let u: [f64; 3] = if d[0].abs() < 0.9 { [0.0, d[2], -d[1]] } else { [d[1], -d[0], 0.0] }
+    u = along([0.0, 0.0, 0.0], u, 1.0 / dot(u, u).sqrt())
+    let v = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]]
+    let out: Vec<json.Json> = []
+    for k in 0..4 {
+        let angle = (k.to_f64() + 0.3) * std.f64.PI / 2.0
+        out.push(json.arr(along(along(middle, u, (radius - 2.0 * reach) * angle.cos()), v, (radius - 2.0 * reach) * angle.sin())))
+    }
+    out
+}
+
+priv fn settle_ends(shape: i64, mut all: Vec<Full>) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let points: Vec<json.Json> = []
+    for full in all {
+        if !full.hollow { continue }
+        points.append_move(beyond(full, full.step.low, -1.0))
+        points.append_move(beyond(full, full.step.high, 1.0))
+    }
+    if points.is_empty() { return .Ok(()) }
+    let answer = render.ask("drawing_inside", [("shape", .Int(shape)), ("points", .Arr(points))])?
+    let inside: Vec<bool> = [v.bool() ?? false for v in answer.at("inside").items()]
+    let at: u64 = 0
+    for i in 0..all.len() {
+        if !all[i].hollow { continue }
+        all[i].step.open = [!seq.any(inside[at..at + 4], { v => v }), !seq.any(inside[at + 4..at + 8], { v => v })]
+        at += 8
+    }
+    .Ok(())
+}
+
+priv fn same_steps(a: [Step], b: [Step]) -> bool {
+    a.len() == b.len() && !seq.any([i for i in 0..a.len()], { i =>
+        !(close(a[i].diameter, b[i].diameter) && close(a[i].low, b[i].low) && close(a[i].high, b[i].high) && a[i].open[0] == b[i].open[0] && a[i].open[1] == b[i].open[1])
+    })
+}
+
+/// Puts the cylinders of one axis together. Two at the same height belong to different solids, one inside the other.
+priv fn stepped(mut out: Vec<Bore>, all: [Full]) {
+    let first = out.len()
+    for full in all {
+        let .Some(axis) = axis_of(full.direction) else { continue }
+        let step = full.step
+        let known = seq.position(out[first..], { b =>
+            b.axis == axis && b.hollow == full.hollow && geom_base.dist(b.centers[0], full.center) <= SAME
+                && !seq.any(b.steps, { s => s.low < step.high - SAME && step.low < s.high - SAME })
+        })
+        match known {
+            .Some(i) => out[first + i].steps.push(step)
+            .None => out.push(Bore { axis, hollow: full.hollow, steps: [step], centers: [full.center] })
+        }
+    }
+}
+
+/// Puts the holes and bodies with the same steps together.
+priv fn alike(move single: Vec<Bore>) -> Vec<Bore> {
+    let out: Vec<Bore> = []
+    for bore in move single {
+        let bore = bore
+        bore.steps.sort_by { a, b => seq.order(a.diameter, b.diameter).then_with { => seq.order(a.low, b.low) } }
+        match (seq.position(out, { b => b.axis == bore.axis && b.hollow == bore.hollow && same_steps(b.steps, bore.steps) })) {
+            .Some(i) => out[i].centers.push(bore.centers[0])
+            .None => out.push(bore)
+        }
+    }
+    out
+}
+
+/// A tilted hole joins those that look the same.
+priv fn lean(mut out: Vec<Tilted>, full: Full) {
+    let axis = nearest(full.direction)
+    let ends = [along(full.center, full.direction, full.start), along(full.center, full.direction, full.stop)]
+    let toward = match (seq.find(drawing.flat.sides(), { side => side.depth() == axis })) { .Some(side) => side.toward[axis], .None => 1.0 }
+    let through = full.step.through()
+    // The high end is the one that the view shows if the eye is on the positive side.
+    let from_high = if through || full.step.open[0] == full.step.open[1] { toward > 0.0 } else { full.step.open[1] }
+    let places = if from_high { [ends[1], ends[0]] } else { ends }
+    let angle = full.direction[axis].min(1.0).acos() * 180.0 / std.f64.PI
+    let (diameter, depth) = (full.step.diameter, full.stop - full.start)
+    match (seq.position(out, { t => t.axis == axis && t.through == through && close(t.diameter, diameter) && close(t.depth, depth) && close(t.angle, angle) })) {
+        .Some(i) => out[i].places.push(places)
+        .None => out.push(Tilted { axis, angle, diameter, depth, through, places: [places] })
+    }
+}
+
+/// The features of shapes that have their places in one drawing. A shape doesn't close the holes of another one.
+pub fn find(shapes: [i64]) -> Result<Features, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let far = std.f64.INFINITY
+    let out = Features { box: [[far, -far], [far, -far], [far, -far]], levels: [[], [], []], bores: [], tilted: [], rounds: [], tilted_planes: 0, tilted_cylinders: 0, other_faces: 0 }
+    for shape in shapes { add(mut out, shape)? }
+    out.bores = alike(std.mem.take(mut out.bores))
+    .Ok(out)
+}
+
+priv fn add(mut out: Features, shape: i64) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = render.ask("drawing_features", [("shape", .Int(shape))])?
+    let box = render.sheet.tight_box(shape)?
+    for i in 0..3 { out.box[i] = [out.box[i][0].min(box[i][0]), out.box[i][1].max(box[i][1])] }
+    out.other_faces += answer.int_at("others") ?? 0
+    for plane in answer.at("planes").items() {
+        let .Some(axis) = axis_of(geom_base.point(plane.get("normal"))) else {
+            out.tilted_planes += 1
+            continue
+        }
+        let (at, area) = (geom_base.point(plane.get("at"))[axis], geom_base.num(plane, "area"))
+        match (seq.position(out.levels[axis], { l => close(l.0, at) })) {
+            .Some(i) => out.levels[axis][i].1 += area
+            .None => out.levels[axis].push((at, area))
+        }
+    }
+    let full: Vec<Full> = []
+    for tube in move tubes(answer.at("cylinders").items()) {
+        let tube = tube
+        let straight = axis_of(tube.direction)
+        tube.walls.sort_by { a, b => seq.order(a.low, b.low) }
+        let first: u64 = 0
+        while first < tube.walls.len() {
+            // The faces that touch or overlap along the axis are one cylinder.
+            let (wall, end) = (tube.walls[first], first + 1)
+            while end < tube.walls.len() && tube.walls[end].low <= wall.high + SAME {
+                wall.high = wall.high.max(tube.walls[end].high)
+                wall.start = wall.start.min(tube.walls[end].start)
+                wall.stop = wall.stop.max(tube.walls[end].stop)
+                end += 1
+            }
+            let faces = tube.walls[first..end]
+            let covered = 0.0
+            for face in faces { covered += face.angle * (face.high - face.low) }
+            // A keyway or a cross hole takes a little of the cylinder away.
+            let round = covered >= 0.9 * 2.0 * std.f64.PI * (wall.high - wall.low)
+            if round && (tube.hollow || straight.is_some()) {
+                let step = Step { diameter: tube.radius * 2.0, low: wall.low, high: wall.high, open: [false, false] }
+                full.push(Full { direction: tube.direction, center: tube.center, hollow: tube.hollow, step, start: wall.start, stop: wall.stop })
+            } else if straight is .Some(axis) {
+                let middles: Vec<[f64; 3]> = [face.middle for face in faces]
+                match (seq.position(out.rounds, { r => r.axis == axis && r.hollow == tube.hollow && close(r.radius, tube.radius) })) {
+                    .Some(i) => out.rounds[i].middles.append_move(middles)
+                    .None => out.rounds.push(Round { axis, hollow: tube.hollow, radius: tube.radius, middles })
+                }
+            } else { out.tilted_cylinders += faces.len().to_i64() }
+            first = end
+        }
+    }
+    settle_ends(shape, mut full)?
+    stepped(mut out.bores, full)
+    for one in full { if axis_of(one.direction).is_none() { lean(mut out.tilted, one) } }
+    .Ok(())
+}
+
+/// The longest side of the part.
+pub fn Features.size(features: Features) -> f64 {
+    let b = features.box
+    (b[0][1] - b[0][0]).max(b[1][1] - b[1][0]).max(b[2][1] - b[2][0])
+}
+
+/// The name of the view in which an axis points at the eye.
+priv fn view_of(axis: u64) -> str {
+    match (seq.find(drawing.flat.sides(), { side => side.depth() == axis })) { .Some(side) => side.name.clone(), .None => "" }
+}
+
+priv fn mm(v: f64) -> json.Json { .Float(pyfmt.round(v, 3) + 0.0) }
+
+priv fn center_json(axis: u64, center: [f64; 3]) -> json.Json {
+    let out = json.obj([])
+    for i in 0..3 { if i != axis { out.set(AXES[i], mm(center[i])) } }
+    out
+}
+
+priv fn Bore.json(bore: Bore) -> json.Json {
+    let steps: Vec<json.Json> = []
+    for step in bore.steps {
+        let row = json.obj([("diameter_mm", mm(step.diameter))])
+        if bore.hollow {
+            row.set("through", .Bool(step.through()))
+            // A step that is closed at both ends is a space inside the part.
+            if step.open[0] != step.open[1] { row.set("opens_toward", .Str("${if step.open[1] { "+" } else { "-" }}${AXES[bore.axis]}")) }
+        }
+        row.set(if bore.hollow { "depth_mm" } else { "length_mm" }, mm(step.high - step.low))
+        row.set("${AXES[bore.axis]}_mm", .Arr([mm(step.low), mm(step.high)]))
+        steps.push(row)
+    }
+    json.obj([
+        ("view", .Str(view_of(bore.axis))),
+        ("axis", .Str(AXES[bore.axis].clone())),
+        ("count", .Int(bore.centers.len().to_i64())),
+        ("centers_mm", .Arr([center_json(bore.axis, c) for c in bore.centers])),
+        ("steps", .Arr(steps)),
+    ])
+}
+
+priv fn place_json(p: [f64; 3]) -> json.Json { json.obj([(AXES[i].clone(), mm(p[i])) for i in 0..3]) }
+
+priv fn Tilted.json(tilted: Tilted) -> json.Json {
+    json.obj([
+        ("view", .Str(view_of(tilted.axis))),
+        ("tilted_from", .Str(AXES[tilted.axis].clone())),
+        ("angle_degrees", mm(tilted.angle)),
+        ("count", .Int(tilted.places.len().to_i64())),
+        ("diameter_mm", mm(tilted.diameter)),
+        ("through", .Bool(tilted.through)),
+        ("depth_mm", mm(tilted.depth)),
+        ("centers_mm", .Arr([json.obj([("enters", place_json(p[0])), ("ends", place_json(p[1]))]) for p in tilted.places])),
+    ])
+}
+
+/// What the drawing says, for an agent. Coordinates are those of the model.
+pub fn Features.json(features: Features) -> json.Json {
+    let (size, levels) = (json.obj([]), json.obj([]))
+    for i in 0..3 {
+        size.set(AXES[i], mm(features.box[i][1] - features.box[i][0]))
+        let at: Vec<f64> = [level.0 for level in features.levels[i]]
+        at.sort_by { a, b => seq.order(a, b) }
+        levels.set(AXES[i], .Arr([mm(v) for v in at]))
+    }
+    json.obj([
+        ("size_mm", size),
+        ("datum_mm", json.obj([("x", mm(features.box[0][0])), ("y", mm(features.box[1][0])), ("z", mm(features.box[2][0]))])),
+        ("flat_faces_mm", levels),
+        ("holes", .Arr([bore.json() for bore in features.bores if bore.hollow])),
+        ("tilted_holes", .Arr([one.json() for one in features.tilted])),
+        ("round_bodies", .Arr([bore.json() for bore in features.bores if !bore.hollow])),
+        ("rounded_edges", .Arr([
+            json.obj([
+                ("view", .Str(view_of(round.axis))),
+                ("axis", .Str(AXES[round.axis].clone())),
+                ("radius_mm", mm(round.radius)),
+                ("inside_corner", .Bool(round.hollow)),
+                ("count", .Int(round.middles.len().to_i64())),
+            ]) for round in features.rounds
+        ])),
+        ("not_dimensioned", json.obj([
+            ("tilted_flat_faces", .Int(features.tilted_planes)),
+            ("tilted_cylinders", .Int(features.tilted_cylinders)),
+            ("other_curved_faces", .Int(features.other_faces)),
+        ])),
+    ])
+}

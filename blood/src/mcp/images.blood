@@ -209,6 +209,23 @@ pub fn region_map(move result: json.Json, cwd: str) -> Answer needs { std.sys.Fs
     Answer.plain(result)
 }
 
+/// An answer with more drawings than this has pictures of the first ones only.
+priv const DRAWINGS: u64 = 4
+
+/// The answer of `drawing` with its PNGs. `images_attached` has the parts that they show.
+pub fn drawings(move result: json.Json, cwd: str) -> Answer needs { std.sys.Fs } {
+    let (pictures, shown): (Vec<Picture>, Vec<json.Json>) = ([], [])
+    for one in seq.first_n(result.at("drawings").items(), DRAWINGS) {
+        if (try files.read(absolute(cwd, one.at("outputs").text("png")))) is .Ok(data) {
+            pictures.push(picture(data))
+            shown.push(one.at("part_id").to_owned())
+        }
+    }
+    if pictures.is_empty() { return Answer.plain(result) }
+    result.set("images_attached", .Arr(shown))
+    Answer { body: result, pictures, structured: true }
+}
+
 /// `_workspace_images`: copies of saved pictures in a folder that the client can show. Its failures are not those of the
 /// command that made the pictures.
 pub fn copied(references: [json.Json], delivery_dir: str, cwd: str) -> json.Json needs { host.C, std.sys.Clock, std.sys.Fs } {

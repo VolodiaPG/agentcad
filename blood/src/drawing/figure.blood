@@ -1,0 +1,271 @@
+// One view with its dimensions around it.
+//
+// Positions are dimensioned from one corner of the part: each number is the distance from the line that says 0. Holes,
+// round bodies and rounded edges have a note at the right.
+namespace drawing.figure
+
+/// The size of the text, whose capital letters are 72% as high.
+priv const SIZE: f64 = 3.0
+priv const HALF_LETTER: f64 = SIZE * 0.36
+/// The least distance between two lines of text.
+priv const GAP: f64 = 3.6
+
+pub struct Figure {
+    marks: Vec<drawing.page.Mark>,
+    /// The size of the view itself. Its lower left corner is the origin of the marks.
+    width: f64,
+    height: f64,
+    /// The centers that have a cross.
+    centers: Vec<[f64; 2]>,
+    /// How far the dimensions go beyond the view: left, below, right and above.
+    around: [f64; 4],
+    /// How many dimensions found no room.
+    omitted: i64,
+}
+
+/// A position to dimension.
+@derive(Copy)
+priv struct Tick {
+    /// On paper, from the lower left corner of the view.
+    at: f64,
+    value: f64,
+    /// The ones with the least weight are left out first.
+    weight: f64,
+}
+
+/// A note, and what it points at.
+priv struct Note {
+    lines: Vec<str>,
+    /// A circle, or a point if the radius is 0.
+    target: [f64; 2],
+    radius: f64,
+    weight: f64,
+}
+
+/// Moves positions apart until neighbors have at least their gap, and moves them as little as possible. `gaps[i]` lies
+/// between positions `i` and `i + 1`, and the positions are in order.
+pub fn spread(at: [f64], gaps: [f64]) -> Vec<f64> {
+    // Without the gaps, the new positions only have to stay in order. Neighbors that don't are put at their mean.
+    let blocks: Vec<(f64, f64)> = []
+    let before: Vec<f64> = []
+    let total: f64 = 0.0
+    for i in 0..at.len() {
+        before.push(total)
+        let (sum, count): (f64, f64) = (at[i] - total, 1.0)
+        while !blocks.is_empty() && blocks[blocks.len() - 1].0 / blocks[blocks.len() - 1].1 > sum / count {
+            let last = blocks[blocks.len() - 1]
+            blocks.truncate(blocks.len() - 1)
+            sum += last.0
+            count += last.1
+        }
+        blocks.push((sum, count))
+        if i < gaps.len() { total += gaps[i] }
+    }
+    let out: Vec<f64> = []
+    for (sum, count) in blocks { for _ in 0..count.to_u64() { out.push(sum / count + before[out.len()]) } }
+    out
+}
+
+/// Keeps one of the ticks at each place, then the `room` most important ones, in order.
+priv fn chosen(move all: Vec<Tick>, room: u64, mut omitted: i64) -> Vec<Tick> {
+    all.sort_by { a, b => seq.order(b.weight, a.weight) }
+    let out: Vec<Tick> = []
+    for tick in all {
+        // Two numbers that look the same say nothing more.
+        if seq.any(out, { t => (t.value - tick.value).abs() < 0.005 }) { continue }
+        if out.len() < room { out.push(tick) } else { omitted += 1 }
+    }
+    out.sort_by { a, b => seq.order(a.at, b.at) }
+    out
+}
+
+/// The dimensions along one side of the view, below it or at its left.
+priv fn Figure.ruler(mut figure: Figure, move ticks: Vec<Tick>, below: bool) {
+    if ticks.is_empty() { return }
+    let length = if below { figure.width } else { figure.height }
+    let ticks = chosen(ticks, std.num.max((length / GAP).to_u64() + 3, 4), mut figure.omitted)
+    let shown = spread([t.at for t in ticks], Vec.filled(ticks.len() - 1, GAP))
+    let longest: f64 = 0.0
+    for i in 0..ticks.len() {
+        let (p, q) = (ticks[i].at, shown[i])
+        let line: Vec<[f64; 2]> = [[p, -1.2], [p, -3.0], [q, -6.0], [q, -7.5]]
+        let text_ = drawing.page.number(ticks[i].value, 2)
+        longest = longest.max(drawing.page.length(text_, SIZE))
+        if below {
+            figure.marks.push(.Line { points: line, pen: .Thin })
+            figure.marks.push(.Text { at: [q + HALF_LETTER, -8.3], size: SIZE, shown: text_, anchor: .End, turned: true })
+        } else {
+            figure.marks.push(.Line { points: [[at[1], at[0]] for at in line], pen: .Thin })
+            figure.marks.push(.Text { at: [-8.3, q - HALF_LETTER], size: SIZE, shown: text_, anchor: .End, turned: false })
+        }
+    }
+    let (side, low, high) = if below { (1u64, 0u64, 2u64) } else { (0u64, 1u64, 3u64) }
+    figure.around[side] = figure.around[side].max(8.3 + longest + 1.0)
+    // Numbers that moved past the corners need room there.
+    figure.around[low] = figure.around[low].max(GAP / 2.0 - shown[0])
+    figure.around[high] = figure.around[high].max(shown[shown.len() - 1] + GAP / 2.0 - length)
+}
+
+priv fn Figure.notes(mut figure: Figure, move notes: Vec<Note>) {
+    notes.sort_by { a, b => seq.order(b.weight, a.weight) }
+    let kept: Vec<Note> = []
+    let room = figure.height + 16.0
+    for note in move notes {
+        let needed = height_of(note)
+        if needed <= room || kept.is_empty() {
+            room -= needed
+            kept.push(note)
+        } else { figure.omitted += 1 }
+    }
+    if kept.is_empty() { return }
+    kept.sort_by { a, b => seq.order(a.target[1], b.target[1]) }
+    let gaps: Vec<f64> = [(height_of(kept[i]) + height_of(kept[i + 1])) / 2.0 for i in 0..kept.len() - 1]
+    let shown = spread([n.target[1] for n in kept], gaps)
+    let x = figure.width + 5.0
+    for i in 0..kept.len() {
+        let (note, y) = (seq.lent(kept[i]), shown[i])
+        let (dx, dy) = (x - note.target[0], y - note.target[1])
+        let size = dx.hypot(dy).max(1.0e-9)
+        let along = [dx / size, dy / size]
+        let tip = [note.target[0] + along[0] * note.radius, note.target[1] + along[1] * note.radius]
+        // The line starts inside the arrow, so that the arrow keeps its tip.
+        let start = [tip[0] + along[0], tip[1] + along[1]]
+        figure.marks.push(.Line { points: [start, [x, y], [x + 2.0, y]], pen: .Thin })
+        figure.marks.push(.Arrow { tip, along: [-along[0], -along[1]] })
+        for k in 0..note.lines.len() {
+            let line = y + (note.lines.len() - 1).to_f64() * GAP / 2.0 - k.to_f64() * GAP - HALF_LETTER
+            figure.marks.push(.Text { at: [x + 2.6, line], size: SIZE, shown: note.lines[k].clone(), anchor: .Start, turned: false })
+            figure.around[2] = figure.around[2].max(8.6 + drawing.page.length(note.lines[k], SIZE))
+        }
+    }
+    let last = kept.len() - 1
+    figure.around[1] = figure.around[1].max(height_of(kept[0]) / 2.0 - shown[0])
+    figure.around[3] = figure.around[3].max(shown[last] + height_of(kept[last]) / 2.0 - figure.height)
+}
+
+priv fn height_of(note: Note) -> f64 { note.lines.len().to_f64() * GAP + 1.4 }
+
+priv fn counted(count: u64, words: str) -> str { if count > 1 { "$count\u{d7} $words" } else { text.copy(words) } }
+
+/// The note of a hole or a round body: its smallest diameter first.
+priv fn bore_lines(bore: drawing.features.Bore, side: drawing.flat.Side) -> Vec<str> {
+    let out: Vec<str> = []
+    // The end that the view shows is the high one if the eye is on the positive side.
+    let (near, far): (u64, u64) = if side.toward[bore.axis] > 0.0 { (1, 0) } else { (0, 1) }
+    for step in bore.steps {
+        let words = "\u{d8}${drawing.page.number(step.diameter, 2)}"
+        if bore.hollow { words.push(if step.through() { " through" } else { " \u{d7} ${drawing.page.number(step.high - step.low, 2)} deep" }) }
+        if bore.hollow && step.open[far] && !step.open[near] { words.push(", from the other side") }
+        if out.is_empty() { words = counted(bore.centers.len(), words) }
+        // A hole through two walls has the same step twice.
+        if !seq.contains(out, words) { out.push(words) }
+    }
+    out
+}
+
+/// A cross over a circle.
+priv fn Figure.cross(mut figure: Figure, at: [f64; 2], reach: f64) {
+    figure.centers.push(at)
+    figure.marks.push(.Line { points: [[at[0] - reach, at[1]], [at[0] + reach, at[1]]], pen: .Center })
+    figure.marks.push(.Line { points: [[at[0], at[1] - reach], [at[0], at[1] + reach]], pen: .Center })
+}
+
+/// The lower end of a range of coordinates on paper, where a sign of -1 turns it around.
+priv fn low_end(range: [f64; 2], sign: f64) -> f64 { (range[0] * sign).min(range[1] * sign) }
+
+/// The view from one side at a scale. Without dimensions it has only the edges and the axes.
+pub fn draw(side: drawing.flat.Side, view: drawing.flat.View, features: drawing.features.Features, scale: f64, dimensions: bool) -> Figure {
+    let depth = side.depth()
+    let (wide, tall) = (features.box[side.u.0], features.box[side.v.0])
+    let origin = [-low_end(wide, side.u.1) * scale, -low_end(tall, side.v.1) * scale]
+    let figure = Figure { marks: [], width: (wide[1] - wide[0]) * scale, height: (tall[1] - tall[0]) * scale, centers: [], around: [4.0, 4.0, 4.0, 7.5], omitted: 0 }
+    figure.marks.push(.Text { at: [0.0, figure.height + 3.5], size: 2.6, shown: side.name.upper(), anchor: .Start, turned: false })
+    let (across, up): (Vec<Tick>, Vec<Tick>) = ([], [])
+    let notes: Vec<Note> = []
+    let axes: Set<str> = Set.new()
+    for bore in features.bores {
+        let largest = bore.steps[bore.steps.len() - 1].diameter / 2.0
+        if bore.axis != depth {
+            let (low, high) = (bore.steps[0].low, bore.steps[0].high)
+            for step in bore.steps {
+                low = low.min(step.low)
+                high = high.max(step.high)
+            }
+            for center in bore.centers {
+                let (a, b) = (center, center)
+                a[bore.axis] = low
+                b[bore.axis] = high
+                let (p, q) = (drawing.flat.moved(side.place(a), scale, origin), drawing.flat.moved(side.place(b), scale, origin))
+                let size = (q[0] - p[0]).hypot(q[1] - p[1]).max(1.0e-9)
+                let over = [(q[0] - p[0]) / size * 2.0, (q[1] - p[1]) / size * 2.0]
+                // Holes behind each other have one axis in this view.
+                if !axes.insert("${drawing.page.number(p[0], 2)} ${drawing.page.number(p[1], 2)} ${drawing.page.number(q[0], 2)} ${drawing.page.number(q[1], 2)}") { continue }
+                figure.marks.push(.Line { points: [[p[0] - over[0], p[1] - over[1]], [q[0] + over[0], q[1] + over[1]]], pen: .Center })
+            }
+            continue
+        }
+        let target = drawing.flat.moved(side.place(bore.centers[0]), scale, origin)
+        for center in bore.centers {
+            let p = drawing.flat.moved(side.place(center), scale, origin)
+            figure.cross(p, largest * scale + 1.5)
+            across.push(Tick { at: p[0], value: center[side.u.0] - wide[0], weight: 2.0 })
+            up.push(Tick { at: p[1], value: center[side.v.0] - tall[0], weight: 2.0 })
+            // The note points at the circle that is closest to it.
+            if p[0] > target[0] + 0.01 || (p[0] > target[0] - 0.01 && p[1] > target[1]) { target = p }
+        }
+        let note = Note { lines: bore_lines(bore, side), target, radius: largest * scale, weight: if bore.hollow { 2.0 } else { 1.0 } }
+        // A hole that goes on in the next part of the model has the same note at the same place.
+        if !seq.any(notes, { n => n.lines == note.lines && geom_base.dist(n.target, note.target) < 0.01 }) { notes.push(note) }
+    }
+    for hole in features.tilted {
+        let (radius, angle) = (hole.diameter / 2.0 * scale, "${drawing.page.number(hole.angle, 1)}\u{b0}")
+        let target = drawing.flat.moved(side.place(hole.places[0][0]), scale, origin)
+        for ends in hole.places {
+            let enters = ends[0]
+            let (p, q) = (drawing.flat.moved(side.place(enters), scale, origin), drawing.flat.moved(side.place(ends[1]), scale, origin))
+            if hole.axis != depth {
+                figure.marks.push(.Line { points: [p, q], pen: .Center })
+                continue
+            }
+            figure.cross(p, radius + 1.5)
+            across.push(Tick { at: p[0], value: enters[side.u.0] - wide[0], weight: 2.0 })
+            up.push(Tick { at: p[1], value: enters[side.v.0] - tall[0], weight: 2.0 })
+            if p[0] > target[0] { target = p }
+            // Whoever drills with this view must not take the hole for a straight one.
+            if !dimensions { figure.marks.push(.Text { at: [p[0] + radius + 2.0, p[1] + 1.0], size: SIZE, shown: "tilted ${angle}", anchor: .Start, turned: false }) }
+        }
+        if hole.axis != depth { continue }
+        let words = "\u{d8}${drawing.page.number(hole.diameter, 2)}${if hole.through { " through" } else { " \u{d7} ${drawing.page.number(hole.depth, 2)} deep" }}"
+        notes.push(Note { lines: [counted(hole.places.len(), words), "tilted ${angle}"], target, radius, weight: 2.0 })
+    }
+    view.draw(mut figure.marks, scale, origin, true)
+    if !dimensions { return figure }
+    for round in features.rounds {
+        if round.axis != depth { continue }
+        let target = drawing.flat.moved(side.place(round.middles[0]), scale, origin)
+        for middle in round.middles {
+            let p = drawing.flat.moved(side.place(middle), scale, origin)
+            if p[0] > target[0] { target = p }
+        }
+        let words = counted(round.middles.len(), "R${drawing.page.number(round.radius, 2)}")
+        notes.push(Note { lines: [words], target, radius: 0.0, weight: round.radius / features.size() })
+    }
+    // Each axis has the positions of its flat faces in one view: X and Z in the front view, and Y in the top view.
+    let full = [side.name == "front", side.name == "front" || side.name == "top"]
+    let at: u64 = 0
+    for (axis, sign) in [side.u, side.v] {
+        let ticks = if at == 0 { std.mem.take(mut across) } else { std.mem.take(mut up) }
+        let range = features.box[axis]
+        if full[at] {
+            for (level, area) in features.levels[axis] {
+                ticks.push(Tick { at: level * sign * scale + origin[at], value: level - range[0], weight: area / (area + 1.0) })
+            }
+            ticks.push(Tick { at: range[1] * sign * scale + origin[at], value: range[1] - range[0], weight: 3.0 })
+        }
+        if !ticks.is_empty() { ticks.push(Tick { at: range[0] * sign * scale + origin[at], value: 0.0, weight: 3.0 }) }
+        figure.ruler(ticks, at == 0)
+        at += 1
+    }
+    figure.notes(notes)
+    figure
+}

@@ -1,0 +1,137 @@
+// Pages as PDF. One millimeter on a page is one millimeter on paper, if the printer doesn't scale it.
+namespace drawing.pdf
+
+priv const POINTS_PER_MM: f64 = 72.0 / 25.4
+
+priv fn n(value: f64) -> str { drawing.page.number(value, 4) }
+
+/// Text in the encoding of the font, which has the letters of Western Europe. Others become question marks.
+priv fn string(shown: str) -> str {
+    let out = "("
+    for c in shown.chars() {
+        if c == '(' || c == ')' || c == '\\' {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if c >= 32 && c < 127 { out.push_scalar(c) } else if c >= 160 && c < 256 { out.push("\\${octal(c)}") } else { out.push("?") }
+    }
+    "$out)"
+}
+
+priv fn octal(c: u32) -> str { "${c / 64}${c / 8 % 8}${c % 8}" }
+
+/// An arc as curves of at most a quarter turn each. They differ from it by less than 0.03% of the radius.
+priv fn arc(mut out: std.bytes.Bytes, center: [f64; 2], radius: f64, from: f64, to: f64) {
+    let steps = std.num.max(((to - from) / (std.f64.PI / 2.0) - 1.0e-9).ceil().to_i64(), 1)
+    let step = (to - from) / steps.to_f64()
+    let pull = 4.0 / 3.0 * (step / 4.0).tan() * radius
+    let start = drawing.page.on_circle(center, radius, from)
+    out.push_str("${n(start[0])} ${n(start[1])} m\n")
+    for i in 0..steps {
+        let a = from + step * i.to_f64()
+        let b = a + step
+        let (p, q) = (drawing.page.on_circle(center, radius, a), drawing.page.on_circle(center, radius, b))
+        out.push_str("${n(p[0] - pull * a.sin())} ${n(p[1] + pull * a.cos())} ${n(q[0] + pull * b.sin())} ${n(q[1] - pull * b.cos())} ${n(q[0])} ${n(q[1])} c\n")
+    }
+}
+
+priv fn content(marks: [drawing.page.Mark]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for pen in drawing.ORDER {
+        let look = pen.look()
+        let dash = text.join([n(d) for d in look.dash], " ")
+        out.push_str("${n(look.width)} w ${n(look.gray)} G [$dash] 0 d ${if look.dash.is_empty() { "1 J 1 j" } else { "0 J 0 j" }}\n")
+        for mark in marks {
+            match mark {
+                .Line { points, pen: own } => if own == pen {
+                    let move_ = "m"
+                    for p in points {
+                        out.push_str("${n(p[0])} ${n(p[1])} $move_\n")
+                        move_ = "l"
+                    }
+                    out.push_str("S\n")
+                }
+                .Arc { center, radius, from, to, pen: own } => if own == pen {
+                    arc(mut out, center, radius, from, to)
+                    out.push_str("S\n")
+                }
+                _ => {}
+            }
+        }
+    }
+    for mark in marks {
+        match mark {
+            .Arrow { tip, along } => {
+                let c = drawing.page.arrow(tip, along)
+                out.push_str("${n(c[0][0])} ${n(c[0][1])} m ${n(c[1][0])} ${n(c[1][1])} l ${n(c[2][0])} ${n(c[2][1])} l f\n")
+            }
+            .Text { at, size, shown, anchor, turned } => {
+                let back = drawing.page.length(shown, size) * match anchor { .Start => 0.0, .Middle => 0.5, .End => 1.0 }
+                let place = if turned { "0 1 -1 0 ${n(at[0])} ${n(at[1] - back)}" } else { "1 0 0 1 ${n(at[0] - back)} ${n(at[1])}" }
+                out.push_str("BT /F1 ${n(size)} Tf $place Tm ${string(shown)} Tj ET\n")
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The file, with the place of each object for the table at its end.
+priv struct File {
+    data: std.bytes.Bytes,
+    places: Vec<u64>,
+}
+
+priv fn File.object(mut file: File, body: str) {
+    file.places.push(file.data.len())
+    file.data.push_str("${file.places.len()} 0 obj\n$body\nendobj\n")
+}
+
+priv fn File.stream(mut file: File, fields: str, content: std.bytes.Bytes) {
+    file.places.push(file.data.len())
+    file.data.push_str("${file.places.len()} 0 obj\n<< /Length ${content.len()}$fields >>\nstream\n")
+    file.data.push_bytes(content.view_range(0, content.len()))
+    file.data.push_str("\nendstream\nendobj\n")
+}
+
+pub fn write(document: drawing.page.Document) -> Vec<u8> {
+    let file = File { data: std.bytes.Bytes.new(), places: [] }
+    file.data.push_str("%PDF-1.4\n%")
+    file.data.push_bytes([0xe2u8, 0xe3, 0xcf, 0xd3, '\n'])
+    // Objects 1 to 4, then the shared marks, then a page and its content for each page.
+    let first_page = 5 + document.shared.len()
+    let kids = text.join(["${first_page + 2 * i} 0 R" for i in 0..document.pages.len()], " ")
+    // Without /PrintScaling, some programs shrink a page to the area that the printer reaches.
+    file.object("<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /PrintScaling /None >> >>")
+    file.object("<< /Type /Pages /Kids [$kids] /Count ${document.pages.len()} >>")
+    file.object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    file.object("<< /Title ${string(document.title)} /Producer (agentcad) >>")
+    for marks in document.shared {
+        // The box is larger than any view, because each page has a window of its own.
+        file.stream(" /Type /XObject /Subtype /Form /BBox [-100 -100 100000 100000] /Resources << /Font << /F1 3 0 R >> >>", content(marks))
+    }
+    for page in document.pages {
+        let (w, h) = (n(page.width * POINTS_PER_MM), n(page.height * POINTS_PER_MM))
+        let forms = if page.shared is .Some(s) { " /XObject << /V ${5 + s.index} 0 R >>" } else { "" }
+        file.object("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Contents ${file.places.len() + 2} 0 R /Resources << /Font << /F1 3 0 R >>$forms >> >>")
+        let own = std.bytes.Bytes.new()
+        let scale = drawing.page.number(POINTS_PER_MM, 8)
+        out_shared(mut own, scale, page.shared)
+        let marks = content(page.marks)
+        own.push_str("$scale 0 0 $scale 0 0 cm\n")
+        own.push_bytes(marks.view_range(0, marks.len()))
+        file.stream("", own)
+    }
+    let table = file.data.len()
+    let count = file.places.len() + 1
+    file.data.push_str("xref\n0 $count\n0000000000 65535 f \n")
+    for place in file.places { file.data.push_str("${text.zeros(place.to_i64(), 10)} 00000 n \n") }
+    file.data.push_str("trailer\n<< /Size $count /Root 1 0 R /Info 4 0 R >>\nstartxref\n$table\n%%EOF\n")
+    file.data.view_range(0, file.data.len()).to_vec()
+}
+
+/// The marks that this page shares, through its window.
+priv fn out_shared(mut out: std.bytes.Bytes, scale: str, shared: Option<drawing.page.Shared>) {
+    let .Some(s) = shared else { return }
+    let w = s.window
+    out.push_str("q $scale 0 0 $scale 0 0 cm ${n(w[0])} ${n(w[1])} ${n(w[2])} ${n(w[3])} re W n 1 0 0 1 ${n(s.at[0])} ${n(s.at[1])} cm /V Do Q\n")
+}

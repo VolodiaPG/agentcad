@@ -2,7 +2,7 @@
 // can see). Local tools run one at a time, in the order of their requests. Cloud tools run beside them.
 namespace mcp
 
-priv const CLOSED_LOCAL: [str; 22] = ["render", "deliver_image", "import_cad", "inspect", "run", "run_status", "promote", "changes_list",
+priv const CLOSED_LOCAL: [str; 23] = ["render", "drawing", "deliver_image", "import_cad", "inspect", "run", "run_status", "promote", "changes_list",
     "changes_show", "changes_compare", "changes_restore", "changes_repair", "viewer", "view", "review_list", "review_show",
     "review_comment", "review_reply", "review_mark_addressed", "review_resolve", "review_reopen", "feedback"]
 

@@ -3,12 +3,50 @@ What the Python side of the comparison does differently from src/agentcad. refer
 The native program has no CadQuery, so neither has this copy: its options, its answers and its texts are those that the
 native program has to give. The scripts in ../tools read the native texts from this copy too.
 
+Only the native program makes technical drawings. This copy has their command and their MCP tool too, so that both sides
+have the same options, help and documentation, but its `drawing` does nothing.
+
 If a change of src/agentcad makes a part of this fail to apply, copy src to a/src and to b/src in another folder, correct
-the files in b/src, and write this file again there: diff -ru a/src/agentcad b/src/agentcad
+the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/src/agentcad
 
 --- a/src/agentcad/cli.py
 +++ b/src/agentcad/cli.py
-@@ -454,9 +454,7 @@
+@@ -20,6 +20,7 @@
+ from agentcad.commands.daemon_cmd import daemon
+ from agentcad.commands.diff import diff
+ from agentcad.commands.docs import docs
++from agentcad.commands.drawing import drawing
+ from agentcad.commands.export_cmd import export_cmd
+ from agentcad.commands.feedback import feedback
+ from agentcad.commands.import_cmd import import_cmd
+@@ -202,6 +203,13 @@
+     azimuth:elevation, or a mix. Camera options: --zoom N, --size WxH,
+     --msaa N, --focus x,y,z, --no-fit, and --name LABEL (single view only).
+ 
++  agentcad drawing [SOURCE] [--part ID] [--whole]
++    Draw each part on A4: front, top and left view with dimensions, and a
++    picture. Returns the dimensions as numbers, a PNG, an SVG, and a PDF whose
++    views print in true size (1:1). If a part is larger than A4, page 1 is an
++    overview at a smaller scale. SOURCE is a version or a STEP file (default:
++    current). Repeat --part for more parts, or use --whole for the whole model.
++
+   agentcad export STEP --format stl,glb,obj
+     Export one or more mesh formats. GLB auto-colors individual solids.
+ 
+@@ -314,9 +322,9 @@
+ 
+   agentcad docs [SECTION] [--runtime ENGINE]
+     Read the full built-in documentation or one section. Useful sections include
+-    quickstart, preamble, commands, workflow, recovery, render, measure,
+-    check-spec, inspect, parts, editing, helpers, patterns, runtimes, feedback,
+-    and mcp.
++    quickstart, preamble, commands, workflow, recovery, render, drawing,
++    measure, check-spec, inspect, parts, editing, helpers, patterns, runtimes,
++    feedback, and mcp.
+ 
+   agentcad instructions install
+     Install or refresh the full agent guide in AGENTS.md/CLAUDE.md so future
+@@ -454,9 +462,7 @@
    Pick sketch profiles by number: show_regions(sketch_regions(...)) writes a
    numbered region map, then extrude the picked regions. See `docs patterns`.
  
@@ -19,7 +57,7 @@ the files in b/src, and write this file again there: diff -ru a/src/agentcad b/s
  """
  
  
-@@ -503,8 +501,7 @@
+@@ -503,8 +509,7 @@
              "skill commands follow that project mode."
          )
          run_runtime_help = (
@@ -29,7 +67,7 @@ the files in b/src, and write this file again there: diff -ru a/src/agentcad b/s
          )
      return (
          _GUIDE_TEMPLATE
-@@ -767,32 +764,11 @@
+@@ -767,32 +772,11 @@
  
          invalid_option = payload["invalid_option"]
          if invalid_option == "--runtime" and payload["error_kind"] == "invalid_value":
@@ -64,10 +102,26 @@ the files in b/src, and write this file again there: diff -ru a/src/agentcad b/s
          elif (
              payload["error_kind"] == "unknown_option"
              and invalid_option in self._RUN_SCRIPT_OPTION_SPELLINGS
-Only in b/src/agentcad/commands: __pycache__
+@@ -1079,6 +1063,7 @@
+ cli.add_command(daemon)
+ cli.add_command(diff)
+ cli.add_command(docs)
++cli.add_command(drawing)
+ cli.add_command(export_cmd)
+ cli.add_command(feedback)
+ cli.add_command(import_cmd)
 --- a/src/agentcad/commands/docs.py
 +++ b/src/agentcad/commands/docs.py
-@@ -378,19 +378,13 @@
+@@ -283,6 +283,8 @@
+         "  state. viewer remains the immutable per-version HTML snapshot.\n"
+         "  The live page keeps the last successful model after a failed build.\n"
+         "  New models load fully before replacing the displayed model.\n"
++        "  The Drawing button makes a technical drawing of a part on request, with\n"
++        "  a PDF that prints in true size. See `agentcad docs drawing`.\n"
+         "\n"
+         "  agentcad viewer          # open or reuse the current project\n"
+         "  agentcad viewer configure --camera bottom --comments-open --note \"Check underside\"\n"
+@@ -378,19 +380,13 @@
          "\n"
          "  pip install agentcad\n"
          "\n"
@@ -89,7 +143,16 @@ Only in b/src/agentcad/commands: __pycache__
          "  After installing, the 'agentcad' command is available in your shell.\n"
          "  Run 'agentcad docs' to see full documentation.\n"
      ),
-@@ -463,15 +457,14 @@
+@@ -455,6 +451,8 @@
+         "  measure — Measure overall dimensions and feature sizes in STEP/BREP files.\n"
+         "            Full feature output is capped by default; use --no-limit explicitly.\n"
+         "  render  — Render PNG views of an existing STEP file.\n"
++        "  drawing — Draw each part on A4 with its dimensions: numbers, PNG, SVG,\n"
++        "            and a PDF that prints in true size.\n"
+         "  parts   — List/show parts captured for a version snapshot, or generate\n"
+         "            part review viewers with hide/isolate/ghost/focus state.\n"
+         "\n"
+@@ -463,15 +461,14 @@
          "  JSON geometry contract during Validate.\n"
          "\n"
          "  Build\n"
@@ -108,7 +171,81 @@ Only in b/src/agentcad/commands: __pycache__
          "            STEP is always produced by a successful build; use outputs.step\n"
          "            without --export step. Input errors include next_actions.\n"
          "            Normally produces: STEP, GLB, viewer.html, and (from v2) diff PNGs.\n"
-@@ -696,8 +689,8 @@
+@@ -632,6 +629,73 @@
+         "  requirement are checked before missing-path recovery, daemon routing,\n"
+         "  or CAD/renderer imports. Input errors return next_actions for help.\n"
+     ),
++    "drawing": (
++        "Technical drawings:\n"
++        "  agentcad drawing [SOURCE] [--part ID]... [--whole]\n"
++        "\n"
++        "  SOURCE is a version (current, latest, 3, v3, a label, or a version\n"
++        "  directory) or a STEP file. It is the current version if you omit it.\n"
++        "  Without options, each part gets a drawing of its own (24 at most). Name\n"
++        "  parts with --part, or draw the model as one with --whole. A STEP file\n"
++        "  without saved parts is drawn as solid_1, solid_2 and so on, or as\n"
++        "  'whole' if it has one solid.\n"
++        "\n"
++        "  Use it to read a part before you edit it, to compare a part with its\n"
++        "  requirements, and to give a person something to print.\n"
++        "\n"
++        "  Files, in <version>/drawings/ (for a loose STEP file: drawings/ next to\n"
++        "  the file, or in the build directory if one is configured, and the names\n"
++        "  start with the name of the file, such as bracket_solid_1.png):\n"
++        "    <part>.png  the sheet as a picture: all views, as on page 1 of the PDF.\n"
++        "    <part>.svg  the same sheet as vectors, in millimeters.\n"
++        "    <part>.pdf  A4 pages for a printer, with the views in true size (1:1).\n"
++        "  Paths in the response are relative to the current directory.\n"
++        "\n"
++        "  The sheet has the front, top and left view in first-angle projection, so\n"
++        "  the top view is below the front view and the view from the left is at\n"
++        "  its right, with the back of the part toward the front view. Thick lines\n"
++        "  are visible edges, dashed lines are hidden edges, and thin gray lines are\n"
++        "  where a rounded face starts. Numbers at the left of a view and below it\n"
++        "  are distances from the lines at 0, which are the lowest X, Y and Z of\n"
++        "  the part. '4x O4.5 through' stands for four holes with a diameter of\n"
++        "  4.5 mm. Each dimension is on one view only.\n"
++        "\n"
++        "  Printing: print the PDF at 100 %, without 'fit to page'. The title block\n"
++        "  says how wide the frame is, so you can measure it. If all views don't fit\n"
++        "  on one page at 1:1, page 1 shows them at the smaller scale in\n"
++        "  sheet.scale, and the next pages show each view at 1:1. Only the pages\n"
++        "  with the scale 1:1 can be laid on the real part. A view that is larger\n"
++        "  than a page continues on more pages. To join two of them, cut one along\n"
++        "  the line with the diamonds, lay it on the other so that the lines and\n"
++        "  the diamonds meet, and tape them. These pages have the centers of the\n"
++        "  holes but no dimensions, which are on page 1. To mark holes, print\n"
++        "  only the pages of the view that shows them as circles.\n"
++        "  pdf_pages[] says what each page shows. A part that needs more than 60\n"
++        "  pages gets no PDF, and warnings[] says so.\n"
++        "\n"
++        "  Response: drawings[] has one entry for each part:\n"
++        "    part_id, name, outputs {pdf, svg, png}, sheet {scale, views,\n"
++        "      dimensions_left_out}, pdf_pages\n"
++        "    size_mm         {x, y, z} of the bounding box\n"
++        "    datum_mm        the point that the sheet calls 0\n"
++        "    flat_faces_mm   where the flat faces across each axis are\n"
++        "    holes[]         holes with the same steps: count, centers_mm, and\n"
++        "                    steps[] with diameter_mm, through, depth_mm, and both\n"
++        "                    ends in x_mm, y_mm or z_mm. A counterbore has two steps.\n"
++        "                    opens_toward is the side from which a step that is not\n"
++        "                    through is drilled: '+z' is from above.\n"
++        "    tilted_holes[]  holes that are not along X, Y or Z: diameter_mm, through,\n"
++        "                    depth_mm along the hole, angle_degrees from the axis\n"
++        "                    tilted_from, and centers_mm[] with the points where the\n"
++        "                    middle of the hole enters the part and where it ends\n"
++        "    round_bodies[]  the same for shafts, bosses and pins, with length_mm\n"
++        "    rounded_edges[] radius_mm, count, and inside_corner\n"
++        "    not_dimensioned counts of tilted flat faces, other tilted cylinders and\n"
++        "                    other curved faces. These have no numbers here. Use\n"
++        "                    `agentcad measure` or `agentcad inspect` for them.\n"
++        "  The numbers are coordinates of the model. The sheet shows the same places\n"
++        "  minus datum_mm. depth_mm of a stepped hole is the length of that step.\n"
++    ),
+     "schema": (
+         "Response schema:\n"
+         "  All commands return JSON with 'command' and 'status' fields.\n"
+@@ -696,8 +760,8 @@
          "              command per Python script in the directory.\n"
          "              Missing paths, non-file inputs, and non-Python scripts (such\n"
          "              as .sh) are rejected before daemon routing. CAD file inputs\n"
@@ -119,7 +256,7 @@ Only in b/src/agentcad/commands: __pycache__
          "              --export accepts mesh formats stl, glb, obj. STEP is always\n"
          "              produced by a successful build: read outputs.step, without\n"
          "              --export step. Invalid formats return a corrected command.\n"
-@@ -2103,7 +2096,7 @@
+@@ -2103,7 +2167,7 @@
      "daemon": (
          "Daemon (auto-managed background worker):\n"
          "  The first 'agentcad run' in a venv spawns a background daemon\n"
@@ -128,7 +265,7 @@ Only in b/src/agentcad/commands: __pycache__
          "  route through it without paying that parent-process import cost\n"
          "  again; optional comparison workers still have their own cost.\n"
          "  Each venv gets its own daemon (per-venv socket path). After a pip\n"
-@@ -2347,8 +2340,7 @@
+@@ -2347,13 +2411,13 @@
          "  Available tools:\n"
          "    feedback  Record local observations; human-controlled sharing and diagnostic previews\n"
          "    import_cad Import local STEP/STP/BREP with a default inspection bundle\n"
@@ -138,7 +275,21 @@ Only in b/src/agentcad/commands: __pycache__
          "    run_status Read a saved authored run by key, without its working script\n"
          "    changes_list Browse retained attempts with cursor pagination\n"
          "    changes_show Read verified saved source, geometry, checks and diagnostics\n"
-@@ -2647,102 +2639,48 @@
+         "    changes_compare Compare saved measurements and requirements (no CAD work)\n"
+         "    render    Render PNG views of a STEP file\n"
++        "    drawing   Dimensions of each part as numbers, with its technical drawing\n"
+         "    deliver_image Copy an existing PNG and hash to this chat's workspace; no CAD work\n"
+         "    export    Export STEP to mesh formats (stl, glb, obj)\n"
+         "    measure   Dimensional report (overall metrics and feature sizes)\n"
+@@ -2373,6 +2437,7 @@
+         "  Local CAD tools accept a 'cwd' parameter pointing to the project directory.\n"
+         "  MCP Apps image viewer: supported clients automatically display saved\n"
+         "  images from inspect(image=True), image-bearing reports, and render.\n"
++        "  drawing attaches its pictures for the agent, but has no viewer.\n"
+         "  The viewer supports switching views and fit/actual size. It uses the\n"
+         "  same PNG bytes; report image budgets still apply. Use the attached\n"
+         "  viewer rather than inventing Markdown image links. Tool-only clients\n"
+@@ -2647,102 +2712,48 @@
          "  API separately; local staging/promotion parity is not implied.\n"
      ),
      "runtimes": (
@@ -261,7 +412,24 @@ Only in b/src/agentcad/commands: __pycache__
      "editing": (
          "Editing existing CAD files (build123d runtime):\n"
          "\n"
-@@ -3669,10 +3607,10 @@
+@@ -3469,6 +3480,7 @@
+         "  Reading parts from existing versions:\n"
+         "    agentcad parts list v3\n"
+         "    agentcad parts show v3 main_deck\n"
++        "    agentcad drawing v3 --part main_deck\n"
+         "    agentcad parts view v3 --isolate main_deck --ghost-rest --focus main_deck\n"
+         "    agentcad parts view v3 --isolate-group frame --ghost-rest --focus-group frame\n"
+         "    agentcad parts view v3 --label \"Frame check\" --note \"Inspect the gussets\" \\\n"
+@@ -3603,7 +3615,7 @@
+ # request `agentcad docs SECTION` directly.
+ WORKFLOW_SECTION_GROUPS = (
+     ("Start here", ("workflow",)),
+-    ("Inspect", ("inspect", "measure", "render", "parts")),
++    ("Inspect", ("inspect", "measure", "render", "drawing", "parts")),
+     ("Specify", ("check-spec",)),
+     (
+         "Build",
+@@ -3669,10 +3681,10 @@
  @click.option(
      "--runtime",
      default=None,
@@ -275,6 +443,37 @@ Only in b/src/agentcad/commands: __pycache__
      ),
  )
  @project_options
+--- a/src/agentcad/commands/drawing.py
++++ b/src/agentcad/commands/drawing.py
+@@ -0,0 +1,28 @@
++import click
++
++from agentcad.project import project_options
++
++
++@click.command("drawing")
++@click.argument("source", required=False, default="current")
++@click.option("--part", "part_ids", multiple=True, metavar="ID",
++              help="Draw only this part. Repeat for more parts. `agentcad parts list REF` shows the ids.")
++@click.option("--whole", is_flag=True, default=False, help="Draw the whole model as one part.")
++@project_options
++def drawing(source, part_ids, whole):
++    """Draw each part on A4 paper: front, top and left view with dimensions.
++
++    SOURCE is a version (current, latest, 3, v3, a label, or a version
++    directory) or a STEP file. It is the current version if you omit it.
++
++    Each part gets a PDF for a printer, an SVG and a PNG in the drawings/
++    folder of the version. The views in the PDF are in true size (1:1). Print
++    it at 100 %, without "fit to page". If a part is larger than the paper,
++    the first page shows all views at a smaller scale, and the next pages show
++    each view in true size, on several sheets that you put together.
++
++    The answer also has the dimensions as numbers in the coordinates of the
++    model: size, flat faces, holes with their centers and depths, round bodies
++    and rounded edges. See `agentcad docs drawing`.
++    """
++    raise click.ClickException("Only the native program draws.")
 --- a/src/agentcad/commands/import_cmd.py
 +++ b/src/agentcad/commands/import_cmd.py
 @@ -58,12 +58,10 @@
@@ -419,7 +618,17 @@ Only in b/src/agentcad/commands: __pycache__
          )
 --- a/src/agentcad/guide.py
 +++ b/src/agentcad/guide.py
-@@ -551,8 +551,7 @@
+@@ -85,6 +85,9 @@
+ - Use `agentcad render FILE --view top,front,right,iso` when orientation or a
+   feature location is unclear. In a project, `agentcad context` reports the
+   runtime, build root, current version, and recovery state.
++- Use `agentcad drawing [SOURCE] --part ID` to learn what a part consists of:
++  its size, the positions of its flat faces, and each hole with its center,
++  diameter and depth, all in one answer. Look at the PNG that it returns too.
+ - **Hollow / internal cavity questions ("it doesn't look empty"):** Never
+   reassure from source-script intent alone, and never modify a valid design just
+   to make a preview look hollow. Inspect the exact displayed project/revision's
+@@ -551,8 +554,7 @@
    show_object(result)   # Part holding two solids: base + land, not fused
    ```
  - For OCP internals (`gp_Pnt`, `BRepPrimAPI`, etc.), import manually.
@@ -429,7 +638,15 @@ Only in b/src/agentcad/commands: __pycache__
  
  ## Key commands
  
-@@ -775,8 +774,6 @@
+@@ -573,6 +575,7 @@
+ | `agentcad inspect STEP [--cavity]` | Bounded topology, orientation, IDs, cavity/hollowness evidence, risk, and validation |
+ | `agentcad measure STEP` | Overall dimensions and feature sizes |
+ | `agentcad render STEP --view SPEC [--section AXIS[=MM]]` | Render orientation, underside (`bottom,lower_iso`), and B-rep cutaway evidence |
++| `agentcad drawing [SOURCE] [--part ID]` | Dimensions of each part as numbers and as an A4 drawing (PNG, SVG, 1:1 PDF) |
+ | `agentcad parts list REF` | List captured parts and stable part identities |
+ | `agentcad parts show REF ID` | Isolate one versioned part |
+ 
+@@ -775,8 +778,6 @@
  
  def guide_body(runtime: str) -> str:
      """The canonical operating guide, without any surface-specific wrapper."""
@@ -440,7 +657,15 @@ Only in b/src/agentcad/commands: __pycache__
  
 --- a/src/agentcad/mcp/server.py
 +++ b/src/agentcad/mcp/server.py
-@@ -87,8 +87,8 @@
+@@ -21,6 +21,7 @@
+ 
+ _CLOSED_LOCAL_TOOLS = frozenset({
+     "render",
++    "drawing",
+     "deliver_image",
+     "import_cad",
+     "inspect",
+@@ -87,8 +88,8 @@
  
  
  mcp = AgentCADMCP(name="agentcad", instructions=(
@@ -451,7 +676,7 @@ Only in b/src/agentcad/commands: __pycache__
      "Inspect -> Specify -> Build -> Validate -> Deliver. A successful command or accepted cloud "
      "job does not authorize delivery: verify valid geometry, delivery_readiness.ready, any "
      "spec.json verdict, and rendered views separately. Local tools run offline with no account; "
-@@ -620,7 +620,7 @@
+@@ -620,7 +621,7 @@
      cwd: str,
      label: str | None = None,
      initialize: bool = False,
@@ -460,7 +685,7 @@ Only in b/src/agentcad/commands: __pycache__
      validation_profile: Literal["deliverable", "kernel"] = "deliverable",
      view: bool = True,
      diff: bool = True,
-@@ -788,8 +788,6 @@
+@@ -788,8 +789,6 @@
  ) -> dict:
      """Execute a build123d script and produce a versioned STEP file with metrics.
  
@@ -469,7 +694,51 @@ Only in b/src/agentcad/commands: __pycache__
      Saved STEP versions issue typed geometry IDs by default.
      Use inspect with report=True or entity_id to inspect the result without re-importing.
      Reports/images are prepared on request; dry runs do not issue IDs.
-@@ -1473,12 +1471,11 @@
+@@ -1019,6 +1018,43 @@
+ 
+ 
+ @mcp.tool(annotations=_WRITE_IDEMPOTENT)
++def drawing(
++    cwd: str,
++    source: str = "current",
++    parts: str | None = None,
++    whole: bool = False,
++    images: bool = True,
++    build_dir: str | None = None,
++) -> dict:
++    """Draw each part as a technical drawing on A4 paper, and return its dimensions as numbers.
++
++    Use it to understand a part before you edit or check it: the size, where
++    the flat faces are, each hole with its center, diameter and depth, round
++    bodies and rounded edges, in the coordinates of the model. The attached
++    pictures show the front, top and left view with these dimensions. For the
++    person, outputs has a PDF that prints in true size (1:1), an SVG and a PNG.
++
++    Args:
++        cwd: Source project directory (or a subdirectory).
++        source: Version (current, latest, 3, v3, a label or a version directory)
++            or path of a STEP file.
++        parts: Comma-separated ids of the parts to draw. Without it, each part
++            gets a drawing, up to 24. parts[] of a run has the ids.
++        whole: Draw the whole model as one part.
++        images: Attach the drawings as pictures, four at most.
++        build_dir: Optional artifact/history root, relative to the project root.
++            Overrides agentcad.toml for this call only. Use returned artifact paths.
++    """
++    args = ["drawing", source]
++    for part_id in (parts or "").split(","):
++        if part_id.strip():
++            args.extend(["--part", part_id.strip()])
++    if whole:
++        args.append("--whole")
++    return _invoke(_build_args(args, build_dir), cwd=cwd)
++
++
++@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+ def export(step_file: str, formats: str, cwd: str, build_dir: str | None = None) -> dict:
+     """Export a STEP file to mesh formats (stl, glb, obj).
+ 
+@@ -1473,12 +1509,11 @@
      cwd: str | None = None,
      build_dir: str | None = None,
  ) -> dict:
@@ -498,7 +767,6 @@ Only in b/src/agentcad/commands: __pycache__
  
  
  class _Finder(importlib.machinery.PathFinder):
-Only in b/src/agentcad/runners: __pycache__
 --- a/src/agentcad/runners/dispatch.py
 +++ b/src/agentcad/runners/dispatch.py
 @@ -27,24 +27,19 @@

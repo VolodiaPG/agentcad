@@ -139,6 +139,7 @@ pub fn call(tool: str, a: json.Json, ui: Option<json.Json>, warm: std.sync.WaitF
         "deliver_image" => return .Ok(deliver_image(a))
         "feedback" => return feedback(a, warm)
         "import_cad" => return import_cad(a, ui, warm)
+        "drawing" => return draw(a, warm)
         "render" => return render(a, ui, warm)
         "inspect" => return inspect(a, ui, warm)
         _ => {}
@@ -302,6 +303,16 @@ priv fn deliver_image(a: json.Json) -> json.Json needs { host.C, std.sys.Clock, 
         ("workspace_delivery", delivery),
         ("_exit_code", .Int(if failed { 1 } else { 0 })),
     ]))
+}
+
+/// The drawings of parts, with the pictures of the first few.
+priv fn draw(a: json.Json, warm: std.sync.WaitFlag) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let line = Line { words: ["drawing", word(a, "source")] }
+    for id in std.text.split_views(word(a, "parts"), ",") { if !id.trim_view().is_empty() { seq.append(mut line.words, ["--part", id.trim_view().to_owned()]) } }
+    line.flags(a, ["whole"])
+    let result = run(a, line, warm)?
+    let answer = if truthy(a, "images") { mcp.images.drawings(result, word(a, "cwd")) } else { mcp.images.Answer.plain(result) }
+    .Ok(answer.result(.None))
 }
 
 priv fn render(a: json.Json, ui: Option<json.Json>, warm: std.sync.WaitFlag) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {

@@ -25,7 +25,8 @@ Run these commands in the folder above. Without the variable, the program uses t
 | `native/kernel` | The geometry library: OpenCascade behind one JSON call, written in C++ |
 | `native/*.c` | System calls that Blood's library does not have |
 | `data` | The texts that the programs contain. `embed.sh` turns them into Blood source files in `texts`. The viewer's `viewer.html`, `page.html` and `favicon.svg` are originals: edit them here, and the Python package reads them too. The scripts in `tools` write most other texts from the Python package, without its passages about CadQuery |
-| `parity` | The comparison with the Python CLI |
+| `src/drawing`, `src/cmd_drawing` | Technical drawings and their command |
+| `parity` | The comparison with the Python CLI, and the checks of the technical drawings |
 | `tools` | Scripts that extract texts and options from the Python package |
 
 ## Build and compare
@@ -63,17 +64,40 @@ blood lint
 blood test
 ```
 
-The tests are in `base/*_tests.blood`. Some of them draw random input and make sure that a rule holds for all of it:
+The tests are in files whose names end with `_tests.blood`. Some of them draw random input and make sure that a rule holds for all of it:
 
 | Module | Rule |
 |---|---|
 | `json_text` | Whatever text is written into a JSON string, it is read back as the same text. The writer adds only printable ASCII |
 | `versions` | The number of a new version belongs to no version folder and to no record. A folder's name always shows its number again |
+| `drawing.figure` | The labels of a drawing keep their order and their distance. They stay where they are if there is room |
 | `voxels` | Each region of a grid has the cells that its definition says, and the cells at its surface are those with an open side |
 
 To draw more input, run `blood test --seeds 1000`.
 
-## Drawing
+## Technical drawings
+
+`agentcad drawing` makes a technical drawing of each part of a version or of a STEP file. No agent and no script is needed for it:
+
+```sh
+agentcad drawing                          # every part of the current version
+agentcad drawing v3 --part bracket        # one part of version 3
+agentcad drawing housing.step --whole     # a STEP file, drawn as one part
+```
+
+The files go to the `drawings` folder of the version. The SVG and the PNG show the front, top and left view with their dimensions, and a picture. The PDF is for a printer. It has A4 pages, and its views are in true size (1:1) if you print it at 100 %. The title block says how wide the frame is, so you can measure whether your printer kept the scale. If a part does not fit on one page in true size, the first page shows all views at a smaller scale, and the next pages show each view in true size, cut into pieces if needed. Neighboring pieces have the same line with two diamonds on it. Cut one piece at this line, and lay it on the other so that the diamonds meet. The lines stay away from the centers of holes where the paper has room for that. A part that needs more than 60 pages gets no PDF.
+
+Holes, round bodies and rounded edges along the X, Y or Z axis have dimensions, and so do tilted holes. Other tilted and curved faces have none, and the title block says so if a part has them. With `--whole`, each part of the model keeps its own holes, so a sleeve in a plate does not change the hole of the plate.
+
+The answer also has the dimensions as numbers in the coordinates of the model, so an agent can read a part without looking at the picture. `agentcad docs drawing` explains them. The MCP server has a `drawing` tool, which attaches the pictures too.
+
+In the live viewer, click `Drawing`, or `Draw` in the row of a part. The service makes the drawing at that moment, and shows it with links to the three files. A version that was built before this feature has a page without these buttons, so use the command for it.
+
+The views follow ISO 128 in first-angle projection. Only faces and holes along the X, Y or Z axis get a dimension. The answer counts the others in `not_dimensioned`.
+
+`parity/technical_drawings.py` makes parts of known size, and compares the numbers, the lines in the PDF and the answers of the viewer with that size.
+
+## Images
 
 The native program draws on the GPU. Its images differ from Python's in a few edge pixels, because Python draws in software. The `projection_comparison` values of `run` and `diff` are counted from such images, so their last digit can differ too. If there is no GPU, as on most virtual machines, the program also draws in software. Set `AGENTCAD_SOFTWARE_RENDERING=1` to ask for that, for example to get exactly Python's pixels.
 
@@ -105,6 +129,7 @@ The comparisons keep the answers equal to Python's. The native program differs o
 | `run` with a retry key | The key stays unused if the folder has no project |
 | `promote` | If a project has no accepted version, the answer says "This project has no accepted version." |
 | Uploads of `feedback` | Every status from 200 to 299 counts as sent, and redirects are not followed. The error gives the status without the service's own reason |
+| `drawing` | Only the native program has this command, its MCP tool and the buttons in the viewer. The copy of the Python package has them only as options and texts |
 | Labels in images | Letters are placed as Pillow does without HarfBuzz |
 | Image viewer of the MCP server | It also shows an `inspect` image that belongs to no single entity. Python's viewer fails there |
 

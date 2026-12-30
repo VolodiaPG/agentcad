@@ -68,6 +68,25 @@ pub fn Canvas.line(canvas: Canvas, from: (i64, i64), to: (i64, i64), fill: [i64;
     ]).map { move _ => () }
 }
 
+/// Smooth gray lines from x0, y0, x1, y1 each, with round ends. A darker line that is there already stays.
+pub fn Canvas.strokes(canvas: Canvas, segments: [f64], width: f64, gray: f64) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if segments.is_empty() { return .Ok(()) }
+    render.ask("view_strokes", [("image", .Int(canvas.id)), ("segments", json.arr(segments)), ("width", .Float(width)), ("gray", .Float(gray))]).map { move _ => () }
+}
+
+/// Black text whose baseline starts, ends or has its middle (`side` 0, 1 or 0.5) at a point. Turned text reads upwards.
+pub fn Canvas.label(canvas: Canvas, at: (f64, f64), text_: str, size: i64, side: f64, turned: bool) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    render.ask("view_label", [
+        ("image", .Int(canvas.id)),
+        ("x", .Float(at.0)),
+        ("y", .Float(at.1)),
+        ("text", .Str(text.copy(text_))),
+        ("size", .Int(size)),
+        ("side", .Float(side)),
+        ("turned", .Bool(turned)),
+    ]).map { move _ => () }
+}
+
 /// `draw.rectangle`: both corners are inside.
 pub fn Canvas.rectangle(canvas: Canvas, corners: [i64; 4], fill: Option<[i64; 3]>, outline: Option<[i64; 3]>) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let request = json.obj([("image", .Int(canvas.id)), ("box", json.arr(corners))])

@@ -1,0 +1,237 @@
+// `agentcad drawing`: technical drawings of the parts of a version or of a STEP file. The Python package has no such command.
+namespace cmd_drawing
+
+/// A call without `--part` or `--whole` draws at most this many parts.
+priv const MOST_PARTS: u64 = 24
+
+priv const NOT_MATCHED: str = "The saved parts can't be told apart in the STEP file, so the drawing shows the whole model."
+priv const UNNAMED: str = "The STEP file has no saved part names, so the parts are its solids: solid_1, solid_2 and so on."
+
+/// The model, where it comes from and where its drawings go.
+priv struct Source {
+    step: str,
+    folder: str,
+    /// Goes before the file names if the folder isn't one version's own.
+    prefix: str,
+    /// What the title block calls the whole model, and where it says that a part comes from.
+    title: str,
+    shown: str,
+    /// `version`, `label` and `path` of a version, else empty.
+    version: json.Json,
+    /// The parts that the version's metadata has.
+    parts: Vec<json.Json>,
+}
+
+/// Something to draw.
+priv struct Part {
+    id: str,
+    name: str,
+    shape: i64,
+    /// The shapes of its own parts. A single part has only its own shape.
+    members: Vec<i64>,
+}
+
+priv fn stopped(mut ctx: project.Ctx, move message: str, move extra: Vec<(str, json.Json)> = []) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    let payload = json.obj([("command", .Str("drawing")), ("status", .Str("error")), ("message", .Str(message))])
+    payload.update(json.obj(extra))
+    ctx.fail_(payload)
+}
+
+/// A version's own STEP file and parts.
+priv fn from_version(mut ctx: project.Ctx, project_name: str, entry: json.Json) -> Source needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let meta = cmd_parts.load_meta(mut ctx, entry)?
+    let folder = ctx.layout.version_dir(entry) catch { e => fail project.Stop.from_fault(e) }
+    let label = versioning.py_str(entry.at("label"))
+    let number = versioning.py_str(entry.at("version"))
+    let recorded = (if meta.get("outputs") is .Some(outputs) { outputs.str_at("step").cloned() } else { Option<str>.None }) ?? ""
+    let step = if recorded.is_empty() { "" } else { ctx.layout.artifact_path(recorded) catch { e => fail project.Stop.from_fault(e) } }
+    if !paths.is_relative_to(step, folder) || !files.is_file(step) {
+        fail stopped(mut ctx, "Version v$number ($label) has no STEP file to draw.", [("next_actions", json.arr(["agentcad context"]))])
+    }
+    Source {
+        step,
+        folder: paths.join(folder, "drawings"),
+        prefix: "",
+        title: text.copy(project_name),
+        shown: "$project_name, v$number $label",
+        version: json.obj([("version", entry.at("version").to_owned()), ("label", entry.at("label").to_owned()), ("path", entry.at("path").to_owned())]),
+        parts: cmd_parts.parts_from_meta(meta),
+    }
+}
+
+/// The version that holds a STEP file, if this is the version's own output.
+priv fn holder(ctx: project.Ctx, manifest: json.Json, step: str) -> Option<json.Json> needs { std.sys.Fs } {
+    let wanted = paths.resolve(step)
+    for entry in manifest.at("versions").items() {
+        let .Ok(folder) = (try ctx.layout.version_dir(entry)) else { continue }
+        if paths.resolve(paths.join(folder, "output.step")) == wanted && files.is_file(paths.join(folder, "meta.json")) { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn is_step(path: str) -> bool { text.among(geom_step.suffix(path).lower(), [".step", ".stp"]) }
+
+priv fn find(mut ctx: project.Ctx, wanted: str) -> Source needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let manifest = (try ctx.layout.read_manifest(false)).ok() ?? .Null
+    let named = manifest.str_at("name") ?? ""
+    if cmd_parts.resolve_version(manifest, wanted) is .Some(entry) { return from_version(mut ctx, named, entry)? }
+    if files.is_file(wanted) {
+        if !is_step(wanted) { fail stopped(mut ctx, "'$wanted' is not a STEP file. Its name must end in .step or .stp.") }
+        if holder(ctx, manifest, wanted) is .Some(entry) { return from_version(mut ctx, named, entry)? }
+        let step = geom_step.posix(wanted)
+        let parent = viewer.render.derived_dir(ctx.layout, "drawing", [step.clone()]) catch { e => fail project.Stop.from_fault(e) }
+        let file = geom_step.name(step)
+        let stem = file[..file.len() - geom_step.suffix(step).len()].clone()
+        return Source { step, folder: paths.join(parent, "drawings"), prefix: "${stem}_", title: stem, shown: file.clone(), version: .Obj([]), parts: [] }
+    }
+    let made: Vec<json.Json> = [entry.clone() for entry in manifest.at("versions").items() if text.is(entry.str_at("status"), "success")]
+    let (known, numbers): (Vec<json.Json>, Vec<json.Json>) = ([entry.at("label").to_owned() for entry in made], [entry.at("version").to_owned() for entry in made])
+    if text.among(wanted, ["current", "latest"]) {
+        fail stopped(mut ctx, "This project has no successful version to draw.", [("next_actions", json.arr(["agentcad run SCRIPT --label LABEL", "agentcad drawing FILE.step"]))])
+    }
+    // A name with a folder or an ending was meant as a file.
+    let message = if wanted.contains("/") || is_step(wanted) { "There is no file '$wanted'." } else { "'$wanted' is neither a version nor a STEP file." }
+    fail stopped(
+        mut ctx,
+        message,
+        [("available_versions", .Arr(numbers)), ("available_labels", .Arr(known)), ("next_actions", json.arr(["agentcad drawing current", "agentcad drawing --help"]))],
+    )
+}
+
+/// The parts of a model that has none saved: its solids.
+priv fn solids(shape: i64, name: str) -> Result<Vec<Part>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let count = render.ask("geom_solid_count", [("shape", .Int(shape))])?.int_at("solids") ?? 0
+    if count < 2 { return .Ok([whole(shape, name)]) }
+    let out: Vec<Part> = []
+    for i in 1..count + 1 {
+        let solid = render.handle(render.ask("insp_member", [("shape", .Int(shape)), ("kind", .Str("solid")), ("index", .Int(i))])?, "shape")?
+        out.push(Part { id: "solid_$i", name: "Solid $i", shape: solid, members: [solid] })
+    }
+    .Ok(out)
+}
+
+priv fn whole(shape: i64, name: str) -> Part { Part { id: "whole", name: text.copy(name), shape, members: [shape] } }
+
+/// Every part of the model, and a warning if these aren't its saved parts.
+priv fn parts_of(source: Source, shape: i64) -> Result<(Vec<Part>, Option<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if source.parts.is_empty() {
+        let found = solids(shape, source.title)?
+        let warning: Option<str> = if found.len() > 1 { .Some(UNNAMED.clone()) } else { .None }
+        return .Ok((found, warning))
+    }
+    let shapes: Vec<i64> = if source.parts.len() == 1 { [shape] } else {
+        match render.parts.saved_render_parts(shape, .Arr(source.parts.clone()))? {
+            .Some(found) => [one for part in found if part.shape is .Some(one)]
+            .None => []
+        }
+    }
+    if shapes.len() != source.parts.len() { return .Ok(([whole(shape, source.title)], .Some(NOT_MATCHED.clone()))) }
+    let out: Vec<Part> = []
+    for i in 0..shapes.len() {
+        let id = versioning.py_str(source.parts[i].at("id"))
+        out.push(Part { name: (source.parts[i].str_at("name") ?? id).to_owned(), id, shape: shapes[i], members: [shapes[i]] })
+    }
+    .Ok((out, .None))
+}
+
+/// A path as the answer shows it: from the current folder if the file is below it.
+priv fn shown(path: str) -> str needs { std.sys.Fs } { paths.relative_to(paths.absolute(path), paths.cwd()) ?? text.copy(path) }
+
+/// Draws one part and writes its files. The answer is the part's entry and a warning.
+priv fn draw(source: Source, part: Part) -> Result<(json.Json, Option<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let made = drawing.of(part.shape, part.members, drawing.sheet.Title { name: part.name.clone(), source: source.shown.clone() })?
+    let base = paths.join(source.folder, "${source.prefix}${cmd_viewer.parts_view.slug([part.id.clone()])}")
+    let outputs = json.obj([])
+    let pages: Vec<json.Json> = []
+    let warning: Option<str> = .None
+    match made.printed {
+        .Some(printed) => {
+            written("$base.pdf", drawing.pdf.write(printed.document))?
+            outputs.set("pdf", .Str(shown("$base.pdf")))
+            pages = printed.pages.clone()
+        }
+        .None => warning = .Some("Part '${part.id}' has no PDF, because its views in true size need more than ${drawing.sheet.MOST_PAGES} A4 pages. The SVG and the PNG show it at ${made.sheet.scale}.")
+    }
+    written("$base.svg", text.bytes(drawing.svg.write(part.name, made.sheet.page)))?
+    outputs.set("svg", .Str(shown("$base.svg")))
+    drawing.picture.write(made.sheet.page, "$base.png")?
+    outputs.set("png", .Str(shown("$base.png")))
+    let out = json.obj([
+        ("part_id", .Str(part.id.clone())),
+        ("name", .Str(part.name.clone())),
+        ("outputs", outputs),
+        ("sheet", json.obj([
+            ("scale", .Str(made.sheet.scale.clone())),
+            ("views", json.arr(made.sheet.views.clone())),
+            ("dimensions_left_out", .Int(made.sheet.omitted)),
+        ])),
+        ("pdf_pages", .Arr(pages)),
+    ])
+    out.update(made.features.json())
+    .Ok((out, warning))
+}
+
+priv fn written(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    (try files.write(path, data)).map_err { move e => "cannot write $path: ${files.reason(e)}" }
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let wanted = args.list("part_ids")
+    let as_one = args.flag("whole")
+    if as_one && !wanted.is_empty() {
+        fail stopped(mut ctx, "--whole and --part can't be used together.", [("next_actions", json.arr(["agentcad drawing --help"]))])
+    }
+    let source = find(mut ctx, args.str("source") ?? "current")?
+    let shape = match render.load_cad_shape(source.step) {
+        .Ok(found) => found
+        .Err(message) => fail ctx.fail_(json.obj([
+            ("command", .Str("drawing")),
+            ("status", .Str("malformed")),
+            ("message", .Str(message)),
+            ("suggestion", .Str("Re-export from your CAD tool. The file is possibly incomplete or corrupted.")),
+        ]))
+    }
+    let (parts, warnings): (Vec<Part>, Vec<str>) = ([], [])
+    let (found, warning) = match parts_of(source, shape) { .Ok(v) => v, .Err(message) => fail stopped(mut ctx, message) }
+    if as_one { parts.push(Part { members: [part.shape for part in found], ..whole(shape, source.title) }) } else {
+        if warning is .Some(message) { warnings.push(message) }
+        parts = found
+    }
+    let ids: Vec<str> = [part.id.clone() for part in parts]
+    if !wanted.is_empty() {
+        let missing: Vec<str> = [id.clone() for id in wanted if !seq.contains(ids, id)]
+        if !missing.is_empty() {
+            fail stopped(
+                mut ctx,
+                "No part has the id ${text.join(["'$id'" for id in missing], ", ")}.",
+                [("available_ids", json.arr(ids)), ("warnings", json.arr(warnings))],
+            )
+        }
+        parts = [part for part in move parts if seq.contains(wanted, part.id)]
+    } else if parts.len() > MOST_PARTS {
+        fail stopped(
+            mut ctx,
+            "The model has ${parts.len()} parts. A call without --part draws at most $MOST_PARTS. Name the parts with --part, or draw the model as one with --whole.",
+            [("available_ids", json.arr(ids))],
+        )
+    }
+    if (try std.sys.Fs.make_dir_all(source.folder)) is .Err(e) { fail stopped(mut ctx, "cannot make ${source.folder}: ${files.reason(e)}") }
+    let drawings: Vec<json.Json> = []
+    for part in parts {
+        match draw(source, part) {
+            .Ok((entry, warning)) => {
+                drawings.push(entry)
+                if warning is .Some(message) { warnings.push(message) }
+            }
+            .Err(message) => {
+                if parts.len() == 1 { fail stopped(mut ctx, message, [("part_id", .Str(part.id.clone()))]) }
+                warnings.push("Part '${part.id}' has no drawing: $message")
+            }
+        }
+    }
+    if drawings.is_empty() { fail stopped(mut ctx, "No part has a drawing.", [("warnings", json.arr(warnings))]) }
+    let out = json.obj([("command", .Str("drawing")), ("status", .Str("success")), ("source", .Str(shown(source.step)))])
+    out.update(source.version.clone())
+    out.update(json.obj([("paper", .Str("A4")), ("projection", .Str("first_angle")), ("drawings", .Arr(drawings)), ("warnings", json.arr(warnings))]))
+    ctx.emit(out)
+}

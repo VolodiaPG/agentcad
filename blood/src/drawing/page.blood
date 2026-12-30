@@ -1,0 +1,121 @@
+// What the writers for SVG, PDF and PNG draw: marks on a page in millimeters, with the origin at its lower left corner.
+namespace drawing.page
+
+/// How a line is drawn, after ISO 128.
+@derive(Copy, Eq)
+pub enum Pen {
+    /// A visible edge.
+    Edge,
+    /// A visible edge between two faces that meet without a corner.
+    Smooth,
+    Hidden,
+    /// An axis, or the center of a circle.
+    Center,
+    /// Dimensions, leaders and the lines between the fields of the title block.
+    Thin,
+    Frame,
+}
+
+pub struct Look {
+    width: f64,
+    /// 0 is black and 1 is white.
+    gray: f64,
+    /// The lengths of dashes and gaps in turn. Empty for a solid line.
+    dash: Vec<f64>,
+}
+
+pub fn Pen.look(pen: Pen) -> Look {
+    match pen {
+        .Edge => Look { width: 0.5, gray: 0.0, dash: [] }
+        .Smooth => Look { width: 0.18, gray: 0.45, dash: [] }
+        .Hidden => Look { width: 0.25, gray: 0.35, dash: [2.4, 0.9] }
+        .Center => Look { width: 0.18, gray: 0.25, dash: [5.0, 0.9, 0.9, 0.9] }
+        .Thin => Look { width: 0.18, gray: 0.0, dash: [] }
+        .Frame => Look { width: 0.5, gray: 0.0, dash: [] }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Anchor { Start, Middle, End }
+
+pub enum Mark {
+    /// Straight lines from point to point.
+    Line { points: Vec<[f64; 2]>, pen: Pen },
+    /// Counterclockwise from one angle to another, in radians.
+    Arc { center: [f64; 2], radius: f64, from: f64, to: f64, pen: Pen },
+    /// A filled triangle with its tip at `tip`. `along` is the direction in which it points.
+    Arrow { tip: [f64; 2], along: [f64; 2] },
+    /// One line of Helvetica on the baseline that starts, ends or has its middle at `at`. Turned text reads upwards.
+    Text { at: [f64; 2], size: f64, shown: str, anchor: Anchor, turned: bool },
+}
+
+/// The point of a circle at an angle.
+pub fn on_circle(center: [f64; 2], radius: f64, angle: f64) -> [f64; 2] { [center[0] + radius * angle.cos(), center[1] + radius * angle.sin()] }
+
+pub const ARROW_LENGTH: f64 = 2.2
+pub const ARROW_HALF_WIDTH: f64 = 0.4
+
+/// The three corners of an arrow.
+pub fn arrow(tip: [f64; 2], along: [f64; 2]) -> [[f64; 2]; 3] {
+    let back = [tip[0] - along[0] * ARROW_LENGTH, tip[1] - along[1] * ARROW_LENGTH]
+    let (x, y) = (-along[1] * ARROW_HALF_WIDTH, along[0] * ARROW_HALF_WIDTH)
+    [tip, [back[0] + x, back[1] + y], [back[0] - x, back[1] - y]]
+}
+
+/// Marks that several pages show, such as the parts of a view that is larger than the paper.
+pub struct Shared {
+    /// Which of the document's `shared` marks these are.
+    index: u64,
+    /// Where their origin lies on the page.
+    at: [f64; 2],
+    /// Left, bottom, width and height of the window on the page through which they are seen.
+    window: [f64; 4],
+}
+
+pub struct Page {
+    width: f64,
+    height: f64,
+    marks: Vec<Mark>,
+    shared: Option<Shared>,
+}
+
+pub struct Document {
+    title: str,
+    pages: Vec<Page>,
+    shared: Vec<Vec<Mark>>,
+}
+
+/// The widths of Helvetica's characters from the space to the tilde, in thousandths of the size.
+priv const WIDTHS: [i64; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556,
+    556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556,
+    556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+]
+
+/// How long a line of text is.
+pub fn length(shown: str, size: f64) -> f64 {
+    let total: i64 = 0
+    for c in shown.chars() {
+        total += if c >= 32 && c < 127 { WIDTHS[(c - 32).to_u64()] } else if c == 0xd8 { 778 } else if c == 0xd7 { 584 } else if c < 0x100 { 600 } else { 1000 }
+    }
+    total.to_f64() * size / 1000.0
+}
+
+/// The text, cut to a length.
+pub fn fitted(shown: str, size: f64, longest: f64) -> str {
+    if length(shown, size) <= longest { return text.copy(shown) }
+    let out = ""
+    for c in shown.chars() {
+        if length("$out${text.of_char(c)}...", size) > longest { break }
+        out.push_scalar(c)
+    }
+    "$out..."
+}
+
+/// A number with at most `digits` decimals, and without zeros at its end.
+pub fn number(value: f64, digits: u64) -> str {
+    let shown = pyfmt.fixed(value, digits)
+    if shown.contains(".") { shown = text.trim_end_matches(text.trim_end_matches(shown, "0"), ".").to_owned() }
+    if shown == "-0" { "0" } else { shown }
+}

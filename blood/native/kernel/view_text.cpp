@@ -4,6 +4,7 @@
 #include "view_corners.hpp"
 #include "view_font.hpp"
 #include <algorithm>
+#include <cmath>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <map>
@@ -209,14 +210,10 @@ static Json op_textbbox(const Json& q) {
   return Json::object().set("box", Json::list().add(l.left).add(l.top).add(l.right).add(l.bottom));
 }
 
-// {image, x, y, text, size, color} -> {}: `draw.text((x, y), text, fill=color)`.
-static Json op_text(const Json& q) {
-  Image& image = image_of(q);
-  ft::Face* face = font(int(q.at("size").integer()));
-  Layout l = lay_out(face, q.at("text").string());
+// The ink of a line of text, whose upper left corner is at `l.left`, `l.top`.
+static Image inked(ft::Face* face, const Layout& l) {
   const int w = l.right - l.left, h = l.bottom - l.top;
-  if (w <= 0 || h <= 0) return Json::object();
-  Image mask(w, h, 1);
+  Image mask(std::max(w, 0), std::max(h, 0), 1);
   const int ascender = pixel(face->size->metrics.ascender);
   for (const Placed& g : l.glyphs) {
     if (ft::load_glyph(face, g.glyph, LOAD_RENDER | LOAD_NO_BITMAP)) throw std::runtime_error("cannot draw a glyph");
@@ -233,6 +230,16 @@ static Json op_text(const Json& q) {
       }
     }
   }
+  return mask;
+}
+
+// {image, x, y, text, size, color} -> {}: `draw.text((x, y), text, fill=color)`.
+static Json op_text(const Json& q) {
+  Image& image = image_of(q);
+  ft::Face* face = font(int(q.at("size").integer()));
+  Layout l = lay_out(face, q.at("text").string());
+  const Image mask = inked(face, l);
+  const int w = mask.w, h = mask.h;
   const Json& color = q.at("color");
   const int px = int(q.at("x").integer()) + l.left, py = int(q.at("y").integer()) + l.top;
   for (int y = std::max(0, -py); y < h && py + y < image.h; y++) {
@@ -245,6 +252,50 @@ static Json op_text(const Json& q) {
         out[c] = uint8_t(((t >> 8) + t) >> 8);
       }
     }
+  }
+  return Json::object();
+}
+
+// The font has no \u00d7 and no \u00d8, so an x and an O with a slash over it stand in for them.
+static Layout lay_out_label(ft::Face* face, const std::string& text) {
+  std::string plain;
+  std::vector<size_t> crossed;
+  for (size_t i = 0, count = 0; i < text.size(); i++) {
+    if (!text.compare(i, 2, "\xc3\x97")) plain += 'x', i++;
+    else if (!text.compare(i, 2, "\xc3\x98")) crossed.push_back(count), plain += 'O', i++;
+    else plain += text[i];
+    count += (plain.back() & 0xc0) != 0x80;
+  }
+  Layout out = lay_out(face, plain);
+  const unsigned slash = ft::char_index(face, '/');
+  const int ascender = pixel(face->size->metrics.ascender);
+  for (size_t i : crossed) {
+    if (ft::load_glyph(face, slash, LOAD_RENDER | LOAD_NO_BITMAP)) throw std::runtime_error("cannot draw a glyph");
+    const ft::Slot& slot = *face->glyph;
+    const Placed& letter = out.glyphs[i];
+    out.glyphs.push_back({slash, letter.pen + (letter.advance - slot.hori_advance) / 2, 0});
+    out.top = std::min(out.top, ascender - slot.bitmap_top);
+    out.bottom = std::max(out.bottom, ascender - slot.bitmap_top + int(slot.bitmap.rows));
+  }
+  return out;
+}
+
+// {image, x, y, text, size, side, turned} -> {}: black text on the baseline at x, y. `side` is the part of its length that
+// lies before that point. Turned text reads upwards.
+static Json op_label(const Json& q) {
+  Image& image = image_of(q);
+  ft::Face* face = font(int(q.at("size").integer()));
+  Layout l = lay_out_label(face, q.at("text").string());
+  const Image mask = inked(face, l);
+  const int before = int(std::lround(l.right * q.at("side").number())), baseline = pixel(face->size->metrics.ascender);
+  const int x0 = int(std::lround(q.at("x").number())), y0 = int(std::lround(q.at("y").number()));
+  const bool turned = q.truth("turned", false);
+  for (int y = 0; y < mask.h; y++) for (int x = 0; x < mask.w; x++) {
+    const int along = l.left + x - before, down = l.top + y - baseline;
+    const int px = turned ? x0 + down : x0 + along, py = turned ? y0 - along : y0 + down;
+    if (px < 0 || py < 0 || px >= image.w || py >= image.h) continue;
+    uint8_t* out = image.row(py) + size_t(px) * image.channels;
+    for (int c = 0; c < image.channels; c++) out[c] = uint8_t(out[c] * (255 - mask.row(y)[x]) / 255);
   }
   return Json::object();
 }
@@ -271,4 +322,4 @@ static Json op_rounded(const Json& q) {
   return Json::object();
 }
 
-static Register r1("view_textbbox", op_textbbox), r2("view_text", op_text), r3("view_rounded", op_rounded);
+static Register r1("view_textbbox", op_textbbox), r2("view_text", op_text), r3("view_rounded", op_rounded), r4("view_label", op_label);

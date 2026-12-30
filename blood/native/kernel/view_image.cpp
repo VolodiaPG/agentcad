@@ -367,6 +367,37 @@ static Json op_rect(const Json& q) {
   return Json::object();
 }
 
+// {image, segments: [x0, y0, x1, y1, ...], width, gray}: smooth lines with round ends. Each pixel takes the darkest line that
+// touches it, so that places where lines meet look the same as the rest.
+static Json op_strokes(const Json& q) {
+  Image& a = image_of(q);
+  const std::vector<Json>& numbers = q.at("segments").items;
+  const double reach = q.at("width").number() / 2 + 0.5, dark = 1 - q.at("gray").number();
+  for (size_t i = 0; i + 3 < numbers.size(); i += 4) {
+    const double x0 = numbers[i].number(), y0 = numbers[i + 1].number(), dx = numbers[i + 2].number() - x0, dy = numbers[i + 3].number() - y0;
+    const double square = dx * dx + dy * dy;
+    const int top = std::max(0, int(floor(std::min(y0, y0 + dy) - reach))), bottom = std::min(a.h - 1, int(ceil(std::max(y0, y0 + dy) + reach)));
+    const int left = std::max(0, int(floor(std::min(x0, x0 + dx) - reach))), right = std::min(a.w - 1, int(ceil(std::max(x0, x0 + dx) + reach)));
+    for (int y = top; y <= bottom; y++) {
+      int from = left, to = right;
+      if (std::abs(dy) > 1) {  // A row crosses a steep line in a few pixels only.
+        const double wide = reach * std::sqrt(square) / std::abs(dy) + 1, middle = x0 + dx * (y + 0.5 - y0) / dy;
+        from = std::max(from, int(floor(middle - wide)));
+        to = std::min(to, int(ceil(middle + wide)));
+      }
+      for (int x = from; x <= to; x++) {
+        const double px = x + 0.5 - x0, py = y + 0.5 - y0, t = square > 0 ? std::clamp((px * dx + py * dy) / square, 0.0, 1.0) : 0;
+        const double covered = std::clamp(reach - hypot(px - t * dx, py - t * dy), 0.0, 1.0);
+        if (covered <= 0) continue;
+        const uint8_t level = uint8_t(std::lround(255 * (1 - covered * dark)));
+        uint8_t* out = a.row(y) + size_t(x) * a.channels;
+        for (int c = 0; c < a.channels; c++) out[c] = std::min(out[c], level);
+      }
+    }
+  }
+  return Json::object();
+}
+
 // {image, x, y, color}: `ImageDraw.ellipse` of the box (x-3, y-3, x+3, y+3), the only one that agentcad draws.
 static Json op_dot(const Json& q) {
   static const int half[7] = {1, 2, 3, 3, 3, 2, 1};
@@ -439,4 +470,4 @@ static Json op_save(const Json& q) { write_png(image_of(q), q.at("path").string(
 static Register r1("view_new", op_new), r2("view_free", op_free), r3("view_pixel_color", op_pixel), r4("view_paste", op_paste),
     r5("view_resize", op_resize), r6("view_object_mask", op_object_mask), r7("view_threshold", op_threshold), r8("view_chop", op_chop),
     r9("view_count", op_count), r10("view_edge_mask", op_edge_mask), r11("view_line", op_line), r12("view_rect", op_rect),
-    r13("view_dot", op_dot), r14("view_save", op_save);
+    r13("view_dot", op_dot), r14("view_save", op_save), r15("view_strokes", op_strokes);

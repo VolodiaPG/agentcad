@@ -122,6 +122,9 @@ and edits:
   for orientation and feature location
 - **`agentcad parts list REF` / `parts show REF ID`** — inspect named parts and
   isolate one versioned part
+- **`agentcad drawing REF --part ID`** — technical drawing of a part with its dimensions, as
+  numbers for an agent and as PNG, SVG and an A4 PDF that prints in true size. Only the
+  [native program](blood/README.md) has it. Its live viewer makes the same drawings with the Drawing button
 
 ### Specify
 

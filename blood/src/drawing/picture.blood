@@ -1,0 +1,79 @@
+// A page as PNG, for a screen or an agent.
+namespace drawing.picture
+
+/// About 150 dots for each inch: the smallest text is still readable, and the picture isn't larger than models see.
+priv const PIXELS_PER_MM: f64 = 6.0
+
+priv fn arc_points(center: [f64; 2], radius: f64, from: f64, to: f64) -> Vec<[f64; 2]> {
+    // Steps that stay within a tenth of a pixel of the arc.
+    let reach = (radius * PIXELS_PER_MM).max(0.2)
+    let step = 2.0 * (1.0 - 0.1 / reach).max(0.0).acos()
+    let count = std.num.max(((to - from) / step).ceil().to_i64(), 2)
+    [drawing.page.on_circle(center, radius, from + (to - from) * i.to_f64() / count.to_f64()) for i in 0..count + 1]
+}
+
+/// The straight pieces of a line in pixels, as x0, y0, x1, y1. Dashes and gaps take turns along the whole line.
+priv fn pieces(mut out: Vec<f64>, points: [[f64; 2]], dash: [f64], height: f64) {
+    let (at, left): (u64, f64) = (0, if dash.is_empty() { std.f64.INFINITY } else { dash[0] })
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1], points[i])
+        let size = (b[0] - a[0]).hypot(b[1] - a[1])
+        let done: f64 = 0.0
+        while size - done > 1.0e-9 {
+            let step = left.min(size - done)
+            if at % 2 == 0 {
+                for t in [done / size, (done + step) / size] {
+                    out.push((a[0] + (b[0] - a[0]) * t) * PIXELS_PER_MM)
+                    out.push((height - a[1] - (b[1] - a[1]) * t) * PIXELS_PER_MM)
+                }
+            }
+            done += step
+            left -= step
+            if left <= 1.0e-9 {
+                at = (at + 1) % dash.len()
+                left = dash[at]
+            }
+        }
+    }
+}
+
+pub fn write(page: drawing.page.Page, path: str) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (width, height) = ((page.width * PIXELS_PER_MM).round().to_i64(), (page.height * PIXELS_PER_MM).round().to_i64())
+    let canvas = render.canvas.Canvas.new(width, height, [255, 255, 255])?
+    for pen in drawing.ORDER {
+        let look = pen.look()
+        let segments: Vec<f64> = []
+        for mark in page.marks {
+            match mark {
+                .Line { points, pen: own } => if own == pen { pieces(mut segments, points, look.dash, page.height) }
+                .Arc { center, radius, from, to, pen: own } => if own == pen { pieces(mut segments, arc_points(center, radius, from, to), look.dash, page.height) }
+                _ => {}
+            }
+        }
+        canvas.strokes(segments, look.width * PIXELS_PER_MM, look.gray)?
+    }
+    let tips: Vec<f64> = []
+    for mark in page.marks {
+        match mark {
+            .Arrow { tip, along } => {
+                let c = drawing.page.arrow(tip, along)
+                // Lines from the tip to its base fill the arrow.
+                for i in 0..5 {
+                    let t = i.to_f64() / 4.0
+                    pieces(mut tips, [c[0], [c[1][0] + (c[2][0] - c[1][0]) * t, c[1][1] + (c[2][1] - c[1][1]) * t]], [], page.height)
+                }
+            }
+            .Text { at, size, shown, anchor, turned } => {
+                let side = match anchor { .Start => 0.0, .Middle => 0.5, .End => 1.0 }
+                // The font of the pictures is a little wider than Helvetica.
+                let pixels = (size * PIXELS_PER_MM * 0.95).round().to_i64()
+                canvas.label((at[0] * PIXELS_PER_MM, (page.height - at[1]) * PIXELS_PER_MM), shown, pixels, side, turned)?
+            }
+            _ => {}
+        }
+    }
+    canvas.strokes(tips, 1.0, 0.0)?
+    let saved = canvas.save(path)
+    canvas.free()
+    saved
+}

@@ -75,6 +75,9 @@ IDs to retrieve specific surfaces and edges before editing the saved baseline.
 - Use `agentcad render FILE --view top,front,right,iso` when orientation or a
   feature location is unclear. In a project, `agentcad context` reports the
   runtime, build root, current version, and recovery state.
+- Use `agentcad drawing [SOURCE] --part ID` to learn what a part consists of:
+  its size, the positions of its flat faces, and each hole with its center,
+  diameter and depth, all in one answer. Look at the PNG that it returns too.
 - **Hollow / internal cavity questions ("it doesn't look empty"):** Never
   reassure from source-script intent alone, and never modify a valid design just
   to make a preview look hollow. Inspect the exact displayed project/revision's
@@ -562,6 +565,7 @@ sharing choice after restarting.
 | `agentcad inspect STEP [--cavity]` | Bounded topology, orientation, IDs, cavity/hollowness evidence, risk, and validation |
 | `agentcad measure STEP` | Overall dimensions and feature sizes |
 | `agentcad render STEP --view SPEC [--section AXIS[=MM]]` | Render orientation, underside (`bottom,lower_iso`), and B-rep cutaway evidence |
+| `agentcad drawing [SOURCE] [--part ID]` | Dimensions of each part as numbers and as an A4 drawing (PNG, SVG, 1:1 PDF) |
 | `agentcad parts list REF` | List captured parts and stable part identities |
 | `agentcad parts show REF ID` | Isolate one versioned part |
 

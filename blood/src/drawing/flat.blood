@@ -1,0 +1,234 @@
+// A shape seen from one side: its edges as lines, arcs and curves on a plane, in the shape's own size.
+namespace drawing.flat
+
+/// A direction to look from. `u` and `v` are the shape's axis that goes right and up on paper, and its sign.
+pub struct Side {
+    name: str,
+    toward: [f64; 3],
+    right: [f64; 3],
+    u: (u64, f64),
+    v: (u64, f64),
+}
+
+/// The three views of a drawing. Their names mean the same as in `render`.
+pub fn sides() -> [Side; 3] {
+    [
+        Side { name: "front", toward: [0.0, -1.0, 0.0], right: [1.0, 0.0, 0.0], u: (0, 1.0), v: (2, 1.0) },
+        Side { name: "top", toward: [0.0, 0.0, 1.0], right: [1.0, 0.0, 0.0], u: (0, 1.0), v: (1, 1.0) },
+        Side { name: "left", toward: [-1.0, 0.0, 0.0], right: [0.0, -1.0, 0.0], u: (1, -1.0), v: (2, 1.0) },
+    ]
+}
+
+/// The axis that points at the eye.
+pub fn Side.depth(side: Side) -> u64 { 3 - side.u.0 - side.v.0 }
+
+/// Where a point of the shape is on the plane.
+pub fn Side.place(side: Side, p: [f64; 3]) -> [f64; 2] { [p[side.u.0] * side.u.1, p[side.v.0] * side.v.1] }
+
+@derive(Copy)
+pub struct Arc {
+    center: [f64; 2],
+    radius: f64,
+    from: f64,
+    to: f64,
+}
+
+pub struct Strokes {
+    lines: Vec<[[f64; 2]; 2]>,
+    arcs: Vec<Arc>,
+    curves: Vec<Vec<[f64; 2]>>,
+}
+
+pub struct View {
+    sharp: Strokes,
+    smooth: Strokes,
+    hidden: Strokes,
+}
+
+/// Coordinates closer than this are the same.
+priv const SAME: f64 = 1.0e-3
+
+/// Above this number of faces, the edges come from a mesh. The exact way would take minutes.
+priv const EXACT_FACES: i64 = 3000
+
+priv fn numbers(value: json.Json) -> Vec<f64> { [v.num() ?? 0.0 for v in value.items()] }
+
+priv fn bucket(v: f64, size: f64) -> i64 { (v / size).round().to_i64() }
+
+/// Lines without what they draw twice: the pieces of one straight line are joined where they touch or overlap.
+/// A front and a back edge at the same place would otherwise put the dashes of one into the gaps of the other.
+priv fn joined_lines(flat: [f64]) -> Vec<[[f64; 2]; 2]> {
+    // Each has the direction and distance from the origin of its line, and where on it the piece starts and ends.
+    let pieces: Vec<([i64; 2], f64, f64, f64, f64)> = []
+    for i in 0..flat.len() / 4 {
+        let (x0, y0, x1, y1) = (flat[4 * i], flat[4 * i + 1], flat[4 * i + 2], flat[4 * i + 3])
+        let size = (x1 - x0).hypot(y1 - y0)
+        if size < SAME { continue }
+        let angle = (y1 - y0).atan2(x1 - x0)
+        // Both ways along a line are one direction, from -90 degrees, which isn't included, to 90.
+        if angle > std.f64.PI / 2.0 + 1.0e-6 { angle -= std.f64.PI }
+        if angle < -std.f64.PI / 2.0 + 1.0e-6 { angle += std.f64.PI }
+        let off = y0 * angle.cos() - x0 * angle.sin()
+        let (a, b) = (x0 * angle.cos() + y0 * angle.sin(), x1 * angle.cos() + y1 * angle.sin())
+        pieces.push(([bucket(angle, 1.0e-5), bucket(off, SAME)], angle, off, a.min(b), a.max(b)))
+    }
+    pieces.sort_by { a, b => a.0[0].cmp(b.0[0]).then_with { => a.0[1].cmp(b.0[1]) }.then_with { => seq.order(a.3, b.3) } }
+    let whole: Vec<([i64; 2], f64, f64, f64, f64)> = []
+    for piece in pieces {
+        if !whole.is_empty() {
+            let last = whole.len() - 1
+            if whole[last].0 == piece.0 && piece.3 <= whole[last].4 + SAME {
+                whole[last].4 = whole[last].4.max(piece.4)
+                continue
+            }
+        }
+        whole.push(piece)
+    }
+    [line_of(angle, off, a, b) for (_, angle, off, a, b) in whole]
+}
+
+priv fn line_of(angle: f64, off: f64, a: f64, b: f64) -> [[f64; 2]; 2] {
+    let (c, s) = (angle.cos(), angle.sin())
+    [[a * c - off * s, a * s + off * c], [b * c - off * s, b * s + off * c]]
+}
+
+priv const TURN: f64 = 2.0 * std.f64.PI
+
+/// The same for arcs of one circle.
+priv fn joined_arcs(flat: [f64]) -> Vec<Arc> {
+    let pieces: Vec<([i64; 3], Arc)> = []
+    for i in 0..flat.len() / 5 {
+        let part = flat[5 * i..5 * i + 5]
+        let start = part[3] - (part[3] / TURN).floor() * TURN
+        let arc = Arc { center: [part[0], part[1]], radius: part[2], from: start, to: start + (part[4] - part[3]).min(TURN) }
+        pieces.push(([bucket(part[0], SAME), bucket(part[1], SAME), bucket(part[2], SAME)], arc))
+    }
+    pieces.sort_by { a, b =>
+        a.0[0].cmp(b.0[0]).then_with { => a.0[1].cmp(b.0[1]) }.then_with { => a.0[2].cmp(b.0[2]) }.then_with { => seq.order(a.1.from, b.1.from) }
+    }
+    let whole: Vec<([i64; 3], Arc)> = []
+    // Where the arcs of the current circle start in `whole`.
+    let first: u64 = 0
+    for (circle, arc) in pieces {
+        if !whole.is_empty() {
+            let last = whole.len() - 1
+            if whole[last].0 == circle {
+                if arc.from <= whole[last].1.to + 1.0e-4 {
+                    whole[last].1.to = whole[last].1.to.max(arc.to)
+                    continue
+                }
+            } else {
+                close_circle(mut whole, first)
+                first = whole.len()
+            }
+        }
+        whole.push((circle, arc))
+    }
+    close_circle(mut whole, first)
+    [arc for (_, arc) in whole]
+}
+
+/// Joins the last arc of a circle to the first one, if it goes past the angle 0 and reaches that one.
+priv fn close_circle(mut arcs: Vec<([i64; 3], Arc)>, first: u64) {
+    if first >= arcs.len() { return }
+    let last = arcs.len() - 1
+    if last > first && arcs[last].1.to + 1.0e-4 >= arcs[first].1.from + TURN {
+        arcs[last].1.to = arcs[last].1.to.max(arcs[first].1.to + TURN)
+        let _ = seq.remove(mut arcs, first)
+        last -= 1
+    }
+    if arcs[last].1.to - arcs[last].1.from > TURN { arcs[last].1.to = arcs[last].1.from + TURN }
+}
+
+priv fn strokes(answer: json.Json) -> Strokes {
+    let lines = numbers(answer.at("lines"))
+    let curves: Vec<Vec<[f64; 2]>> = []
+    let seen: Set<str> = Set.new()
+    for item in answer.at("curves").items() {
+        let flat = numbers(item)
+        let points: Vec<[f64; 2]> = [[flat[2 * i], flat[2 * i + 1]] for i in 0..flat.len() / 2]
+        if points.len() < 2 { continue }
+        // A circle that is seen from its edge is a line.
+        if straight(points) is .Some(line) {
+            seq.append(mut lines, line)
+            continue
+        }
+        if points[0][0] > points[points.len() - 1][0] { points = seq.reversed(points) }
+        let key = ""
+        for p in [points[0], points[points.len() / 2], points[points.len() - 1]] { key.push("${bucket(p[0], SAME)},${bucket(p[1], SAME)};") }
+        if seen.insert(key) { curves.push(points) }
+    }
+    Strokes { lines: joined_lines(lines), arcs: joined_arcs(numbers(answer.at("arcs"))), curves }
+}
+
+/// The two ends of what the points cover, if they all lie on a line.
+priv fn straight(points: [[f64; 2]]) -> Option<Vec<f64>> {
+    let far = points[0]
+    for p in points { if (p[0] - points[0][0]).hypot(p[1] - points[0][1]) > (far[0] - points[0][0]).hypot(far[1] - points[0][1]) { far = p } }
+    let size = (far[0] - points[0][0]).hypot(far[1] - points[0][1])
+    if size < SAME { return .None }
+    let (x, y) = ((far[0] - points[0][0]) / size, (far[1] - points[0][1]) / size)
+    let (low, high): (f64, f64) = (0.0, size)
+    for p in points {
+        let (dx, dy) = (p[0] - points[0][0], p[1] - points[0][1])
+        if (dy * x - dx * y).abs() > SAME { return .None }
+        low = low.min(dx * x + dy * y)
+        high = high.max(dx * x + dy * y)
+    }
+    .Some([points[0][0] + low * x, points[0][1] + low * y, points[0][0] + high * x, points[0][1] + high * y])
+}
+
+/// The edges of `shape`. `size` is its longest side, which decides how fine the curves are.
+pub fn look(shape: i64, toward: [f64; 3], right: [f64; 3], size: f64) -> Result<View, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let faces = render.ask("geom_face_count", [("shape", .Int(shape))])?.int_at("faces") ?? 0
+    let request = json.obj([
+        ("shape", .Int(shape)),
+        ("toward", json.arr(toward)),
+        ("right", json.arr(right)),
+        ("deflection", .Float((size / 10000.0).min(0.02))),
+        ("exact", .Bool(faces <= EXACT_FACES)),
+    ])
+    let answer = match kernel.call("drawing_view", request) {
+        .Ok(found) => found
+        .Err(why) => {
+            if faces > EXACT_FACES { return .Err(why) }
+            // The exact way fails on a few surfaces. The mesh doesn't depend on them.
+            request.set("exact", .Bool(false))
+            kernel.call("drawing_view", request)?
+        }
+    }
+    .Ok(View { sharp: strokes(answer.at("sharp")), smooth: strokes(answer.at("smooth")), hidden: strokes(answer.at("hidden")) })
+}
+
+/// Whether nothing of the shape is visible.
+pub fn View.is_empty(view: View) -> bool { view.sharp.lines.is_empty() && view.sharp.arcs.is_empty() && view.sharp.curves.is_empty() }
+
+/// Left, bottom, right and top of the visible edges, which are also those of the whole view.
+pub fn View.bounds(view: View) -> [f64; 4] {
+    let box = [std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY]
+    for line in view.sharp.lines { for p in line { cover(mut box, p) } }
+    for curve in view.sharp.curves { for p in curve { cover(mut box, p) } }
+    for arc in view.sharp.arcs {
+        cover(mut box, [arc.center[0] - arc.radius, arc.center[1] - arc.radius])
+        cover(mut box, [arc.center[0] + arc.radius, arc.center[1] + arc.radius])
+    }
+    box
+}
+
+priv fn cover(mut box: [f64; 4], p: [f64; 2]) { box = [box[0].min(p[0]), box[1].min(p[1]), box[2].max(p[0]), box[3].max(p[1])] }
+
+/// A point at a scale, with the plane's origin at `at`.
+pub fn moved(p: [f64; 2], scale: f64, at: [f64; 2]) -> [f64; 2] { [at[0] + p[0] * scale, at[1] + p[1] * scale] }
+
+priv fn put(mut marks: Vec<drawing.page.Mark>, strokes: Strokes, pen: drawing.page.Pen, scale: f64, at: [f64; 2]) {
+    for line in strokes.lines { marks.push(.Line { points: [moved(line[0], scale, at), moved(line[1], scale, at)], pen }) }
+    for curve in strokes.curves { marks.push(.Line { points: [moved(p, scale, at) for p in curve], pen }) }
+    for arc in strokes.arcs { marks.push(.Arc { center: moved(arc.center, scale, at), radius: arc.radius * scale, from: arc.from, to: arc.to, pen }) }
+}
+
+/// Draws the view with its own origin at `at`.
+pub fn View.draw(view: View, mut marks: Vec<drawing.page.Mark>, scale: f64, at: [f64; 2], with_hidden: bool) {
+    if with_hidden { put(mut marks, view.hidden, .Hidden, scale, at) }
+    put(mut marks, view.smooth, .Smooth, scale, at)
+    put(mut marks, view.sharp, .Edge, scale, at)
+}

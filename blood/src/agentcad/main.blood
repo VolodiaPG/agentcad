@@ -46,6 +46,7 @@ priv fn run_command(name: str, mut ctx: project.Ctx, args: cmdline.Args) needs {
         "daemon stop" => cmd_daemon.run(mut ctx, "stop")?
         "diff" => cmd_diff.run(mut ctx, args)?
         "docs" => cmd_docs.run(mut ctx, args)?
+        "drawing" => cmd_drawing.run(mut ctx, args)?
         "export" => cmd_export.run(mut ctx, args)?
         "feedback" => cmd_feedback.run(mut ctx, args)?
         "import" => cmd_import.run(mut ctx, args)?

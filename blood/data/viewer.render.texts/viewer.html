@@ -323,6 +323,28 @@
   #viewer-tools #comment-toggle-btn.active { background: #1b75bb; border-color: #1b75bb; color: #fff; }
   #viewer-tools #section-btn[aria-pressed="true"] { background: #d97706; border-color: #b45309; color: #fff; }
   #comment-toggle-btn[disabled] { opacity: .5; cursor: not-allowed; }
+  #drawing-dialog {
+    width: min(1180px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px); padding: 0;
+    border: 1px solid #d9dee7; border-radius: 8px; color: #27313f; font: 12px monospace;
+    box-shadow: 0 12px 40px rgba(0,0,0,.28);
+  }
+  #drawing-dialog[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); }
+  #drawing-dialog::backdrop { background: rgba(23,43,61,.45); }
+  #drawing-dialog .head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid #e3e6eb; }
+  #drawing-dialog h2 { margin: 0 auto 0 0; font-size: 14px; }
+  #drawing-dialog :is(button, select, .links a) {
+    height: 30px; box-sizing: border-box; padding: 0 10px; border: 1px solid rgba(0,0,0,.18); border-radius: 5px;
+    background: #fff; color: inherit; font: inherit; line-height: 28px; text-decoration: none; cursor: pointer;
+  }
+  #drawing-dialog :is(button, .links a):hover { background: #f2f5f8; }
+  #drawing-dialog .links { display: flex; gap: 8px; }
+  #drawing-dialog .links a.primary { background: #1b75bb; border-color: #1b75bb; color: #fff; }
+  #drawing-dialog .links a[hidden] { display: none; }
+  #drawing-status { margin: 0; padding: 9px 14px; line-height: 1.5; background: #f8fafc; color: #475467; }
+  #drawing-status.error { background: #fef3f2; color: #b42318; }
+  #drawing-sheet { overflow: auto; }
+  #drawing-sheet img { display: block; width: 100%; min-width: 860px; }
+  #drawing-dialog.busy #drawing-sheet { opacity: .35; }
   #section-controls {
     display: none; flex-direction: column; gap: 8px;
     width: 292px; max-width: calc(var(--viewer-width, 100vw) - 32px); box-sizing: border-box;
@@ -797,8 +819,23 @@
   <button id="pan-btn" aria-pressed="false" title="Toggle drag to pan (or hold Shift while dragging)">Pan</button>
   <button id="fit-view-btn" title="Center and fit the visible model">Fit view</button>
   <button id="section-btn" aria-pressed="false" aria-expanded="false" aria-controls="section-controls" title="Toggle interactive Section/Cutaway plane (X/Y/Z)">Section</button>
+  <button id="drawing-btn" aria-haspopup="dialog" title="Make a technical drawing of a part, with a PDF that prints in true size" hidden>Drawing</button>
   <button id="comment-toggle-btn" aria-expanded="false" aria-controls="comments-panel" title="Open comments, then choose + New comment (or press C)">Comments</button>
 </div>
+<dialog id="drawing-dialog" aria-labelledby="drawing-heading">
+  <div class="head">
+    <h2 id="drawing-heading">Technical drawing</h2>
+    <select id="drawing-part" aria-label="Part to draw"></select>
+    <span class="links">
+      <a id="drawing-pdf" class="primary" target="_blank" rel="noopener" title="A4 pages in true size. Print them at 100 %.">PDF 1:1 (A4)</a>
+      <a id="drawing-svg" download>SVG</a>
+      <a id="drawing-png" download>PNG</a>
+    </span>
+    <button id="close-drawing-btn" type="button">Close</button>
+  </div>
+  <p id="drawing-status" role="status"></p>
+  <div id="drawing-sheet"><img id="drawing-image" alt="" hidden></div>
+</dialog>
 <div id="viewer-banners">
   <div id="agent-handoff-banner" role="status" aria-live="polite">
     <div class="body">
@@ -1084,20 +1121,20 @@ window.addEventListener('message', event => {
   }
   if (!viewerReady) return;
   if (event.data?.type === 'agentcad:capture') {
-    const commentBusy = reviewBusy();
-    tellProject('agentcad:state', {state:captureLiveState(), busy:exportBtn.disabled || commentBusy,
-      busyReason: commentBusy ? 'Finish or save your comment to show the latest build' : 'Waiting for GIF export'});
+    const work = openWork();
+    tellProject('agentcad:state', {state:captureLiveState(), busy:exportBtn.disabled || Boolean(work),
+      busyReason: work ? `${work} to show the latest build` : 'Waiting for GIF export'});
   } else if (event.data?.type === 'agentcad:restore') {
     const fallback = restoreLiveState(event.data.state, { handoff: Boolean(event.data.handoff) });
     renderFrame();
     tellProject('agentcad:restored', {fallback});
   } else if (event.data?.type === 'agentcad:configure') {
-    const commentBusy = reviewBusy();
-    if (exportBtn.disabled || commentBusy) {
+    const work = openWork();
+    if (exportBtn.disabled || work) {
       tellProject('agentcad:configured', {
         applied: false,
         busy: true,
-        busyReason: commentBusy ? 'Finish or save your comment to apply viewer update' : 'Waiting for GIF export',
+        busyReason: work ? `${work} to apply viewer update` : 'Waiting for GIF export',
       });
       return;
     }
@@ -1835,11 +1872,17 @@ function reviewBusy() {
     || [...document.querySelectorAll('.comment-reply-text')].some(el => el.value.trim());
 }
 
+// What the person is in the middle of. The page keeps this build until then.
+function openWork() {
+  if (reviewBusy()) return 'Finish or save your comment';
+  return document.getElementById('drawing-dialog').open ? 'Close the drawing' : '';
+}
+
 function setCommentStatus(message) {
   document.getElementById('comment-status').textContent = message || '';
 }
 
-async function reviewFetch(path, options={}) {
+async function reviewFetch(path, options={}, base=reviewBase) {
   const headers = { ...(options.headers || {}), 'X-AgentCAD-Review-Token': reviewToken };
   if (options.body) headers['Content-Type'] = 'application/json';
   const writing = options.method === 'POST';
@@ -1847,7 +1890,7 @@ async function reviewFetch(path, options={}) {
   try {
     let response;
     try {
-      response = await fetch(reviewBase + path, { ...options, headers });
+      response = await fetch(base + path, { ...options, headers });
     } catch (_) {
       throw new Error('Cannot reach local review service. Restart it with `agentcad viewer open` and retry.');
     }
@@ -1875,6 +1918,97 @@ function sourceForRole(role) {
     source: entry.source ?? VIEWER_CONTEXT.source ?? null,
     label: entry.label ?? VIEWER_CONTEXT.label ?? null,
   };
+}
+
+// ---- Technical drawings ------------------------------------------------
+// The live service makes a drawing when somebody asks for it. The files stay
+// in the folder of the version, where `agentcad drawing` puts them too.
+function drawingVersion(role) {
+  return reviewEnabled ? sourceForRole(role).version : null;
+}
+
+function openDrawing(role, partId) {
+  const parts = role === PARTS_MODEL ? PARTS : PREVIOUS_PARTS;
+  const select = document.getElementById('drawing-part');
+  select.replaceChildren(...parts.map(p => new Option(partLabel(p), p.id)));
+  if (parts.length !== 1) select.add(new Option('Whole model', ''));
+  select.value = parts.some(p => p.id === partId) ? partId : (parts[0]?.id ?? '');
+  select.onchange = () => makeDrawing(role);
+  document.getElementById('drawing-heading').textContent = `Technical drawing · v${drawingVersion(role)}`;
+  document.getElementById('drawing-dialog').showModal();
+  makeDrawing(role);
+}
+
+function drawingNote({ drawing, warnings }) {
+  const scale = drawing.sheet.scale;
+  const pages = drawing.pdf_pages;
+  if (!pages.length) return warnings.join(' ');
+  const pdf = pages.length === 1
+    ? 'The PDF shows it in true size on one A4 page.'
+    : `The PDF has ${pages.length} A4 pages: all views at ${pages[0].scale} first, then each view in true size.`;
+  return [`This sheet is at ${scale}.`, pdf, 'Print it at 100 %, without “fit to page”.', ...warnings].join(' ');
+}
+
+let drawingRequests = 0;
+
+async function makeDrawing(role) {
+  const request = ++drawingRequests;
+  const dialog = document.getElementById('drawing-dialog');
+  const select = document.getElementById('drawing-part');
+  const status = document.getElementById('drawing-status');
+  const image = document.getElementById('drawing-image');
+  const links = ['pdf', 'svg', 'png'].map(format => [format, document.getElementById(`drawing-${format}`)]);
+  for (const [, link] of links) link.hidden = true;
+  status.classList.remove('error');
+  status.textContent = 'Drawing…';
+  dialog.classList.add('busy');
+  try {
+    const made = await reviewFetch('', {
+      method: 'POST',
+      body: JSON.stringify({ version: drawingVersion(role), part: select.value || null }),
+    }, `/projects/${reviewToken}/drawing`);
+    // The person chose another part in the meantime.
+    if (request !== drawingRequests) return;
+    // A drawing keeps its address, so the number makes the browser read it again.
+    image.src = `${made.links.svg}?at=${Date.now()}`;
+    image.alt = `Technical drawing of ${made.drawing.name} with its dimensions`;
+    image.hidden = false;
+    for (const [format, link] of links) {
+      link.hidden = !made.links[format];
+      if (made.links[format]) link.href = made.links[format];
+    }
+    status.textContent = drawingNote(made);
+  } catch (error) {
+    if (request !== drawingRequests) return;
+    image.hidden = true;
+    status.classList.add('error');
+    status.textContent = error.message;
+  }
+  dialog.classList.remove('busy');
+}
+
+function setupDrawings() {
+  const button = document.getElementById('drawing-btn');
+  const dialog = document.getElementById('drawing-dialog');
+  // The model that the person looks at, or the other one if that is no version of the project.
+  const shown = () => {
+    const role = ['parts', 'agent-view'].includes(currentMode) ? PARTS_MODEL : currentModelRole();
+    return [role, role === 'a' ? 'b' : 'a'].find(drawingVersion);
+  };
+  button.hidden = !['a', 'b'].some(drawingVersion);
+  for (const [id, row] of drawingVersion(PARTS_MODEL) ? partRows : []) {
+    const draw = document.createElement('button');
+    draw.type = 'button';
+    draw.textContent = 'Draw';
+    draw.title = `Make a technical drawing of ${id}`;
+    draw.addEventListener('click', () => openDrawing(PARTS_MODEL, id));
+    row.querySelector('.row-actions').appendChild(draw);
+  }
+  button.addEventListener('click', () => openDrawing(shown(), [...partState.isolated][0] || partState.selected));
+  document.getElementById('close-drawing-btn').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  // The keys of the viewer don't work behind the dialog.
+  window.addEventListener('keydown', event => { if (dialog.open) event.stopImmediatePropagation(); }, true);
 }
 
 function sameModelIdentity(source, comment) {
@@ -5086,6 +5220,7 @@ animate();
 // Start in the default mode
 setMode(DEFAULT_MODE);
 setupReviewComments();
+setupDrawings();
 </script>
 </body>
 </html>

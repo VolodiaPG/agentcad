@@ -3,7 +3,7 @@
  "usage": "Usage: agentcad [OPTIONS] COMMAND [ARGS]...",
  "hidden": false,
  "params": [],
- "help": "Usage: agentcad [OPTIONS] COMMAND [ARGS]...\n\n  agentcad \u2014 CLI CAD tool for AI agents. Command results are JSON.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  account       Create or connect an account through your browser; local...\n  changes       WIP: inspect or recover saved attempts; requires...\n  check-spec    Check a STEP/BREP file against a JSON feature spec.\n  cloud         Use hosted CAD projects with a connected CLI or an API key.\n  context       Show the current project context.\n  diff          Compare two versions or CAD files.\n  docs          Show agentcad documentation.\n  export        Export a STEP file to mesh formats (STL, GLB, OBJ).\n  feedback      Record friction, workarounds, or positive observations...\n  import        Import a CAD file as a versioned baseline.\n  init          Initialize a new agentcad project.\n  inspect       Inspect any file.\n  instructions  Manage project instruction snippets for future agents.\n  measure       Measure dimensions and feature sizes in a STEP/BREP file.\n  parts         List and inspect parts captured for version snapshots.\n  promote       WIP: accept a retained REVISION; requires...\n  recover       Validate and register an interrupted VERSION_DIR without...\n  render        Render PNG views of an existing STEP file.\n  review        Read and participate in shared spatial comment threads.\n  run           Execute the project's CAD script and produce a versioned...\n  skill         Manage the agentcad agent skill.\n  subscribe     Sign EMAIL up for agentcad updates (double opt-in).\n  view          Open a GLB, STEP, or retained revision in the canonical...\n  viewer        Open, configure, inspect, or stop the local project viewer.",
+ "help": "Usage: agentcad [OPTIONS] COMMAND [ARGS]...\n\n  agentcad \u2014 CLI CAD tool for AI agents. Command results are JSON.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  account       Create or connect an account through your browser; local...\n  changes       WIP: inspect or recover saved attempts; requires...\n  check-spec    Check a STEP/BREP file against a JSON feature spec.\n  cloud         Use hosted CAD projects with a connected CLI or an API key.\n  context       Show the current project context.\n  diff          Compare two versions or CAD files.\n  docs          Show agentcad documentation.\n  drawing       Draw each part on A4 paper: front, top and left view with...\n  export        Export a STEP file to mesh formats (STL, GLB, OBJ).\n  feedback      Record friction, workarounds, or positive observations...\n  import        Import a CAD file as a versioned baseline.\n  init          Initialize a new agentcad project.\n  inspect       Inspect any file.\n  instructions  Manage project instruction snippets for future agents.\n  measure       Measure dimensions and feature sizes in a STEP/BREP file.\n  parts         List and inspect parts captured for version snapshots.\n  promote       WIP: accept a retained REVISION; requires...\n  recover       Validate and register an interrupted VERSION_DIR without...\n  render        Render PNG views of an existing STEP file.\n  review        Read and participate in shared spatial comment threads.\n  run           Execute the project's CAD script and produce a versioned...\n  skill         Manage the agentcad agent skill.\n  subscribe     Sign EMAIL up for agentcad updates (double opt-in).\n  view          Open a GLB, STEP, or retained revision in the canonical...\n  viewer        Open, configure, inspect, or stop the local project viewer.",
  "callback": true,
  "invoke_without_command": false,
  "commands": [
@@ -2440,6 +2440,77 @@
     }
    ],
    "help": "Usage: agentcad docs [OPTIONS] [SECTION]\n\n  Show agentcad documentation.\n\nOptions:\n  --runtime [build123d]  The CAD library that the docs are about. build123d is\n                         the only one, so you can omit this.\n  --build-dir PATH       Artifact/history root. Relative to the project root;\n                         overrides agentcad.toml build_dir, then defaults to\n                         the project root. See docs artifacts.\n  --help                 Show this message and exit.",
+   "callback": true
+  },
+  {
+   "name": "drawing",
+   "usage": "Usage: agentcad drawing [OPTIONS] [SOURCE]",
+   "hidden": false,
+   "params": [
+    {
+     "name": "source",
+     "option": false,
+     "type": "text",
+     "required": false,
+     "nargs": 1,
+     "multiple": false,
+     "default": "current"
+    },
+    {
+     "name": "part_ids",
+     "option": true,
+     "type": "text",
+     "required": false,
+     "nargs": 1,
+     "multiple": true,
+     "default": null,
+     "opts": [
+      "--part"
+     ],
+     "off": [],
+     "flag": false,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null,
+     "metavar": "ID"
+    },
+    {
+     "name": "whole",
+     "option": true,
+     "type": "bool",
+     "required": false,
+     "nargs": 1,
+     "multiple": false,
+     "default": false,
+     "opts": [
+      "--whole"
+     ],
+     "off": [],
+     "flag": true,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null
+    },
+    {
+     "name": "build_dir",
+     "option": true,
+     "type": "text",
+     "required": false,
+     "nargs": 1,
+     "multiple": false,
+     "default": null,
+     "opts": [
+      "--build-dir"
+     ],
+     "off": [],
+     "flag": false,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null,
+     "metavar": "PATH"
+    }
+   ],
+   "help": "Usage: agentcad drawing [OPTIONS] [SOURCE]\n\n  Draw each part on A4 paper: front, top and left view with dimensions.\n\n  SOURCE is a version (current, latest, 3, v3, a label, or a version\n  directory) or a STEP file. It is the current version if you omit it.\n\n  Each part gets a PDF for a printer, an SVG and a PNG in the drawings/ folder\n  of the version. The views in the PDF are in true size (1:1). Print it at 100\n  %, without \"fit to page\". If a part is larger than the paper, the first page\n  shows all views at a smaller scale, and the next pages show each view in\n  true size, on several sheets that you put together.\n\n  The answer also has the dimensions as numbers in the coordinates of the\n  model: size, flat faces, holes with their centers and depths, round bodies\n  and rounded edges. See `agentcad docs drawing`.\n\nOptions:\n  --part ID         Draw only this part. Repeat for more parts. `agentcad\n                    parts list REF` shows the ids.\n  --whole           Draw the whole model as one part.\n  --build-dir PATH  Artifact/history root. Relative to the project root;\n                    overrides agentcad.toml build_dir, then defaults to the\n                    project root. See docs artifacts.\n  --help            Show this message and exit.",
    "callback": true
   },
   {
