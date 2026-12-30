@@ -135,6 +135,7 @@ def main():
             loose(project, agentcad, drawn)
             viewer(run["project_viewer"]["url"], project)
             mcp(project, env)
+            production(project, agentcad, drawn)
         finally:
             making.wait()
             agentcad("viewer", "stop"); agentcad("daemon", "stop")
@@ -149,29 +150,35 @@ def facts(project, agentcad, drawn):
     check("parts", (bracket["part_id"], bracket["name"], pin["part_id"]), ("bracket", "Winkel (Größe 1)", "pin"))
     check("size", bracket["size_mm"], {"x": 80.0, "y": 50.0, "z": 42.0})
     check("flat faces", bracket["flat_faces_mm"], {"x": [0.0, 4.0, 12.0, 80.0], "y": [0.0, 50.0], "z": [0.0, 7.5, 12.0, 42.0]})
+    centers = [{"x": x, "y": y} for y in (10.0, 40.0) for x in (24.0, 70.0)]
     check("counterbored holes", bracket["holes"][0], {
-        "view": "top", "axis": "z", "count": 4, "centers_mm": [{"x": x, "y": y} for y in (10.0, 40.0) for x in (24.0, 70.0)],
+        "name": "H1", "view": "top", "axis": "z", "count": 4, "centers_mm": centers, "centers_from_datum_mm": centers,
         "steps": [{"diameter_mm": 4.5, "through": True, "depth_mm": 7.5, "z_mm": [0.0, 7.5]}, {"diameter_mm": 9.0, "through": False, "opens_toward": "+z", "depth_mm": 4.5, "z_mm": [7.5, 12.0]}]})
-    check("blind hole", bracket["holes"][1], {"view": "left", "axis": "x", "count": 1, "centers_mm": [{"y": 25.0, "z": 30.0}],
+    check("blind hole", bracket["holes"][1], {"name": "H2", "view": "left", "axis": "x", "count": 1, "centers_mm": [{"y": 25.0, "z": 30.0}], "centers_from_datum_mm": [{"y": 25.0, "z": 30.0}],
                                               "steps": [{"diameter_mm": 8.0, "through": False, "opens_toward": "+x", "depth_mm": 8.0, "x_mm": [4.0, 12.0]}]})
-    check("rounded edges", bracket["rounded_edges"], [{"view": "top", "axis": "z", "radius_mm": 6.0, "inside_corner": False, "count": 2}])
+    check("rounded edges", bracket["rounded_edges"], [{"name": "E1", "view": "top", "axis": "z", "radius_mm": 6.0, "inside_corner": False, "count": 2}])
     check("pin", (pin["datum_mm"], pin["round_bodies"]), ({"x": 37.0, "y": 17.0, "z": -5.0}, [
-        {"view": "top", "axis": "z", "count": 1, "centers_mm": [{"x": 45.0, "y": 25.0}], "steps": [{"diameter_mm": 16.0, "length_mm": 25.0, "z_mm": [-5.0, 20.0]}]}]))
-    check("files", sorted(p.name for p in (project / "v1_first/drawings").iterdir()), sorted(f"{n}.{e}" for n in ("bracket", "pin") for e in ("pdf", "png", "svg")))
+        {"name": "B1", "view": "top", "axis": "z", "count": 1, "centers_mm": [{"x": 45.0, "y": 25.0}], "centers_from_datum_mm": [{"x": 8.0, "y": 8.0}], "steps": [{"diameter_mm": 16.0, "length_mm": 25.0, "z_mm": [-5.0, 20.0]}]}]))
+    check("files", sorted(p.name for p in (project / "v1_first/drawings").iterdir()), sorted(f"{n}.{e}" for n in ("bracket", "pin") for e in ("json", "pdf", "png", "svg")))
+    saved = json.loads((project / pin["outputs"]["json"]).read_text())
+    check("saved data", ({k: v for k, v in saved.items() if k in pin and k != "outputs"}, saved["outputs"], [saved[k] for k in ("model", "units")], "tolerances" in saved["how_to_read"]),
+          ({k: v for k, v in pin.items() if k != "outputs"}, {e: f"pin.{e}" for e in ("pdf", "svg", "png", "json")}, ["demo, v1 first", "mm"], True))
     svg = (project / bracket["outputs"]["svg"]).read_text()
-    check("sheet", (svg.count("4× Ø4.5 through"), svg.count("Ø9 × 4.5 deep"), svg.count("Winkel (Größe 1)") > 0), (1, 1, True))
-    # The pin is on a sheet at 2:1, and on paper it has its true size.
+    check("sheet", (svg.count("H1: 4× Ø4.5 through"), svg.count("Ø9 × 4.5 deep"), svg.count("Winkel (Größe 1)") > 0), (1, 1, True))
+    # The pin is on a sheet at 5:1, and on paper it has its true size.
     for part, sides in ((bracket, {80.0, 50.0, 42.0}), (pin, {16.0, 25.0})):
         pdf = Pdf(project / part["outputs"]["pdf"])
         page = pdf.pages[0]
         check(f"{part['part_id']} on paper", (len(pdf.pages), page["size"], sides - pdf.lengths(page["lines"], page["scale"] / POINTS_PER_MM)), (1, (297.0, 210.0), set()))
     check("the printer keeps the size", b"/PrintScaling /None" in pdf.data)
-    check("scale of the sheet", pin["sheet"]["scale"], "2:1")
+    check("scale of the sheet", pin["sheet"]["scale"], "5:1")
     for source in ("current", "latest", "1", "v1", "first", "v1_first", "v1_first/output.step"):
         check(f"source {source}", [d["part_id"] for d in drawn(source, "--part", "pin")["drawings"]], ["pin"])
     whole = drawn("--whole")["drawings"][0]
     check("whole", (whole["part_id"], whole["name"], whole["size_mm"]["z"]), ("whole", "demo", 47.0))
-    check("whole has the holes and bodies of its parts", (whole["holes"], whole["round_bodies"]), (bracket["holes"], pin["round_bodies"]))
+    own = lambda rows: [{k: v for k, v in row.items() if k not in ("part_id", "centers_from_datum_mm")} for row in rows]
+    check("whole has the holes and bodies of its parts", (own(whole["holes"]), own(whole["round_bodies"])), (own(bracket["holes"]), own(pin["round_bodies"])))
+    check("whole says whose they are", ([row["part_id"] for row in whole["holes"] + whole["round_bodies"]], [part["part_id"] for part in whole["parts"]]), (["bracket", "bracket", "pin"], ["bracket", "pin"]))
     # A sleeve in the hole of a plate has the same axis, but its hole isn't a step of the other one.
     sleeve = drawn("sleeve.step", "--whole")["drawings"][0]
     check("one part in the hole of another", [(h["steps"][0]["diameter_mm"], h["steps"][0]["through"], h["steps"][0].get("opens_toward"), len(h["steps"])) for h in sleeve["holes"]],
@@ -183,6 +190,77 @@ def facts(project, agentcad, drawn):
     check("ids to choose from", agentcad("drawing", "--part", "nope")[1]["available_ids"], ["bracket", "pin"])
     (project / "broken.step").write_text("ISO-10303-21;\nHEADER;\n")
     check("broken file", (lambda s, a: (s, a["status"]))(*agentcad("drawing", "broken.step")), (1, "malformed"))
+
+
+def production(project, agentcad, drawn):
+    """What agentcad.toml says about making the parts, and how the parts fit."""
+    config = project / "agentcad.toml"
+    none = {"material": None, "process": None, "tolerance_mm": None, "hole_tolerance_mm": None, "process_settings": None, "notes": None}
+    check("nothing stated", (drawn("--part", "pin")["drawings"][0]["production"], agentcad("context")[1]["production"]), (None, None))
+    # The sleeve of 20 mm is in a hole of 20 mm.
+    rows = [drawn("sleeve.step", "--part", part)["drawings"][0]["fits"] for part in ("solid_1", "solid_2")]
+    fit = {"hole": {"part_id": "solid_1", "name": "H1", "diameter_mm": 20.0}, "body": {"part_id": "solid_2", "name": "B1", "diameter_mm": 20.0}, "count": 1, "shared_length_mm": 14.0,
+           "play_on_diameter_mm": {"in_model": 0.0, "least": None, "most": None}, "goes_in": None}
+    check("fit, from both parts", rows, [[fit], [fit]])
+    config.write_text('''[production]
+material = "PLA"
+process = "3D printing"
+tolerance_mm = 0.2
+hole_tolerance_mm = [0, 0.3]
+process_settings = { layer_height_mm = 0.2 }
+[production.parts.pin]
+material = "Stahl (1.4301)"
+tolerance_mm = [-0.05, 0]
+notes = "Bought."
+''')
+    common = {**none, "material": "PLA", "process": "3D printing", "tolerance_mm": {"lowest": -0.2, "highest": 0.2}, "hole_tolerance_mm": {"lowest": 0.0, "highest": 0.3}, "process_settings": {"layer_height_mm": 0.2}}
+    steel = {**common, "material": "Stahl (1.4301)", "tolerance_mm": {"lowest": -0.05, "highest": 0.0}, "notes": "Bought."}
+    bracket, pin = drawn()["drawings"]
+    check("made of", (bracket["production"], pin["production"]), (common, steel))
+    check("context", agentcad("context")[1]["production"], {"every_part": common, "parts": {"pin": steel}})
+    svg = (project / pin["outputs"]["svg"]).read_text()
+    check("on the sheet", [svg.count(words) for words in ("Stahl (1.4301)", "3D printing", "-0.05 / 0, holes 0 / +0.3", "Bought.")], [1] * 4)
+    whole = drawn("--whole")["drawings"][0]
+    check("whole: what the parts have in common", (whole["production"], [part["production"] for part in whole["parts"]]), ({**common, "material": None, "tolerance_mm": None}, [common, steel]))
+    check("a STEP file from elsewhere", drawn("plate.step")["drawings"][0]["production"], None)
+    # What is true of a 3D printer is not true of a lathe.
+    stated = config.read_text()
+    config.write_text(stated.replace('notes = "Bought."', 'process = "turning"'))
+    turned = {**none, "material": "Stahl (1.4301)", "process": "turning", "tolerance_mm": {"lowest": -0.05, "highest": 0.0}}
+    check("another process", agentcad("context")[1]["production"], {"every_part": common, "parts": {"pin": turned}})
+    config.write_text(stated)
+    # A hole of 20 mm that is 0 to 0.3 larger, and a shaft of 19.8 mm that is up to 0.05 smaller.
+    (project / "fit.py").write_text("""
+from build123d import *
+show_object(Box(60, 40, 14, align=(Align.CENTER, Align.CENTER, Align.MIN)) - Cylinder(10, 99), id="plate")
+show_object(Pos(0, 0, 4) * Cylinder(9.9, 30, align=(Align.CENTER, Align.CENTER, Align.MIN)), id="pin")
+""")
+    agentcad("run", "fit.py", "--label", "fit")
+    fits = drawn("--part", "pin")["drawings"][0]
+    check("fit with tolerances", ([(f["shared_length_mm"], f["play_on_diameter_mm"], f["goes_in"]) for f in fits["fits"]], fits["nearest_part"]),
+          ([(10.0, {"in_model": 0.2, "least": 0.2, "most": 0.55}, "always")], {"part_id": "plate", "surface_distance_mm": 0.1}))
+    svg = (project / fits["outputs"]["svg"]).read_text()
+    check("fit on the sheet", svg.count("sits in plate, play 0.2"), 1)
+    # Holes that come out smaller than the shaft, some or all of them. Both parts have the same warning, and the answer has it once.
+    for low, high, goes_in, how, play in ((-0.3, 0, "sometimes", "can be", "-0.3 to 0.4"), (-1, -0.5, "never", "is", "-1 to -0.1")):
+        config.write_text(f"[production]\ntolerance_mm = 0.2\nhole_tolerance_mm = [{low}, {high}]\n")
+        answer = drawn()
+        check(f"goes in {goes_in}", ([d["fits"][0]["goes_in"] for d in answer["drawings"]], answer["warnings"]),
+              ([goes_in] * 2, [f"Part 'pin' (B1) {how} too large for the hole H1 of part 'plate': with their tolerances, the play is {play} mm on the diameter."]))
+    config.write_text(f"[production]\nnotes = '{'Many words. ' * 30}'\n")
+    check("a note that is too long", ["has no room for all of this: notes." in w for w in drawn("--part", "pin")["warnings"]], [True])
+    config.write_text("[production]\nmaterial = 'PLA'\n[production.parts.axle]\nmaterial = 'PETG'\n")
+    check("facts for an unknown part", drawn("--part", "pin")["warnings"], ["agentcad.toml has [production.parts.axle], but this version has no part 'axle'. Its parts are plate, pin."])
+    for words, why in (("tolerence_mm = 1", "[production] has the unknown key 'tolerence_mm'"), ("tolerance_mm = -1", "tolerance_mm in [production] must be"), ("tolerance_mm = [1]", "tolerance_mm in [production] must be"),
+                       ("hole_tolerance_mm = 'H7'", "hole_tolerance_mm in [production] must be"), ("material = 7", "material in [production] must be text"),
+                       ("process_settings = 1", "process_settings in [production] must be a table"), ("parts = 1", "[production.parts] must have"),
+                       ("[production.parts]\npin = 1", "[production.parts.pin] must be a table"), ("material", "")):
+        config.write_text(f"[production]\n{words}\n")
+        status, answer = agentcad("drawing")
+        told = agentcad("context")[1] if words != "material" else {"production": {"error": why}}
+        check(f"refused: {words!r}", (status, why in answer["message"], why in told["production"]["error"]), (1, True, True))
+    # `viewer stop` reads the file too.
+    config.unlink()
 
 
 def loose(project, agentcad, drawn):
@@ -199,17 +277,19 @@ def loose(project, agentcad, drawn):
                                           {round(page["scale"], 6) for page in pdf.pages}), ([set()] * 3, {round(POINTS_PER_MM, 6)}))
     answer = drawn("beam.step")
     beam = answer["drawings"][0]
-    check("too large for paper", (sorted(beam["outputs"]), beam["pdf_pages"], len(answer["warnings"]), beam["sheet"]["scale"]), (["png", "svg"], [], 1, "1:50"))
+    check("too large for paper", (sorted(beam["outputs"]), beam["pdf_pages"], len(answer["warnings"]), beam["sheet"]["scale"]), (["json", "png", "svg"], [], 1, "1:50"))
     # The top of the box is 10 above the middle, and the hole leans by 30 degrees around X.
     tilted = drawn("tilted.step")["drawings"][0]
     lean = round(10 * math.tan(math.radians(30)), 3)
     check("tilted hole", (tilted["holes"], tilted["tilted_holes"], tilted["not_dimensioned"]["tilted_cylinders"]), ([], [
-        {"view": "top", "tilted_from": "z", "angle_degrees": 30.0, "count": 1, "diameter_mm": 8.0, "through": True, "depth_mm": round(20 / math.cos(math.radians(30)), 3),
-         "centers_mm": [{"enters": {"x": 0.0, "y": -lean, "z": 10.0}, "ends": {"x": 0.0, "y": lean, "z": -10.0}}]}], 0))
+        {"name": "H1", "view": "top", "tilted_from": "z", "angle_degrees": 30.0, "count": 1, "diameter_mm": 8.0, "through": True, "depth_mm": round(20 / math.cos(math.radians(30)), 3),
+         "centers_mm": [{"enters": {"x": 0.0, "y": -lean, "z": 10.0}, "ends": {"x": 0.0, "y": lean, "z": -10.0}}],
+         "centers_from_datum_mm": [{"x": 30.0, "y": round(20 - lean, 3)}]}], 0))
     # A hole of 10 mm from below, along (-0.6, 0, 0.8).
     check("tilted blind hole", drawn("blind.step")["drawings"][0]["tilted_holes"], [
-        {"view": "top", "tilted_from": "z", "angle_degrees": 36.87, "count": 1, "diameter_mm": 6.0, "through": False, "depth_mm": 10.0,
-         "centers_mm": [{"enters": {"x": 5.0, "y": 3.0, "z": -10.0}, "ends": {"x": -1.0, "y": 3.0, "z": -2.0}}]}])
+        {"name": "H1", "view": "top", "tilted_from": "z", "angle_degrees": 36.87, "count": 1, "diameter_mm": 6.0, "through": False, "depth_mm": 10.0,
+         "centers_mm": [{"enters": {"x": 5.0, "y": 3.0, "z": -10.0}, "ends": {"x": -1.0, "y": 3.0, "z": -2.0}}],
+         "centers_from_datum_mm": [{"x": 35.0, "y": 23.0}]}])
     # The visible outline of a ring reaches both ends of the front view, which is at 2:1 in the upper left corner.
     ring = drawn("ring.step")["drawings"][0]
     visible = re.findall(r'<path d="([^"]*)"', (project / ring["outputs"]["svg"]).read_text())[-1]
@@ -241,8 +321,8 @@ def viewer(url, project):
         return status, json.loads(data)
 
     status, made = draw({"version": 1, "part": "pin"})
-    check("viewer: part", (status, made["drawing"]["part_id"], sorted(made["links"])), (200, "pin", ["pdf", "png", "svg"]))
-    for ending, kind in (("pdf", "application/pdf"), ("svg", "image/svg+xml"), ("png", "image/png")):
+    check("viewer: part", (status, made["drawing"]["part_id"], sorted(made["links"])), (200, "pin", ["json", "pdf", "png", "svg"]))
+    for ending, kind in (("json", "application/json"), ("pdf", "application/pdf"), ("svg", "image/svg+xml"), ("png", "image/png")):
         status, found, data = ask(made["links"][ending])
         check(f"viewer: {ending}", (status, found, data == (project / f"v1_first/drawings/pin.{ending}").read_bytes()), (200, kind, True))
     check("viewer: whole", draw({"version": 1, "part": None})[1]["drawing"]["part_id"], "whole")

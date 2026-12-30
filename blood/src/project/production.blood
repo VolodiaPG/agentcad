@@ -1,0 +1,132 @@
+// What a person says about how the parts are made: the `[production]` table of agentcad.toml.
+//
+//     [production]                    # every part
+//     material = "PLA"
+//     process = "3D printing"
+//     tolerance_mm = 0.2              # plus or minus
+//     hole_tolerance_mm = [-0.2, 0]   # lowest and highest difference
+//
+//     [production.parts.hub]          # what is different for one part
+//     material = "PETG"
+//
+// Tolerances, settings and notes belong to a process. So a part that states another process takes nothing from the table of
+// every part: a turned shaft doesn't have the holes of a 3D printer.
+namespace project.production
+
+priv const FACTS: [str; 6] = ["material", "process", "tolerance_mm", "hole_tolerance_mm", "process_settings", "notes"]
+
+/// A difference in mm, or its limits.
+priv fn limits(value: json.Json) -> Option<json.Json> {
+    let (low, high) = match value {
+        .Arr(pair) if pair.len() == 2 => (pair[0].num()?, pair[1].num()?)
+        other => (-other.num()?, other.num()?)
+    }
+    if !low.is_finite() || !high.is_finite() || low > high { return .None }
+    // Adding 0 takes the sign from a -0.
+    .Some(json.obj([("lowest", .Float(low + 0.0)), ("highest", .Float(high + 0.0))]))
+}
+
+/// The facts that a table states. `name` is the table's own, for the error.
+priv fn facts(table: json.Json, name: str) -> Result<json.Json, str> {
+    if !table.is_obj() { return .Err("[$name] must be a table") }
+    let out = json.obj([])
+    for (key, value) in table.entries() {
+        if key == "parts" && name == "production" { continue }
+        if !seq.any(FACTS, { f => f == key }) { return .Err("[$name] has the unknown key '$key'. The keys are ${text.join(FACTS, ", ")}") }
+        if key.ends_with("_mm") {
+            let .Some(found) = limits(value) else {
+                return .Err("$key in [$name] must be a positive number, or a list with the lowest and the highest difference, such as [-0.2, 0]")
+            }
+            out.set(key, found)
+        } else if key == "process_settings" {
+            if !value.is_obj() { return .Err("process_settings in [$name] must be a table, such as { layer_height_mm = 0.2 }") }
+            out.set(key, value.clone())
+        } else {
+            let stated = pyfmt.strip(value.str() ?? "")
+            if stated.is_empty() { return .Err("$key in [$name] must be text") }
+            out.set(key, .Str(stated.to_owned()))
+        }
+    }
+    .Ok(out)
+}
+
+/// All facts: those of the first table that states them, and null for the others.
+priv fn filled(tables: [json.Json]) -> json.Json {
+    json.obj([(key.clone(), {
+        let found: json.Json = .Null
+        for table in tables { if found.is_null() { found = table.at(key).to_owned() } }
+        found
+    }) for key in FACTS])
+}
+
+/// `{every_part, parts: {ID: facts}}`, where each part has the facts of every part too, unless its process is another one. None without a `[production]` table.
+/// The error is a whole sentence.
+pub fn read(project_root: str) -> Result<Option<json.Json>, str> needs { std.sys.Fs } {
+    let config = paths.join(project_root, "agentcad.toml")
+    if !files.exists(config) { return .Ok(.None) }
+    stated(config).map_err { move why => "Cannot use $config: $why. See `agentcad docs production`." }
+}
+
+priv fn stated(config: str) -> Result<Option<json.Json>, str> needs { std.sys.Fs } {
+    let data = project.toml.parse(project.read_text(config)?)?
+    let .Some(table) = data.get("production") else { return .Ok(.None) }
+    let common = facts(table, "production")?
+    let parts = json.obj([])
+    if table.get("parts") is .Some(own) {
+        if !own.is_obj() { return .Err("[production.parts] must have a table for each part, such as [production.parts.hub]") }
+        for (id, one) in own.entries() {
+            let found = facts(one, "production.parts.$id")?
+            let (its, usual) = (found.at("process").str() ?? "", common.at("process").str() ?? "")
+            let another = !its.is_empty() && !usual.is_empty() && its != usual
+            parts.set(id, if another { filled([found]) } else { filled([found, common.clone()]) })
+        }
+    }
+    .Ok(.Some(json.obj([("every_part", filled([common])), ("parts", parts)])))
+}
+
+/// The facts of one part.
+pub fn of_part(all: json.Json, id: str) -> json.Json { (all.at("parts").get(id) ?? all.at("every_part")).to_owned() }
+
+/// The facts that these parts have in common. One that differs is null.
+pub fn shared(parts: [json.Json]) -> json.Json {
+    json.obj([(key.clone(), if (seq.all(parts, { p => json.same(p.at(key), parts[0].at(key)) })) { parts[0].at(key).to_owned() } else { json.Json.Null }) for key in FACTS])
+}
+
+priv fn signed(v: f64) -> str { if v > 0.0 { "+${pyfmt.general(v)}" } else { pyfmt.general(v) } }
+
+priv fn limits_text(value: json.Json) -> str {
+    let (low, high) = (value.num_at("lowest") ?? 0.0, value.num_at("highest") ?? 0.0)
+    if low == -high { "\u{b1}${pyfmt.general(high)}" } else { "${signed(low)} / ${signed(high)}" }
+}
+
+/// What the title block says about these parts, with a caption for each fact. Empty if nothing is stated.
+pub fn captions(parts: [json.Json]) -> Vec<(str, str)> {
+    if !seq.any(parts, { p => seq.any(p.entries(), { fact => !fact.1.is_null() }) }) { return [] }
+    let same = shared(parts)
+    let tolerance = shown(parts, same, "tolerance_mm")
+    let holes = shown(parts, same, "hole_tolerance_mm")
+    if holes != "not stated" { tolerance = "$tolerance, holes $holes" }
+    let process = shown(parts, same, "process")
+    for (key, value) in same.at("process_settings").entries() { process.push(", ${setting(key, value)}") }
+    let notes = shown(parts, same, "notes")
+    [("MATERIAL", shown(parts, same, "material")), ("PROCESS", process), ("TOLERANCE, IN MM", tolerance), ("NOTES", if notes == "not stated" { "none" } else { notes })]
+}
+
+/// A setting of the process in words: `layer_height_mm = 0.2` is "layer height 0.2 mm".
+priv fn setting(key: str, value: json.Json) -> str {
+    let words = key.replace("_", " ")
+    let said = match value {
+        .Bool(on) => if on { "yes" } else { "no" }
+        .Str(found) => found.clone()
+        other => if other.num() is .Some(v) { pyfmt.general(v) } else { other.dumps() }
+    }
+    match text.strip_suffix(words, " mm") { .Some(name) => "$name $said mm", .None => "$words $said" }
+}
+
+priv fn shown(parts: [json.Json], same: json.Json, key: str) -> str {
+    match same.at(key) {
+        .Str(found) => found.clone()
+        .Null => if (seq.all(parts, { p => p.at(key).is_null() })) { "not stated" } else { "differs by part" }
+        found => limits_text(found)
+    }
+}

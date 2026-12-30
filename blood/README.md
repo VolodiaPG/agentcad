@@ -89,9 +89,32 @@ The files go to the `drawings` folder of the version. The SVG and the PNG show t
 
 Holes, round bodies and rounded edges along the X, Y or Z axis have dimensions, and so do tilted holes. Other tilted and curved faces have none, and the title block says so if a part has them. With `--whole`, each part of the model keeps its own holes, so a sleeve in a plate does not change the hole of the plate.
 
-The answer also has the dimensions as numbers in the coordinates of the model, so an agent can read a part without looking at the picture. `agentcad docs drawing` explains them. The MCP server has a `drawing` tool, which attaches the pictures too.
+The answer also has the dimensions as numbers in the coordinates of the model, so an agent can read a part without looking at the picture. The same data goes to a JSON file beside the pictures. Holes, round bodies and rounded edges have the same names there as on the sheet: `H1`, `B1`, `E1`. If a round body sits in the hole of another part, the data says which one and with how much play. `agentcad docs drawing` explains all of it. The MCP server has a `drawing` tool, which attaches the pictures too.
 
-In the live viewer, click `Drawing`, or `Draw` in the row of a part. The service makes the drawing at that moment, and shows it with links to the three files. A version that was built before this feature has a page without these buttons, so use the command for it.
+The shape does not say what a part is made of or how. State this in `agentcad.toml`, in the folder of your project:
+
+```toml
+[production]                     # for every part
+material = "PLA"
+process = "3D printing"
+tolerance_mm = 0.2               # plus or minus 0.2
+hole_tolerance_mm = [-0.2, 0]    # diameters of holes: 0 to 0.2 smaller
+
+[production.parts.hub]           # what is different for the part `hub`
+material = "PETG"
+tolerance_mm = 0.1
+
+[production.parts.shaft]         # another process: nothing from above
+material = "steel"
+process = "turning"
+tolerance_mm = 0.02
+```
+
+A part takes the values of `[production]` that it does not state itself. But if it states another process, it takes none of them, because tolerances, settings and notes belong to a process.
+
+The drawing shows these values above its title block, and its data has them too. `agentcad context`, which an agent reads first, has them as `production`. With the tolerances of both parts, the data also has the least and the most play of a fit, and a warning if the parts may not go together. `agentcad docs production` has all keys.
+
+In the live viewer, click `Drawing`, or `Draw` in the row of a part. The service makes the drawing at that moment, and shows it with links to the four files. A version that was built before this feature has a page without these buttons, so use the command for it.
 
 The views follow ISO 128 in first-angle projection. Only faces and holes along the X, Y or Z axis get a dimension. The answer counts the others in `not_dimensioned`.
 

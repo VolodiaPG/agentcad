@@ -9,6 +9,8 @@ pub struct Title {
     name: str,
     /// Where it comes from, such as the project and the version.
     source: str,
+    /// How the part is made, with a caption for each fact. Empty if nobody said it.
+    facts: Vec<(str, str)>,
 }
 
 pub struct Views {
@@ -32,13 +34,19 @@ priv const PAPERS: [[f64; 2]; 2] = [[297.0, 210.0], [210.0, 297.0]]
 /// Printers reach to about 5 mm from the edge of the paper.
 priv const MARGIN: f64 = 10.0
 priv const TITLE_HEIGHT: f64 = 16.0
+/// The row above the title block that says how the part is made, and what each of its fields takes of the width.
+priv const FACTS_HEIGHT: f64 = 10.0
+priv const FACTS_WIDTHS: [f64; 4] = [0.2, 0.22, 0.26, 0.32]
 /// How much neighboring pieces of a large view share.
 priv const OVERLAP: f64 = 10.0
 /// More pages than this are no longer of use.
 pub const MOST_PAGES: u64 = 60
 
 /// The part of a page above the title block: left, bottom, width and height.
-priv fn area(paper: [f64; 2]) -> [f64; 4] { [MARGIN, MARGIN + TITLE_HEIGHT, paper[0] - 2.0 * MARGIN, paper[1] - 2.0 * MARGIN - TITLE_HEIGHT] }
+priv fn area(paper: [f64; 2], title: Title) -> [f64; 4] {
+    let below = TITLE_HEIGHT + (if title.facts.is_empty() { 0.0 } else { FACTS_HEIGHT })
+    [MARGIN, MARGIN + below, paper[0] - 2.0 * MARGIN, paper[1] - 2.0 * MARGIN - below]
+}
 
 priv fn shifted(mark: drawing.page.Mark, by: [f64; 2]) -> drawing.page.Mark {
     match mark {
@@ -61,6 +69,31 @@ priv fn symbol(mut page: drawing.page.Page, at: [f64; 2]) {
     for radius in [1.4f64, 2.8] { page.marks.push(.Arc { center: [x + 11.0, y], radius, from: 0.0, to: 2.0 * std.f64.PI, pen: .Thin }) }
     page.marks.push(.Line { points: [[x + 7.4, y], [x + 14.6, y]], pen: .Center })
     page.marks.push(.Line { points: [[x + 11.0, y - 3.6], [x + 11.0, y + 3.6]], pen: .Center })
+}
+
+/// One line of text in the size `large`, or two of small text.
+priv fn fact_lines(shown: str, large: f64, width: f64) -> Vec<str> {
+    if drawing.page.length(shown, large) <= width { return [text.copy(shown)] }
+    let out: Vec<str> = [""]
+    for word in shown.split(" ") {
+        let last = out.len() - 1
+        let longer = if out[last].is_empty() { text.copy(word) } else { "${out[last]} $word" }
+        // The second line takes the rest, so that its end shows that something is missing.
+        if out.len() == 2 || out[last].is_empty() || drawing.page.length(longer, 2.1) <= width { out[last] = longer } else { out.push(text.copy(word)) }
+    }
+    if out.len() == 1 { out.push("") }
+    out
+}
+
+/// The captions of the facts that a page of this width cuts.
+pub fn cut_facts(title: Title, page_width: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(title.facts.len(), FACTS_WIDTHS.len()) {
+        let width = (page_width - 2.0 * MARGIN) * FACTS_WIDTHS[i] - 3.5
+        let lines = fact_lines(title.facts[i].1, 2.8, width)
+        if lines.len() > 1 && seq.any(lines, { line => drawing.page.length(line, 2.1) > width }) { out.push(title.facts[i].0.lower()) }
+    }
+    out
 }
 
 /// A page with its frame and title block.
@@ -87,10 +120,27 @@ priv fn page(paper: [f64; 2], title: Title, features: drawing.features.Features,
         out.marks.push(text_mark([x + 1.8, line - 4.0], 2.0, caption))
         out.marks.push(text_mark([x + 1.8, bottom + 4.6], 3.2, drawing.page.fitted(value, 3.2, width - 3.0)))
     }
+    if !title.facts.is_empty() {
+        let (y, at) = (line + FACTS_HEIGHT, left)
+        out.marks.push(.Line { points: [[left, y], [right, y]], pen: .Frame })
+        for i in 0..std.num.min(title.facts.len(), FACTS_WIDTHS.len()) {
+            let width = (right - left) * FACTS_WIDTHS[i]
+            if i > 0 { out.marks.push(.Line { points: [[at, line], [at, y]], pen: .Thin }) }
+            out.marks.push(text_mark([at + 2.0, y - 3.2], 2.0, title.facts[i].0))
+            let lines = fact_lines(title.facts[i].1, 2.8, width - 3.5)
+            if lines.len() == 1 { out.marks.push(text_mark([at + 2.0, line + 2.3], 2.8, lines[0])) } else {
+                for k in 0..2u64 { out.marks.push(text_mark([at + 2.0, line + 4.2 - 2.8 * k.to_f64()], 2.1, drawing.page.fitted(lines[k], 2.1, width - 3.5))) }
+            }
+            at += width
+        }
+    }
     let room = x - left - 4.0
     out.marks.push(text_mark([left + 2.0, line - 5.6], 4.2, drawing.page.fitted(title.name, 4.2, room)))
-    out.marks.push(text_mark([left + 2.0, bottom + 5.6], 2.4, drawing.page.fitted(shows, 2.4, room)))
-    out.marks.push(text_mark([left + 2.0, bottom + 2.0], 2.4, drawing.page.fitted(title.source, 2.4, room)))
+    let lines = fact_lines(shows, 2.4, room)
+    if lines.len() == 1 { out.marks.push(text_mark([left + 2.0, bottom + 5.6], 2.4, lines[0])) } else {
+        for k in 0..2u64 { out.marks.push(text_mark([left + 2.0, bottom + 7.2 - 2.8 * k.to_f64()], 2.1, drawing.page.fitted(lines[k], 2.1, room))) }
+    }
+    out.marks.push(text_mark([left + 2.0, bottom + 1.6], 2.1, drawing.page.fitted(title.source, 2.1, room)))
     out
 }
 
@@ -107,15 +157,16 @@ priv fn arranged(title: Title, views: Views, features: drawing.features.Features
     let sides = drawing.flat.sides()
     let b = features.box
     let (x, y, z) = ((b[0][1] - b[0][0]) * scale.0, (b[1][1] - b[1][0]) * scale.0, (b[2][1] - b[2][0]) * scale.0)
-    let area = area(paper)
+    let area = area(paper, title)
     // Without the dimensions, it is quick to see that a scale is too large.
     if x + y + 16.0 > area[2] || z + y + 16.0 > area[3] { return .None }
     let front = drawing.figure.draw(sides[0], views.flat[0], features, scale.0, true)
     let top = drawing.figure.draw(sides[1], views.flat[1], features, scale.0, true)
     let left = drawing.figure.draw(sides[2], views.flat[2], features, scale.0, true)
-    let (before, after) = (front.around[0].max(top.around[0]), front.around[2].max(top.around[2]))
+    // Only the front view is beside the view from the left. The notes of the top view can go below that one.
+    let (before, after) = (front.around[0].max(top.around[0]), front.around[2])
     let (above, below) = (front.around[3].max(left.around[3]), front.around[1].max(left.around[1]))
-    let wide = before + x + after + left.around[0] + y + left.around[2]
+    let wide = before + x + (after + left.around[0] + y + left.around[2]).max(top.around[2])
     let tall = above + z + below + top.around[3] + y + top.around[1]
     if wide > area[2] || tall > area[3] { return .None }
     // The room that is left goes between the views, but not more than looks good.
@@ -131,7 +182,7 @@ priv fn arranged(title: Title, views: Views, features: drawing.features.Features
     place(mut page, left.marks, left_at)
     let shown: Vec<str> = [side.name.clone() for side in sides]
     // The picture takes the corner at the right of the top view and below the view from the left.
-    let corner = [front_at[0] + x + after + 4.0, area[1] + 3.0]
+    let corner = [front_at[0] + x + top.around[2] + 4.0, area[1] + 3.0]
     let (corner_wide, corner_tall) = (area[0] + area[2] - 3.0 - corner[0], front_at[1] - below - 3.0 - corner[1])
     let box = views.picture.bounds()
     let (own_wide, own_tall) = (box[2] - box[0], box[3] - box[1])
@@ -165,16 +216,16 @@ pub fn best(title: Title, views: Views, features: drawing.features.Features) -> 
 priv fn pieces(length: f64, window: f64) -> u64 { if length <= window { 1 } else { ((length - OVERLAP) / (window - OVERLAP) - 1.0e-9).ceil().to_u64() } }
 
 /// Where the first piece starts, so that all of them cover `length` from `low`. The view goes in the middle, or beside it if
-/// that takes the lines between the pieces further away from the centers of holes.
-priv fn first_piece(low: f64, length: f64, count: u64, step: f64, centers: [f64]) -> f64 {
+/// that takes the lines between the pieces further away from holes. `circles` has the center and the radius of each.
+priv fn first_piece(low: f64, length: f64, count: u64, step: f64, circles: [(f64, f64)]) -> f64 {
     let left = count.to_f64() * step + OVERLAP - length
-    let (best, room): (f64, f64) = (low - left / 2.0, -1.0)
+    let (best, room): (f64, f64) = (low - left / 2.0, -std.f64.INFINITY)
     for k in 0..41 {
         let beside = ((k + 1) / 2).to_f64() / 40.0
         let start = low - left * (if k % 2 == 0 { 0.5 + beside } else { 0.5 - beside })
         // Further away than this is no better.
         let near: f64 = 25.0
-        for i in 1..count { for c in centers { near = near.min((start + i.to_f64() * step + OVERLAP / 2.0 - c).abs()) } }
+        for i in 1..count { for (c, r) in circles { near = near.min((start + i.to_f64() * step + OVERLAP / 2.0 - c).abs() - r) } }
         if near > room + 1.0e-6 {
             best = start
             room = near
@@ -198,7 +249,7 @@ priv fn row(count: u64, view: str, scale: str) -> json.Json { json.obj([("page",
 priv fn enlarged(mut out: Printed, title: Title, view: drawing.flat.View, side: drawing.flat.Side, features: drawing.features.Features) -> bool {
     let figure = drawing.figure.draw(side, view, features, 1.0, true)
     for paper in PAPERS {
-        let area = area(paper)
+        let area = area(paper, title)
         let (wide, tall) = (figure.around[0] + figure.width + figure.around[2], figure.around[1] + figure.height + figure.around[3])
         if wide > area[2] || tall > area[3] { continue }
         let page = page(paper, title, features, "1:1", "View from the ${side.name}, in true size")
@@ -211,17 +262,17 @@ priv fn enlarged(mut out: Printed, title: Title, view: drawing.flat.View, side: 
     let figure = drawing.figure.draw(side, view, features, 1.0, false)
     let (wide, tall) = (figure.around[0] + figure.width + figure.around[2], figure.around[1] + figure.height + figure.around[3])
     let paper = PAPERS[0]
-    let other = area(PAPERS[1])
-    if pieces(wide, other[2]) * pieces(tall, other[3]) < pieces(wide, area(paper)[2]) * pieces(tall, area(paper)[3]) { paper = PAPERS[1] }
-    let area = area(paper)
+    let other = area(PAPERS[1], title)
+    if pieces(wide, other[2]) * pieces(tall, other[3]) < pieces(wide, area(paper, title)[2]) * pieces(tall, area(paper, title)[3]) { paper = PAPERS[1] }
+    let area = area(paper, title)
     let (columns, rows) = (pieces(wide, area[2]), pieces(tall, area[3]))
     if out.document.pages.len() + columns * rows > MOST_PAGES { return false }
     let (step_x, step_y) = (area[2] - OVERLAP, area[3] - OVERLAP)
     // The upper left corner of the first piece. Down the page, places are counted from above, so they are negative.
     let (left, top) = (-figure.around[0], -figure.height - figure.around[3])
     let start = [
-        first_piece(left, wide, columns, step_x, [c[0] for c in figure.centers]),
-        -first_piece(top, tall, rows, step_y, [-c[1] for c in figure.centers]),
+        first_piece(left, wide, columns, step_x, [(c[0], r) for (c, r) in figure.circles]),
+        -first_piece(top, tall, rows, step_y, [(-c[1], r) for (c, r) in figure.circles]),
     ]
     // Neighbors share a line with diamonds on it. A cross could pass for the center of a hole.
     for i in 0..columns {
@@ -236,7 +287,7 @@ priv fn enlarged(mut out: Printed, title: Title, view: drawing.flat.View, side: 
         for i in 0..columns {
             let piece = "${letter(i)}${j + 1}"
             let all = columns * rows
-            let shows = if all == 1 { "View from the ${side.name}, in true size" } else { "View from the ${side.name}, in true size, piece $piece of $all. Cut one piece at the line with the diamonds, and lay it on the other so that the diamonds meet." }
+            let shows = if all == 1 { "View from the ${side.name}, in true size" } else { "View from the ${side.name}, true size, piece $piece of $all. Cut a piece at the line with the diamonds, and lay it on the next so that they meet." }
             let page = page(paper, title, features, "1:1", shows)
             page.shared = .Some(drawing.page.Shared {
                 index,

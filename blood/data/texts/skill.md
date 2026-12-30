@@ -77,7 +77,9 @@ IDs to retrieve specific surfaces and edges before editing the saved baseline.
   runtime, build root, current version, and recovery state.
 - Use `agentcad drawing [SOURCE] --part ID` to learn what a part consists of:
   its size, the positions of its flat faces, and each hole with its center,
-  diameter and depth, all in one answer. Look at the PNG that it returns too.
+  diameter and depth, all in one answer. It also has the material, the
+  tolerances, and which parts sit in each other with how much play. Look at the
+  PNG that it returns too: it has the same names for the holes (H1, H2).
 - **Hollow / internal cavity questions ("it doesn't look empty"):** Never
   reassure from source-script intent alone, and never modify a valid design just
   to make a preview look hollow. Inspect the exact displayed project/revision's
@@ -104,6 +106,11 @@ Turn the request into a concrete geometry contract before building.
 - Write the acceptance checklist in working notes or `requirements.md` so it
   remains visible while building. Give every item a planned measurement,
   structural check, comparison, or visual review; do not rely on memory alone.
+- Read `production` in `agentcad context`: the material, the process (such as
+  3D printing) and the tolerances of each part. They decide wall thicknesses,
+  clearances and shapes that can be made. If a value that matters is missing,
+  ask the person and write the answer to `agentcad.toml`. Do not guess it. See
+  `agentcad docs production`.
 - If the prompt names measurable holes, bores, or cylindrical bosses, write
   them into `spec.json` before building:
   ```json
@@ -553,7 +560,7 @@ sharing choice after restarting.
 | Command | Purpose |
 |---------|---------|
 | `agentcad init --name NAME` | Initialize project |
-| `agentcad context` | Inspect project state and interrupted-version recovery candidates |
+| `agentcad context` | Inspect project state, how the parts are made, and interrupted-version recovery candidates |
 | `agentcad recover VERSION_DIR` | Validate and reconcile interrupted history without deleting files |
 | `agentcad docs [SECTION]` | Read runtime-aware built-in documentation |
 | `agentcad instructions install` | Refresh this guide in AGENTS.md/CLAUDE.md |
@@ -565,7 +572,7 @@ sharing choice after restarting.
 | `agentcad inspect STEP [--cavity]` | Bounded topology, orientation, IDs, cavity/hollowness evidence, risk, and validation |
 | `agentcad measure STEP` | Overall dimensions and feature sizes |
 | `agentcad render STEP --view SPEC [--section AXIS[=MM]]` | Render orientation, underside (`bottom,lower_iso`), and B-rep cutaway evidence |
-| `agentcad drawing [SOURCE] [--part ID]` | Dimensions of each part as numbers and as an A4 drawing (PNG, SVG, 1:1 PDF) |
+| `agentcad drawing [SOURCE] [--part ID]` | Dimensions of each part as numbers (JSON) and as an A4 drawing (PNG, SVG, 1:1 PDF), with material and fits |
 | `agentcad parts list REF` | List captured parts and stable part identities |
 | `agentcad parts show REF ID` | Isolate one versioned part |
 

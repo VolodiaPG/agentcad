@@ -1,0 +1,114 @@
+// Round bodies of one part that sit in the holes of another, such as a shaft in its bearing.
+namespace drawing.fits
+
+/// A body that is smaller than its hole by more than this, and by more than a tenth of the hole, only passes through it.
+priv const LOOSE: f64 = 1.0
+/// Axes further apart than this are two axes.
+priv const APART: f64 = 0.05
+
+/// A hole or a body: its features, and its position in their list.
+priv struct Owner {
+    set: u64,
+    at: u64,
+}
+
+/// A round body of one part in the hole of another.
+pub struct Fit {
+    hole: End,
+    body: End,
+    /// How many holes have such a body.
+    count: i64,
+    /// How much of their length they share.
+    length: f64,
+    /// The diameter of the hole minus that of the body, and the least and the most that the tolerances of both parts allow.
+    /// None if one of them states no tolerance.
+    play: f64,
+    limits: Option<(f64, f64)>,
+}
+
+pub struct End {
+    part: str,
+    name: str,
+    diameter: f64,
+}
+
+/// The fits in which a part of the first features takes part. The others are the parts around it. `production` has the
+/// facts of a part.
+pub fn find(sets: [view drawing.features.Features], production: |str| -> json.Json) -> Vec<Fit> {
+    let (holes, bodies): (Vec<Owner>, Vec<Owner>) = ([], [])
+    for set in 0..sets.len() {
+        for at in 0..sets[set].bores.len() { if sets[set].bores[at].hollow { holes.push(Owner { set, at }) } else { bodies.push(Owner { set, at }) } }
+    }
+    let out: Vec<Fit> = []
+    for h in holes {
+        for b in bodies {
+            if h.set != 0 && b.set != 0 { continue }
+            let (hole, body) = (seq.lent(sets[h.set].bores[h.at]), seq.lent(sets[b.set].bores[b.at]))
+            let (hole_part, body_part) = (sets[h.set].parts[hole.part].clone(), sets[b.set].parts[body.part].clone())
+            if hole.axis != body.axis || hole_part == body_part { continue }
+            let count: i64 = 0
+            for center in hole.centers { if (seq.any(body.centers, { c => geom_base.dist(c, center) <= APART })) { count += 1 } }
+            if count == 0 { continue }
+            for outer in hole.steps {
+                for inner in body.steps {
+                    let length = outer.high.min(inner.high) - outer.low.max(inner.low)
+                    let play = outer.diameter - inner.diameter
+                    if length < 0.01 || play.abs() > LOOSE.max(outer.diameter / 10.0) { continue }
+                    out.push(Fit {
+                        hole: End { part: hole_part.clone(), name: hole.name.clone(), diameter: outer.diameter },
+                        body: End { part: body_part.clone(), name: body.name.clone(), diameter: inner.diameter },
+                        count,
+                        length,
+                        play,
+                        limits: limits(play, production(hole_part), production(body_part)),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn limits(play: f64, hole: json.Json, body: json.Json) -> Option<(f64, f64)> {
+    let outer = if hole.at("hole_tolerance_mm").is_null() { hole.at("tolerance_mm") } else { hole.at("hole_tolerance_mm") }
+    let inner = body.at("tolerance_mm")
+    if outer.is_null() || inner.is_null() { return .None }
+    .Some((play + geom_base.num(outer, "lowest") - geom_base.num(inner, "highest"), play + geom_base.num(outer, "highest") - geom_base.num(inner, "lowest")))
+}
+
+priv fn mm(v: f64) -> json.Json { .Float(pyfmt.round(v, 3) + 0.0) }
+
+priv fn End.json(end: End) -> json.Json { json.obj([("part_id", .Str(end.part.clone())), ("name", .Str(end.name.clone())), ("diameter_mm", mm(end.diameter))]) }
+
+/// Whether the body goes into the hole without force: for all parts within the tolerances, for some of them, or for none.
+priv fn Fit.goes_in(fit: Fit) -> Option<str> {
+    let (least, most) = fit.limits?
+    .Some(if least > -1.0e-6 { "always" } else if most < -1.0e-6 { "never" } else { "sometimes" })
+}
+
+pub fn Fit.json(fit: Fit) -> json.Json {
+    let (least, most): (json.Json, json.Json) = if fit.limits is .Some((a, b)) { (mm(a), mm(b)) } else { (.Null, .Null) }
+    json.obj([
+        ("hole", fit.hole.json()),
+        ("body", fit.body.json()),
+        ("count", .Int(fit.count)),
+        ("shared_length_mm", mm(fit.length)),
+        ("play_on_diameter_mm", json.obj([("in_model", mm(fit.play)), ("least", least), ("most", most)])),
+        ("goes_in", json.of(fit.goes_in())),
+    ])
+}
+
+/// What a person must know about a fit that can fail.
+pub fn Fit.warning(fit: Fit) -> Option<str> {
+    let (least, most) = fit.limits?
+    let goes_in = fit.goes_in()?
+    if goes_in == "always" { return .None }
+    let how = if goes_in == "never" { "is too large" } else { "can be too large" }
+    .Some("Part '${fit.body.part}' (${fit.body.name}) $how for the hole ${fit.hole.name} of part '${fit.hole.part}': with their tolerances, the play is ${drawing.page.number(least, 3)} to ${drawing.page.number(most, 3)} mm on the diameter.")
+}
+
+/// The line that this fit adds to the note of a feature of `part`.
+pub fn Fit.remark(fit: Fit, part: str) -> (str, str) {
+    let play = drawing.page.number(fit.play, 3)
+    if fit.hole.part == part { (fit.hole.name.clone(), "holds ${fit.body.part}, play $play") } else { (fit.body.name.clone(), "sits in ${fit.hole.part}, play $play") }
+}

@@ -245,6 +245,12 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { std.sys.Fs, std.sys
         ),
     ])
     let reviews_ = reviews.review_summary(root) catch { e => fail changes_core.experimental.stop(mut ctx, e, opted_in) }
+    // A mistake in the table must not stop the command that explains the project.
+    let production = match project.production.read(ctx.layout.project_root) {
+        .Ok(found) => found ?? .Null
+        .Err(message) => json.obj([("error", .Str(message))])
+    }
+    response.set("production", production)
     let open = if reviews_.get("open_review_comments") is .Some(n) { n.truthy() } else { false }
     response.update(reviews_)
     let rows = artifact_readiness(ctx, versions_) catch { e => fail changes_core.experimental.stop(mut ctx, e, opted_in) }

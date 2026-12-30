@@ -27,8 +27,17 @@ priv struct Part {
     id: str,
     name: str,
     shape: i64,
-    /// The shapes of its own parts. A single part has only its own shape.
-    members: Vec<i64>,
+}
+
+/// What is known about the parts of the model, also about those that a call doesn't draw.
+priv struct Model {
+    parts: Vec<Part>,
+    /// Where each part is, or nothing if there is only one.
+    boxes: Vec<[[f64; 2]; 3]>,
+    /// Filled when a drawing needs them.
+    features: Vec<Option<drawing.features.Features>>,
+    /// What agentcad.toml says about making them.
+    production: Option<json.Json>,
 }
 
 priv fn stopped(mut ctx: project.Ctx, move message: str, move extra: Vec<(str, json.Json)> = []) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
@@ -105,12 +114,12 @@ priv fn solids(shape: i64, name: str) -> Result<Vec<Part>, str> needs { host.C, 
     let out: Vec<Part> = []
     for i in 1..count + 1 {
         let solid = render.handle(render.ask("insp_member", [("shape", .Int(shape)), ("kind", .Str("solid")), ("index", .Int(i))])?, "shape")?
-        out.push(Part { id: "solid_$i", name: "Solid $i", shape: solid, members: [solid] })
+        out.push(Part { id: "solid_$i", name: "Solid $i", shape: solid })
     }
     .Ok(out)
 }
 
-priv fn whole(shape: i64, name: str) -> Part { Part { id: "whole", name: text.copy(name), shape, members: [shape] } }
+priv fn whole(shape: i64, name: str) -> Part { Part { id: "whole", name: text.copy(name), shape } }
 
 /// Every part of the model, and a warning if these aren't its saved parts.
 priv fn parts_of(source: Source, shape: i64) -> Result<(Vec<Part>, Option<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -129,7 +138,7 @@ priv fn parts_of(source: Source, shape: i64) -> Result<(Vec<Part>, Option<str>),
     let out: Vec<Part> = []
     for i in 0..shapes.len() {
         let id = versioning.py_str(source.parts[i].at("id"))
-        out.push(Part { name: (source.parts[i].str_at("name") ?? id).to_owned(), id, shape: shapes[i], members: [shapes[i]] })
+        out.push(Part { name: (source.parts[i].str_at("name") ?? id).to_owned(), id, shape: shapes[i] })
     }
     .Ok((out, .None))
 }
@@ -137,38 +146,145 @@ priv fn parts_of(source: Source, shape: i64) -> Result<(Vec<Part>, Option<str>),
 /// A path as the answer shows it: from the current folder if the file is below it.
 priv fn shown(path: str) -> str needs { std.sys.Fs } { paths.relative_to(paths.absolute(path), paths.cwd()) ?? text.copy(path) }
 
-/// Draws one part and writes its files. The answer is the part's entry and a warning.
-priv fn draw(source: Source, part: Part) -> Result<(json.Json, Option<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let made = drawing.of(part.shape, part.members, drawing.sheet.Title { name: part.name.clone(), source: source.shown.clone() })?
+priv fn Model.new(move parts: Vec<Part>, move production: Option<json.Json>) -> Result<Model, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let boxes: Vec<[[f64; 2]; 3]> = []
+    if parts.len() > 1 { for part in parts { boxes.push(render.sheet.tight_box(part.shape)?) } }
+    .Ok(Model { features: [Option<drawing.features.Features>.None for _ in parts], parts, boxes, production })
+}
+
+/// The facts of one part, or null if nobody stated any.
+priv fn Model.facts(model: Model, id: str) -> json.Json { if model.production is .Some(all) { project.production.of_part(all, id) } else { .Null } }
+
+/// Finds the features of one part, once.
+priv fn Model.look(mut model: Model, i: u64) -> Result<(), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if model.features[i].is_none() { model.features[i] = .Some(drawing.features.find([(model.parts[i].id.clone(), model.parts[i].shape)])?) }
+    .Ok(())
+}
+
+/// The parts whose boxes touch the box of one part. Only these can sit in its holes, or it in theirs.
+priv fn Model.around(model: Model, i: u64) -> Vec<u64> {
+    if model.boxes.is_empty() { return [] }
+    let own = seq.lent(model.boxes[i])
+    [j for j in 0..model.parts.len() if j != i && seq.all([0u64, 1, 2], { k => model.boxes[j][k][0] <= own[k][1] && own[k][0] <= model.boxes[j][k][1] })]
+}
+
+/// The closest other part and how far away it is, as `run` measured it. Null if it didn't.
+priv fn nearest(source: Source, id: str) -> json.Json {
+    let .Some(part) = seq.find(source.parts, { p => versioning.py_str(p.at("id")) == id }) else { return .Null }
+    let found = part.at("connection")
+    if found.str_at("nearest_part_id").is_none() { return .Null }
+    json.obj([("part_id", found.at("nearest_part_id").to_owned()), ("surface_distance_mm", found.at("distance_mm").to_owned())])
+}
+
+/// What to say about a part beside its shape.
+priv struct About {
+    /// Goes to the start of the part's entry.
+    entry: json.Json,
+    fits: Vec<drawing.fits.Fit>,
+    captions: Vec<(str, str)>,
+}
+
+priv fn about_part(source: Source, mut model: Model, i: u64) -> Result<About, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let around = model.around(i)
+    model.look(i)?
+    for j in around { model.look(j)? }
+    let id = model.parts[i].id.clone()
+    let facts = model.facts(id)
+    let used: Vec<u64> = [i]
+    used.append_move(around)
+    let sets: Vec<view drawing.features.Features> = []
+    for j in used { if seq.as_view(model.features[j]) is .Some(found) { sets.push(seq.lent(found)) } }
+    .Ok(About {
+        fits: drawing.fits.find(sets, { other => model.facts(other) }),
+        captions: project.production.captions([facts.clone()]),
+        entry: json.obj([("production", facts), ("nearest_part", nearest(source, id))]),
+    })
+}
+
+/// The same for the whole model, whose features know their parts.
+priv fn about_whole(source: Source, model: Model, features: drawing.features.Features) -> About {
+    let facts: Vec<json.Json> = [model.facts(part.id) for part in model.parts]
+    let rows: Vec<json.Json> = [json.obj([
+        ("part_id", .Str(model.parts[i].id.clone())),
+        ("name", .Str(model.parts[i].name.clone())),
+        ("production", facts[i].clone()),
+        ("nearest_part", nearest(source, model.parts[i].id)),
+    ]) for i in 0..facts.len()]
+    About {
+        fits: drawing.fits.find([features], { other => model.facts(other) }),
+        captions: project.production.captions(facts),
+        entry: json.obj([("production", if model.production.is_some() { project.production.shared(facts) } else { json.Json.Null }), ("parts", .Arr(rows))]),
+    }
+}
+
+/// What the file of a part explains, because it can reach somebody who has no agentcad.
+priv const HOW_TO_READ: [(str, str); 6] = [
+    ("coordinates", "Keys that end in _from_datum_mm are distances from datum_mm, the lowest X, Y and Z of the part. The numbers on the drawing are these, whatever its scale. Use them to mark a real part. All other positions are coordinates of the model. Use those to edit it."),
+    ("names", "H1 is a hole or a group of equal holes, B1 a round body, and E1 a rounded edge. The drawing has the same names. Each part counts from 1, so fits names the part too."),
+    ("steps", "A stepped hole has one entry for each diameter, and depth_mm is the length of that step alone. opens_toward is the side from which it is made: +z is from above."),
+    ("tolerances", "lowest and highest are how far a finished dimension can differ from the model. hole_tolerance_mm is for the diameters of all holes. If it is null, tolerance_mm is for them too."),
+    ("fits", "The hole and the body are in different parts. play_on_diameter_mm is the diameter of the hole minus that of the body: in the model, and the least and the most with the tolerances of both parts. Below 0, the body is larger than the hole. goes_in says whether it goes in without force."),
+    ("null", "Nobody stated this value. Ask, and do not guess."),
+]
+
+/// Draws one part and writes its files. The answer is the part's entry and its warnings.
+priv fn draw(source: Source, part: Part, features: drawing.features.Features, move about: About) -> Result<(json.Json, Vec<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let title = drawing.sheet.Title { name: part.name.clone(), source: source.shown.clone(), facts: about.captions }
+    let made = drawing.of(part.shape, features, title)?
     let base = paths.join(source.folder, "${source.prefix}${cmd_viewer.parts_view.slug([part.id.clone()])}")
     let outputs = json.obj([])
     let pages: Vec<json.Json> = []
-    let warning: Option<str> = .None
+    let warnings: Vec<str> = [found for fit in about.fits if fit.warning() is .Some(found)]
+    let cut = drawing.sheet.cut_facts(title, made.sheet.page.width)
+    if !cut.is_empty() { warnings.push("The sheet of part '${part.id}' has no room for all of this: ${text.join(cut, ", ")}. Shorten it in agentcad.toml, or read it in the JSON file.") }
     match made.printed {
         .Some(printed) => {
             written("$base.pdf", drawing.pdf.write(printed.document))?
             outputs.set("pdf", .Str(shown("$base.pdf")))
             pages = printed.pages.clone()
         }
-        .None => warning = .Some("Part '${part.id}' has no PDF, because its views in true size need more than ${drawing.sheet.MOST_PAGES} A4 pages. The SVG and the PNG show it at ${made.sheet.scale}.")
+        .None => warnings.push("Part '${part.id}' has no PDF, because its views in true size need more than ${drawing.sheet.MOST_PAGES} A4 pages. The SVG and the PNG show it at ${made.sheet.scale}.")
     }
     written("$base.svg", text.bytes(drawing.svg.write(part.name, made.sheet.page)))?
     outputs.set("svg", .Str(shown("$base.svg")))
     drawing.picture.write(made.sheet.page, "$base.png")?
     outputs.set("png", .Str(shown("$base.png")))
-    let out = json.obj([
-        ("part_id", .Str(part.id.clone())),
-        ("name", .Str(part.name.clone())),
-        ("outputs", outputs),
+    outputs.set("json", .Str(shown("$base.json")))
+    let out = json.obj([("part_id", .Str(part.id.clone())), ("name", .Str(part.name.clone()))])
+    out.update(about.entry)
+    out.update(json.obj([
+        ("outputs", outputs.clone()),
         ("sheet", json.obj([
             ("scale", .Str(made.sheet.scale.clone())),
             ("views", json.arr(made.sheet.views.clone())),
             ("dimensions_left_out", .Int(made.sheet.omitted)),
         ])),
         ("pdf_pages", .Arr(pages)),
-    ])
-    out.update(made.features.json())
-    .Ok((out, warning))
+    ]))
+    out.update(features.json())
+    out.set("fits", .Arr([fit.json() for fit in about.fits]))
+    // The file goes with the others, so it names them without a folder.
+    let file = json.obj([("made_by", .Str("agentcad drawing")), ("units", .Str("mm")), ("model", .Str(source.shown.clone())), ("how_to_read", json.obj([(key.clone(), .Str(said.clone())) for (key, said) in HOW_TO_READ]))])
+    file.update(out.clone())
+    file.set("outputs", json.obj([(kind.clone(), .Str((paths.name(path.str() ?? "") ?? "").to_owned())) for (kind, path) in outputs.entries()]))
+    written("$base.json", text.bytes("${file.dumps_indent(2)}\n"))?
+    .Ok((out, warnings))
+}
+
+priv fn draw_part(source: Source, mut model: Model, i: u64) -> Result<(json.Json, Vec<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let about = about_part(source, mut model, i)?
+    let .Some(features) = std.mem.take(mut model.features[i]) else { return .Err("This part has no features.") }
+    features.remarks = [fit.remark(model.parts[i].id) for fit in about.fits]
+    let made = draw(source, model.parts[i], features, about)
+    model.features[i] = .Some(features)
+    made
+}
+
+priv fn draw_whole(source: Source, model: Model, shape: i64) -> Result<(json.Json, Vec<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let features = drawing.features.find([(part.id.clone(), part.shape) for part in model.parts])?
+    let about = about_whole(source, model, features)
+    for fit in about.fits { for part in [fit.hole.part.clone(), fit.body.part.clone()] { features.remarks.push(fit.remark(part)) } }
+    draw(source, whole(shape, source.title), features, about)
 }
 
 priv fn written(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
@@ -191,41 +307,58 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
             ("suggestion", .Str("Re-export from your CAD tool. The file is possibly incomplete or corrupted.")),
         ]))
     }
-    let (parts, warnings): (Vec<Part>, Vec<str>) = ([], [])
-    let (found, warning) = match parts_of(source, shape) { .Ok(v) => v, .Err(message) => fail stopped(mut ctx, message) }
-    if as_one { parts.push(Part { members: [part.shape for part in found], ..whole(shape, source.title) }) } else {
-        if warning is .Some(message) { warnings.push(message) }
-        parts = found
-    }
+    let warnings: Vec<str> = []
+    let (parts, warning) = match parts_of(source, shape) { .Ok(v) => v, .Err(message) => fail stopped(mut ctx, message) }
+    if warning is .Some(message) && !as_one { warnings.push(message) }
     let ids: Vec<str> = [part.id.clone() for part in parts]
-    if !wanted.is_empty() {
-        let missing: Vec<str> = [id.clone() for id in wanted if !seq.contains(ids, id)]
-        if !missing.is_empty() {
-            fail stopped(
-                mut ctx,
-                "No part has the id ${text.join(["'$id'" for id in missing], ", ")}.",
-                [("available_ids", json.arr(ids)), ("warnings", json.arr(warnings))],
-            )
-        }
-        parts = [part for part in move parts if seq.contains(wanted, part.id)]
-    } else if parts.len() > MOST_PARTS {
+    let missing: Vec<str> = [id.clone() for id in wanted if !seq.contains(ids, id)]
+    if !missing.is_empty() {
+        fail stopped(
+            mut ctx,
+            "No part has the id ${text.join(["'$id'" for id in missing], ", ")}.",
+            [("available_ids", json.arr(ids)), ("warnings", json.arr(warnings))],
+        )
+    }
+    if wanted.is_empty() && !as_one && parts.len() > MOST_PARTS {
         fail stopped(
             mut ctx,
             "The model has ${parts.len()} parts. A call without --part draws at most $MOST_PARTS. Name the parts with --part, or draw the model as one with --whole.",
             [("available_ids", json.arr(ids))],
         )
     }
+    // A STEP file that isn't a version may be the part of somebody else, so agentcad.toml says nothing about it.
+    let production: Option<json.Json> = if source.version.entries().is_empty() { .None } else {
+        match project.production.read(ctx.layout.project_root) { .Ok(found) => found, .Err(message) => fail stopped(mut ctx, message, [("next_actions", json.arr(["agentcad docs production"]))]) }
+    }
+    if production is .Some(all) {
+        for (id, _) in all.at("parts").entries() {
+            if !seq.contains(ids, id) { warnings.push("agentcad.toml has [production.parts.$id], but this version has no part '$id'. Its parts are ${text.join(ids, ", ")}.") }
+        }
+    }
     if (try std.sys.Fs.make_dir_all(source.folder)) is .Err(e) { fail stopped(mut ctx, "cannot make ${source.folder}: ${files.reason(e)}") }
     let drawings: Vec<json.Json> = []
-    for part in parts {
-        match draw(source, part) {
-            .Ok((entry, warning)) => {
+    if as_one {
+        match move draw_whole(source, Model { boxes: [], features: [], production, parts }, shape) {
+            .Ok((entry, more)) => {
                 drawings.push(entry)
-                if warning is .Some(message) { warnings.push(message) }
+                warnings.append_move(more)
             }
-            .Err(message) => {
-                if parts.len() == 1 { fail stopped(mut ctx, message, [("part_id", .Str(part.id.clone()))]) }
-                warnings.push("Part '${part.id}' has no drawing: $message")
+            .Err(message) => fail stopped(mut ctx, message)
+        }
+    } else {
+        let model = match move Model.new(parts, production) { .Ok(found) => found, .Err(message) => fail stopped(mut ctx, message) }
+        for i in 0..ids.len() {
+            if !wanted.is_empty() && !seq.contains(wanted, ids[i]) { continue }
+            match move draw_part(source, mut model, i) {
+                .Ok((entry, more)) => {
+                    drawings.push(entry)
+                    // Both parts of a fit have the same warning.
+                    for one in more { if !seq.contains(warnings, one) { warnings.push(one.clone()) } }
+                }
+                .Err(message) => {
+                    if ids.len() == 1 || wanted.len() == 1 { fail stopped(mut ctx, message, [("part_id", .Str(ids[i].clone()))]) }
+                    warnings.push("Part '${ids[i]}' has no drawing: $message")
+                }
             }
         }
     }

@@ -25,15 +25,25 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  
 +  agentcad drawing [SOURCE] [--part ID] [--whole]
 +    Draw each part on A4: front, top and left view with dimensions, and a
-+    picture. Returns the dimensions as numbers, a PNG, an SVG, and a PDF whose
-+    views print in true size (1:1). If a part is larger than A4, page 1 is an
++    picture. Returns the dimensions, material, tolerances and fits as JSON, and
++    writes them to a file beside a PNG, an SVG, and a PDF whose views print in true size (1:1). If a part is larger than A4, page 1 is an
 +    overview at a smaller scale. SOURCE is a version or a STEP file (default:
 +    current). Repeat --part for more parts, or use --whole for the whole model.
 +
    agentcad export STEP --format stl,glb,obj
      Export one or more mesh formats. GLB auto-colors individual solids.
  
-@@ -314,9 +322,9 @@
+@@ -304,7 +312,8 @@
+ COMMAND REFERENCE: PROJECT AND INTEGRATIONS
+   agentcad context
+     Return project name, current version, version history, pending review
+-    feedback, tool version, and interrupted versions needing recovery.
++    feedback, tool version, interrupted versions needing recovery, and how the
++    parts are made (material, process, tolerances), if agentcad.toml states it.
+ 
+   agentcad recover VERSION_DIR [--make-current]
+     Validate an interrupted directory's output.step and safely restore its
+@@ -314,9 +323,9 @@
  
    agentcad docs [SECTION] [--runtime ENGINE]
      Read the full built-in documentation or one section. Useful sections include
@@ -41,12 +51,12 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 -    check-spec, inspect, parts, editing, helpers, patterns, runtimes, feedback,
 -    and mcp.
 +    quickstart, preamble, commands, workflow, recovery, render, drawing,
-+    measure, check-spec, inspect, parts, editing, helpers, patterns, runtimes,
++    production, measure, check-spec, inspect, parts, editing, helpers, patterns, runtimes,
 +    feedback, and mcp.
  
    agentcad instructions install
      Install or refresh the full agent guide in AGENTS.md/CLAUDE.md so future
-@@ -454,9 +462,7 @@
+@@ -454,9 +463,7 @@
    Pick sketch profiles by number: show_regions(sketch_regions(...)) writes a
    numbered region map, then extrude the picked regions. See `docs patterns`.
  
@@ -57,7 +67,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  """
  
  
-@@ -503,8 +509,7 @@
+@@ -503,8 +510,7 @@
              "skill commands follow that project mode."
          )
          run_runtime_help = (
@@ -67,7 +77,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          )
      return (
          _GUIDE_TEMPLATE
-@@ -767,32 +772,11 @@
+@@ -767,32 +773,11 @@
  
          invalid_option = payload["invalid_option"]
          if invalid_option == "--runtime" and payload["error_kind"] == "invalid_value":
@@ -102,7 +112,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          elif (
              payload["error_kind"] == "unknown_option"
              and invalid_option in self._RUN_SCRIPT_OPTION_SPELLINGS
-@@ -1079,6 +1063,7 @@
+@@ -1079,6 +1064,7 @@
  cli.add_command(daemon)
  cli.add_command(diff)
  cli.add_command(docs)
@@ -110,9 +120,28 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  cli.add_command(export_cmd)
  cli.add_command(feedback)
  cli.add_command(import_cmd)
+--- a/src/agentcad/commands/context.py
++++ b/src/agentcad/commands/context.py
+@@ -90,6 +90,8 @@
+         "versions": versions_summary,
+         "recovery": recovery,
+         "agent_setup": agent_setup,
++        # Only the native program reads the [production] table of agentcad.toml.
++        "production": None,
+         **reviews,
+     }
+     from agentcad.intent_validation import _read_checks, project_intent
 --- a/src/agentcad/commands/docs.py
 +++ b/src/agentcad/commands/docs.py
-@@ -283,6 +283,8 @@
+@@ -224,6 +224,7 @@
+         "  (agentcad.toml or legacy agentcad.json), even from a subdirectory.\n"
+         "  Without a marker, the invocation directory is the project root.\n"
+         "  An empty agentcad.toml can anchor projects using only overrides.\n"
++        "  The same file says how the parts are made. See docs production.\n"
+         "  Explicit input filenames still resolve from the invocation directory.\n"
+         "  Each build root has independent history; initialize it explicitly.\n"
+         "  If an explicit --build-dir is uninitialized but the default project\n"
+@@ -283,6 +284,8 @@
          "  state. viewer remains the immutable per-version HTML snapshot.\n"
          "  The live page keeps the last successful model after a failed build.\n"
          "  New models load fully before replacing the displayed model.\n"
@@ -121,7 +150,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "\n"
          "  agentcad viewer          # open or reuse the current project\n"
          "  agentcad viewer configure --camera bottom --comments-open --note \"Check underside\"\n"
-@@ -378,19 +380,13 @@
+@@ -378,19 +381,13 @@
          "\n"
          "  pip install agentcad\n"
          "\n"
@@ -143,7 +172,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  After installing, the 'agentcad' command is available in your shell.\n"
          "  Run 'agentcad docs' to see full documentation.\n"
      ),
-@@ -455,6 +451,8 @@
+@@ -455,6 +452,8 @@
          "  measure — Measure overall dimensions and feature sizes in STEP/BREP files.\n"
          "            Full feature output is capped by default; use --no-limit explicitly.\n"
          "  render  — Render PNG views of an existing STEP file.\n"
@@ -152,7 +181,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  parts   — List/show parts captured for a version snapshot, or generate\n"
          "            part review viewers with hide/isolate/ghost/focus state.\n"
          "\n"
-@@ -463,15 +461,14 @@
+@@ -463,15 +462,14 @@
          "  JSON geometry contract during Validate.\n"
          "\n"
          "  Build\n"
@@ -171,7 +200,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "            STEP is always produced by a successful build; use outputs.step\n"
          "            without --export step. Input errors include next_actions.\n"
          "            Normally produces: STEP, GLB, viewer.html, and (from v2) diff PNGs.\n"
-@@ -632,6 +629,73 @@
+@@ -632,6 +630,151 @@
          "  requirement are checked before missing-path recovery, daemon routing,\n"
          "  or CAD/renderer imports. Input errors return next_actions for help.\n"
      ),
@@ -195,6 +224,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        "    <part>.png  the sheet as a picture: all views, as on page 1 of the PDF.\n"
 +        "    <part>.svg  the same sheet as vectors, in millimeters.\n"
 +        "    <part>.pdf  A4 pages for a printer, with the views in true size (1:1).\n"
++        "    <part>.json the data of this response for the part, to go with the others.\n"
 +        "  Paths in the response are relative to the current directory.\n"
 +        "\n"
 +        "  The sheet has the front, top and left view in first-angle projection, so\n"
@@ -203,8 +233,10 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        "  are visible edges, dashed lines are hidden edges, and thin gray lines are\n"
 +        "  where a rounded face starts. Numbers at the left of a view and below it\n"
 +        "  are distances from the lines at 0, which are the lowest X, Y and Z of\n"
-+        "  the part. '4x O4.5 through' stands for four holes with a diameter of\n"
-+        "  4.5 mm. Each dimension is on one view only.\n"
++        "  the part. 'H1: 4x O4.5 through' stands for four holes with a diameter of\n"
++        "  4.5 mm, which holes[] calls H1. Each dimension is on one view only. The row\n"
++        "  above the title block has the material, the process, the tolerance and the\n"
++        "  notes, if the project states one of them.\n"
 +        "\n"
 +        "  Printing: print the PDF at 100 %, without 'fit to page'. The title block\n"
 +        "  says how wide the frame is, so you can measure it. If all views don't fit\n"
@@ -220,12 +252,16 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        "  pages gets no PDF, and warnings[] says so.\n"
 +        "\n"
 +        "  Response: drawings[] has one entry for each part:\n"
-+        "    part_id, name, outputs {pdf, svg, png}, sheet {scale, views,\n"
++        "    part_id, name, outputs {pdf, svg, png, json}, sheet {scale, views,\n"
 +        "      dimensions_left_out}, pdf_pages\n"
++        "    production      material, process, tolerances and notes of the part. Null\n"
++        "                    if nobody stated them: ask, don't guess. A STEP file that\n"
++        "                    is no version has none. See `agentcad docs production`.\n"
++        "    nearest_part    the closest other part, and the distance of the surfaces\n"
 +        "    size_mm         {x, y, z} of the bounding box\n"
 +        "    datum_mm        the point that the sheet calls 0\n"
 +        "    flat_faces_mm   where the flat faces across each axis are\n"
-+        "    holes[]         holes with the same steps: count, centers_mm, and\n"
++        "    holes[]         holes with the same steps: name, count, centers_mm, and\n"
 +        "                    steps[] with diameter_mm, through, depth_mm, and both\n"
 +        "                    ends in x_mm, y_mm or z_mm. A counterbore has two steps.\n"
 +        "                    opens_toward is the side from which a step that is not\n"
@@ -236,16 +272,87 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        "                    middle of the hole enters the part and where it ends\n"
 +        "    round_bodies[]  the same for shafts, bosses and pins, with length_mm\n"
 +        "    rounded_edges[] radius_mm, count, and inside_corner\n"
++        "    fits[]          round bodies that sit in a hole of another part: the hole\n"
++        "                    and the body with part_id, name and diameter_mm, and the\n"
++        "                    length that they share. play_on_diameter_mm is the diameter\n"
++        "                    of the hole minus that of the body: in_model, and the least\n"
++        "                    and the most with the tolerances of both parts. Below 0, the\n"
++        "                    body is too large. goes_in says whether it goes in without\n"
++        "                    force: always, sometimes or never within the tolerances, or\n"
++        "                    null if a part has no tolerance. warnings[] names each fit\n"
++        "                    that is not 'always'.\n"
 +        "    not_dimensioned counts of tilted flat faces, other tilted cylinders and\n"
 +        "                    other curved faces. These have no numbers here. Use\n"
 +        "                    `agentcad measure` or `agentcad inspect` for them.\n"
++        "  Names start with H for holes, B for round bodies and E for rounded edges, and\n"
++        "  are the same on the sheet and in the response. They count from 1 on each\n"
++        "  drawing and can change with the model, so don't keep them for later versions.\n"
++        "  In fits[], the name of another part is the one on its own drawing.\n"
++        "  With --whole, each entry has the part_id that it belongs to, and parts[] has\n"
++        "  production and nearest_part for each part. production then has only what all\n"
++        "  parts have in common.\n"
++        "\n"
 +        "  The numbers are coordinates of the model. The sheet shows the same places\n"
-+        "  minus datum_mm. depth_mm of a stepped hole is the length of that step.\n"
++        "  minus datum_mm, whatever its scale. centers_from_datum_mm and\n"
++        "  flat_faces_from_datum_mm have these.\n"
++        "  To edit the model, use the coordinates of the model. To mark a real part, use\n"
++        "  those of the sheet. depth_mm of a stepped hole is the length of that step.\n"
++        "  The JSON file explains its own keys, for somebody who has only the file.\n"
++    ),
++    "production": (
++        "How the parts are made: material, process and tolerances\n"
++        "\n"
++        "  The shape of a part doesn't say what it is made of or how. A person states\n"
++        "  this in agentcad.toml, in the folder of the project:\n"
++        "\n"
++        "    [production]                     # for every part\n"
++        "    material = \"PLA\"\n"
++        "    process = \"3D printing\"\n"
++        "    tolerance_mm = 0.2               # plus or minus 0.2\n"
++        "    hole_tolerance_mm = [-0.2, 0]    # diameters of holes: 0 to 0.2 smaller\n"
++        "    process_settings = { layer_height_mm = 0.2, nozzle_mm = 0.4 }\n"
++        "    notes = \"Print the large face down.\"\n"
++        "\n"
++        "    [production.parts.hub]           # what is different for the part 'hub'\n"
++        "    material = \"PETG\"\n"
++        "    tolerance_mm = 0.1\n"
++        "\n"
++        "    [production.parts.shaft]         # another process: nothing from above\n"
++        "    material = \"steel\"\n"
++        "    process = \"turning\"\n"
++        "    tolerance_mm = 0.02\n"
++        "\n"
++        "  Each key is optional. A part takes the values of [production] that it doesn't\n"
++        "  state itself. But if it states another process, it takes none of them, because\n"
++        "  tolerances, settings and notes belong to a process.\n"
++        "  `agentcad parts list current` shows the ids of the parts.\n"
++        "    material, process, notes   any text\n"
++        "    tolerance_mm               for all dimensions: a number for plus or minus,\n"
++        "                               or a list with the lowest and the highest\n"
++        "                               difference\n"
++        "    hole_tolerance_mm          the same for the diameters of holes. Without it,\n"
++        "                               tolerance_mm applies to them too.\n"
++        "    process_settings           any keys that the process needs\n"
++        "  A tolerance is how far the finished part can differ from the model. If you\n"
++        "  know what your machine does, state that. A standard such as ISO 2768-m goes in\n"
++        "  notes. Keep notes short, because the sheet has two lines for them.\n"
++        "\n"
++        "  agentcad context has all of it in `production`: every_part, and parts with\n"
++        "  the complete values of each part that states its own. It is null if the file\n"
++        "  has no [production] table. agentcad drawing has the values of each part, puts\n"
++        "  them on the sheet, and uses the tolerances to find the least and the most\n"
++        "  play of parts that sit in each other. Both read the file as it is now, also\n"
++        "  for an older version. The geometry stays as the script made it: no command\n"
++        "  makes a hole larger because of a tolerance.\n"
++        "\n"
++        "  For agents: read `production` before you choose wall thicknesses, clearances\n"
++        "  and shapes. If a value that matters is null, ask the person, then write the\n"
++        "  answer to agentcad.toml, so that the next agent has it. Don't write a guess.\n"
 +    ),
      "schema": (
          "Response schema:\n"
          "  All commands return JSON with 'command' and 'status' fields.\n"
-@@ -696,8 +760,8 @@
+@@ -696,8 +839,8 @@
          "              command per Python script in the directory.\n"
          "              Missing paths, non-file inputs, and non-Python scripts (such\n"
          "              as .sh) are rejected before daemon routing. CAD file inputs\n"
@@ -256,7 +363,17 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "              --export accepts mesh formats stl, glb, obj. STEP is always\n"
          "              produced by a successful build: read outputs.step, without\n"
          "              --export step. Invalid formats return a corrected command.\n"
-@@ -2103,7 +2167,7 @@
+@@ -845,7 +988,8 @@
+         "             projection_comparison?, comparison_3d?, comparison_phases?,\n"
+         "             volume_png?, volume_glb?\n"
+         "    parts   version, label, viewer?, viewer_glb?, parts[] / part\n"
+-        "    context  project, tool_version, current, version_count, versions, recovery\n"
++        "    context  project, tool_version, current, version_count, versions, recovery,\n"
++        "             production (null | {every_part, parts} | {error})\n"
+         "    recover  recovered, version, label, source, path, outputs, metrics,\n"
+         "             current_advanced\n"
+         "    diff     v1, v2, changes (with 'outputs', 'renders', 'metrics', 'parts'?\n"
+@@ -2103,7 +2247,7 @@
      "daemon": (
          "Daemon (auto-managed background worker):\n"
          "  The first 'agentcad run' in a venv spawns a background daemon\n"
@@ -265,7 +382,16 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  route through it without paying that parent-process import cost\n"
          "  again; optional comparison workers still have their own cost.\n"
          "  Each venv gets its own daemon (per-venv socket path). After a pip\n"
-@@ -2347,13 +2411,13 @@
+@@ -2261,6 +2405,8 @@
+         "     Keep this acceptance checklist in working notes or requirements.md;\n"
+         "     give each item a planned measurement, comparison, or visual review.\n"
+         "     Put supported measurable requirements in spec.json before modeling.\n"
++        "     Read `production` in `agentcad context` for the material, the process and\n"
++        "     the tolerances. See 'agentcad docs production'.\n"
+         "\n"
+         "  3. Build — create the simplest geometry that can meet the contract.\n"
+         "     For edits, use the smallest bounded operation. Dry-run first, then:\n"
+@@ -2347,13 +2493,13 @@
          "  Available tools:\n"
          "    feedback  Record local observations; human-controlled sharing and diagnostic previews\n"
          "    import_cad Import local STEP/STP/BREP with a default inspection bundle\n"
@@ -281,7 +407,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "    deliver_image Copy an existing PNG and hash to this chat's workspace; no CAD work\n"
          "    export    Export STEP to mesh formats (stl, glb, obj)\n"
          "    measure   Dimensional report (overall metrics and feature sizes)\n"
-@@ -2373,6 +2437,7 @@
+@@ -2373,6 +2519,7 @@
          "  Local CAD tools accept a 'cwd' parameter pointing to the project directory.\n"
          "  MCP Apps image viewer: supported clients automatically display saved\n"
          "  images from inspect(image=True), image-bearing reports, and render.\n"
@@ -289,7 +415,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  The viewer supports switching views and fit/actual size. It uses the\n"
          "  same PNG bytes; report image budgets still apply. Use the attached\n"
          "  viewer rather than inventing Markdown image links. Tool-only clients\n"
-@@ -2647,102 +2712,48 @@
+@@ -2647,102 +2794,48 @@
          "  API separately; local staging/promotion parity is not implied.\n"
      ),
      "runtimes": (
@@ -412,7 +538,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
      "editing": (
          "Editing existing CAD files (build123d runtime):\n"
          "\n"
-@@ -3469,6 +3480,7 @@
+@@ -3469,6 +3562,7 @@
          "  Reading parts from existing versions:\n"
          "    agentcad parts list v3\n"
          "    agentcad parts show v3 main_deck\n"
@@ -420,16 +546,18 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "    agentcad parts view v3 --isolate main_deck --ghost-rest --focus main_deck\n"
          "    agentcad parts view v3 --isolate-group frame --ghost-rest --focus-group frame\n"
          "    agentcad parts view v3 --label \"Frame check\" --note \"Inspect the gussets\" \\\n"
-@@ -3603,7 +3615,7 @@
+@@ -3603,8 +3697,8 @@
  # request `agentcad docs SECTION` directly.
  WORKFLOW_SECTION_GROUPS = (
      ("Start here", ("workflow",)),
 -    ("Inspect", ("inspect", "measure", "render", "parts")),
+-    ("Specify", ("check-spec",)),
 +    ("Inspect", ("inspect", "measure", "render", "drawing", "parts")),
-     ("Specify", ("check-spec",)),
++    ("Specify", ("check-spec", "production")),
      (
          "Build",
-@@ -3669,10 +3681,10 @@
+         (
+@@ -3669,10 +3763,10 @@
  @click.option(
      "--runtime",
      default=None,
@@ -445,7 +573,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  @project_options
 --- a/src/agentcad/commands/drawing.py
 +++ b/src/agentcad/commands/drawing.py
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,30 @@
 +import click
 +
 +from agentcad.project import project_options
@@ -463,15 +591,17 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +    SOURCE is a version (current, latest, 3, v3, a label, or a version
 +    directory) or a STEP file. It is the current version if you omit it.
 +
-+    Each part gets a PDF for a printer, an SVG and a PNG in the drawings/
-+    folder of the version. The views in the PDF are in true size (1:1). Print
++    Each part gets a PDF for a printer, an SVG, a PNG and a JSON file with the
++    data in the drawings/ folder of the version. The views in the PDF are in true size (1:1). Print
 +    it at 100 %, without "fit to page". If a part is larger than the paper,
 +    the first page shows all views at a smaller scale, and the next pages show
 +    each view in true size, on several sheets that you put together.
 +
 +    The answer also has the dimensions as numbers in the coordinates of the
-+    model: size, flat faces, holes with their centers and depths, round bodies
-+    and rounded edges. See `agentcad docs drawing`.
++    model: size, flat faces, holes with their centers and depths, round bodies,
++    rounded edges, and which bodies sit in the holes of other parts. It has the
++    material, the process and the tolerances that agentcad.toml states. See
++    `agentcad docs drawing` and `agentcad docs production`.
 +    """
 +    raise click.ClickException("Only the native program draws.")
 --- a/src/agentcad/commands/import_cmd.py
@@ -618,17 +748,31 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          )
 --- a/src/agentcad/guide.py
 +++ b/src/agentcad/guide.py
-@@ -85,6 +85,9 @@
+@@ -85,6 +85,11 @@
  - Use `agentcad render FILE --view top,front,right,iso` when orientation or a
    feature location is unclear. In a project, `agentcad context` reports the
    runtime, build root, current version, and recovery state.
 +- Use `agentcad drawing [SOURCE] --part ID` to learn what a part consists of:
 +  its size, the positions of its flat faces, and each hole with its center,
-+  diameter and depth, all in one answer. Look at the PNG that it returns too.
++  diameter and depth, all in one answer. It also has the material, the
++  tolerances, and which parts sit in each other with how much play. Look at the
++  PNG that it returns too: it has the same names for the holes (H1, H2).
  - **Hollow / internal cavity questions ("it doesn't look empty"):** Never
    reassure from source-script intent alone, and never modify a valid design just
    to make a preview look hollow. Inspect the exact displayed project/revision's
-@@ -551,8 +554,7 @@
+@@ -111,6 +116,11 @@
+ - Write the acceptance checklist in working notes or `requirements.md` so it
+   remains visible while building. Give every item a planned measurement,
+   structural check, comparison, or visual review; do not rely on memory alone.
++- Read `production` in `agentcad context`: the material, the process (such as
++  3D printing) and the tolerances of each part. They decide wall thicknesses,
++  clearances and shapes that can be made. If a value that matters is missing,
++  ask the person and write the answer to `agentcad.toml`. Do not guess it. See
++  `agentcad docs production`.
+ - If the prompt names measurable holes, bores, or cylindrical bosses, write
+   them into `spec.json` before building:
+   ```json
+@@ -551,8 +561,7 @@
    show_object(result)   # Part holding two solids: base + land, not fused
    ```
  - For OCP internals (`gp_Pnt`, `BRepPrimAPI`, etc.), import manually.
@@ -638,15 +782,24 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  
  ## Key commands
  
-@@ -573,6 +575,7 @@
+@@ -561,7 +570,7 @@
+ | Command | Purpose |
+ |---------|---------|
+ | `agentcad init --name NAME` | Initialize project |
+-| `agentcad context` | Inspect project state and interrupted-version recovery candidates |
++| `agentcad context` | Inspect project state, how the parts are made, and interrupted-version recovery candidates |
+ | `agentcad recover VERSION_DIR` | Validate and reconcile interrupted history without deleting files |
+ | `agentcad docs [SECTION]` | Read runtime-aware built-in documentation |
+ | `agentcad instructions install` | Refresh this guide in AGENTS.md/CLAUDE.md |
+@@ -573,6 +582,7 @@
  | `agentcad inspect STEP [--cavity]` | Bounded topology, orientation, IDs, cavity/hollowness evidence, risk, and validation |
  | `agentcad measure STEP` | Overall dimensions and feature sizes |
  | `agentcad render STEP --view SPEC [--section AXIS[=MM]]` | Render orientation, underside (`bottom,lower_iso`), and B-rep cutaway evidence |
-+| `agentcad drawing [SOURCE] [--part ID]` | Dimensions of each part as numbers and as an A4 drawing (PNG, SVG, 1:1 PDF) |
++| `agentcad drawing [SOURCE] [--part ID]` | Dimensions of each part as numbers (JSON) and as an A4 drawing (PNG, SVG, 1:1 PDF), with material and fits |
  | `agentcad parts list REF` | List captured parts and stable part identities |
  | `agentcad parts show REF ID` | Isolate one versioned part |
  
-@@ -775,8 +778,6 @@
+@@ -775,8 +785,6 @@
  
  def guide_body(runtime: str) -> str:
      """The canonical operating guide, without any surface-specific wrapper."""
@@ -694,7 +847,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
      Saved STEP versions issue typed geometry IDs by default.
      Use inspect with report=True or entity_id to inspect the result without re-importing.
      Reports/images are prepared on request; dry runs do not issue IDs.
-@@ -1019,6 +1018,43 @@
+@@ -1019,6 +1018,47 @@
  
  
  @mcp.tool(annotations=_WRITE_IDEMPOTENT)
@@ -711,8 +864,12 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +    Use it to understand a part before you edit or check it: the size, where
 +    the flat faces are, each hole with its center, diameter and depth, round
 +    bodies and rounded edges, in the coordinates of the model. The attached
-+    pictures show the front, top and left view with these dimensions. For the
-+    person, outputs has a PDF that prints in true size (1:1), an SVG and a PNG.
++    pictures show the front, top and left view with these dimensions, and the
++    same names for the holes (H1, H2). production has the material, the process
++    and the tolerances that agentcad.toml states, or null, and fits says which
++    parts sit in each other and with how much play. For the person, outputs has
++    a PDF that prints in true size (1:1), an SVG and a PNG, and a JSON file with
++    this data to go with them.
 +
 +    Args:
 +        cwd: Source project directory (or a subdirectory).
@@ -738,7 +895,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  def export(step_file: str, formats: str, cwd: str, build_dir: str | None = None) -> dict:
      """Export a STEP file to mesh formats (stl, glb, obj).
  
-@@ -1473,12 +1509,11 @@
+@@ -1473,12 +1513,11 @@
      cwd: str | None = None,
      build_dir: str | None = None,
  ) -> dict:
@@ -753,6 +910,16 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          cwd: Optional source project directory for runtime-aware documentation.
          build_dir: Optional artifact/history root, relative to the project root.
              Overrides agentcad.toml for this call only.
+@@ -1494,6 +1533,9 @@
+ @mcp.tool(annotations=_READ_ONLY)
+ def context(cwd: str, build_dir: str | None = None, experimental_changes: bool = False) -> dict:
+     """Show project state, including interrupted-version recovery candidates.
++
++    production says how the parts are made (material, process, tolerances), or
++    is null if agentcad.toml doesn't state it. See the section production of docs.
+ 
+     Args:
+         cwd: Source project directory (or a subdirectory).
 --- a/src/agentcad/occt8.py
 +++ b/src/agentcad/occt8.py
 @@ -52,7 +52,10 @@

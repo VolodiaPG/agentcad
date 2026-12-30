@@ -830,6 +830,7 @@
       <a id="drawing-pdf" class="primary" target="_blank" rel="noopener" title="A4 pages in true size. Print them at 100 %.">PDF 1:1 (A4)</a>
       <a id="drawing-svg" download>SVG</a>
       <a id="drawing-png" download>PNG</a>
+      <a id="drawing-json" download title="Dimensions, material, tolerances and fits as numbers, for an agent or a program">Data (JSON)</a>
     </span>
     <button id="close-drawing-btn" type="button">Close</button>
   </div>
@@ -1957,7 +1958,7 @@ async function makeDrawing(role) {
   const select = document.getElementById('drawing-part');
   const status = document.getElementById('drawing-status');
   const image = document.getElementById('drawing-image');
-  const links = ['pdf', 'svg', 'png'].map(format => [format, document.getElementById(`drawing-${format}`)]);
+  const links = ['pdf', 'svg', 'png', 'json'].map(format => [format, document.getElementById(`drawing-${format}`)]);
   for (const [, link] of links) link.hidden = true;
   status.classList.remove('error');
   status.textContent = 'Drawing…';

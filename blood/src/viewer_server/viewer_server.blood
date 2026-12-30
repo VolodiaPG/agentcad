@@ -261,7 +261,7 @@ priv fn version_page(record: json.Json, number: str, say: (i64, str) -> Answer) 
 }
 
 /// The formats of a drawing.
-priv const DRAWINGS: [(str, str); 3] = [("png", "image/png"), ("svg", "image/svg+xml"), ("pdf", "application/pdf")]
+priv const DRAWINGS: [(str, str); 4] = [("json", "application/json"), ("png", "image/png"), ("svg", "image/svg+xml"), ("pdf", "application/pdf")]
 
 /// `<version>/<file>`: a drawing that `drawing_post` made.
 priv fn saved_drawing(record: json.Json, wanted: str) -> Answer needs { std.sys.Fs } fails { Stop } {

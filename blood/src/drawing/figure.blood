@@ -15,8 +15,8 @@ pub struct Figure {
     /// The size of the view itself. Its lower left corner is the origin of the marks.
     width: f64,
     height: f64,
-    /// The centers that have a cross.
-    centers: Vec<[f64; 2]>,
+    /// The circles that have a cross: center and radius.
+    circles: Vec<([f64; 2], f64)>,
     /// How far the dimensions go beyond the view: left, below, right and above.
     around: [f64; 4],
     /// How many dimensions found no room.
@@ -145,7 +145,8 @@ priv fn Figure.notes(mut figure: Figure, move notes: Vec<Note>) {
 
 priv fn height_of(note: Note) -> f64 { note.lines.len().to_f64() * GAP + 1.4 }
 
-priv fn counted(count: u64, words: str) -> str { if count > 1 { "$count\u{d7} $words" } else { text.copy(words) } }
+/// The first line of a note, such as `H1: 4\u{d7} \u{d8}5`.
+priv fn counted(name: str, count: u64, words: str) -> str { if count > 1 { "$name: $count\u{d7} $words" } else { "$name: $words" } }
 
 /// The note of a hole or a round body: its smallest diameter first.
 priv fn bore_lines(bore: drawing.features.Bore, side: drawing.flat.Side) -> Vec<str> {
@@ -156,7 +157,7 @@ priv fn bore_lines(bore: drawing.features.Bore, side: drawing.flat.Side) -> Vec<
         let words = "\u{d8}${drawing.page.number(step.diameter, 2)}"
         if bore.hollow { words.push(if step.through() { " through" } else { " \u{d7} ${drawing.page.number(step.high - step.low, 2)} deep" }) }
         if bore.hollow && step.open[far] && !step.open[near] { words.push(", from the other side") }
-        if out.is_empty() { words = counted(bore.centers.len(), words) }
+        if out.is_empty() { words = counted(bore.name, bore.centers.len(), words) }
         // A hole through two walls has the same step twice.
         if !seq.contains(out, words) { out.push(words) }
     }
@@ -164,10 +165,19 @@ priv fn bore_lines(bore: drawing.features.Bore, side: drawing.flat.Side) -> Vec<
 }
 
 /// A cross over a circle.
-priv fn Figure.cross(mut figure: Figure, at: [f64; 2], reach: f64) {
-    figure.centers.push(at)
+priv fn Figure.cross(mut figure: Figure, at: [f64; 2], radius: f64) {
+    figure.circles.push((at, radius))
+    let reach = radius + 1.5
     figure.marks.push(.Line { points: [[at[0] - reach, at[1]], [at[0] + reach, at[1]]], pen: .Center })
     figure.marks.push(.Line { points: [[at[0], at[1] - reach], [at[0], at[1] + reach]], pen: .Center })
+}
+
+/// What else the note of a feature says.
+priv fn remarks(features: drawing.features.Features, name: str) -> Vec<str> { [line.clone() for (of, line) in features.remarks if of == name] }
+
+/// Names the hole at a center, on a view that has no notes.
+priv fn Figure.tag(mut figure: Figure, at: [f64; 2], radius: f64, words: str) {
+    figure.marks.push(.Text { at: [at[0] + radius + 2.0, at[1] + 1.0], size: SIZE, shown: text.copy(words), anchor: .Start, turned: false })
 }
 
 /// The lower end of a range of coordinates on paper, where a sign of -1 turns it around.
@@ -178,7 +188,7 @@ pub fn draw(side: drawing.flat.Side, view: drawing.flat.View, features: drawing.
     let depth = side.depth()
     let (wide, tall) = (features.box[side.u.0], features.box[side.v.0])
     let origin = [-low_end(wide, side.u.1) * scale, -low_end(tall, side.v.1) * scale]
-    let figure = Figure { marks: [], width: (wide[1] - wide[0]) * scale, height: (tall[1] - tall[0]) * scale, centers: [], around: [4.0, 4.0, 4.0, 7.5], omitted: 0 }
+    let figure = Figure { marks: [], width: (wide[1] - wide[0]) * scale, height: (tall[1] - tall[0]) * scale, circles: [], around: [4.0, 4.0, 4.0, 7.5], omitted: 0 }
     figure.marks.push(.Text { at: [0.0, figure.height + 3.5], size: 2.6, shown: side.name.upper(), anchor: .Start, turned: false })
     let (across, up): (Vec<Tick>, Vec<Tick>) = ([], [])
     let notes: Vec<Note> = []
@@ -207,15 +217,14 @@ pub fn draw(side: drawing.flat.Side, view: drawing.flat.View, features: drawing.
         let target = drawing.flat.moved(side.place(bore.centers[0]), scale, origin)
         for center in bore.centers {
             let p = drawing.flat.moved(side.place(center), scale, origin)
-            figure.cross(p, largest * scale + 1.5)
+            figure.cross(p, largest * scale)
+            if !dimensions { figure.tag(p, largest * scale, bore.name) }
             across.push(Tick { at: p[0], value: center[side.u.0] - wide[0], weight: 2.0 })
             up.push(Tick { at: p[1], value: center[side.v.0] - tall[0], weight: 2.0 })
             // The note points at the circle that is closest to it.
             if p[0] > target[0] + 0.01 || (p[0] > target[0] - 0.01 && p[1] > target[1]) { target = p }
         }
-        let note = Note { lines: bore_lines(bore, side), target, radius: largest * scale, weight: if bore.hollow { 2.0 } else { 1.0 } }
-        // A hole that goes on in the next part of the model has the same note at the same place.
-        if !seq.any(notes, { n => n.lines == note.lines && geom_base.dist(n.target, note.target) < 0.01 }) { notes.push(note) }
+        notes.push(Note { lines: seq.joined(bore_lines(bore, side), remarks(features, bore.name)), target, radius: largest * scale, weight: if bore.hollow { 2.0 } else { 1.0 } })
     }
     for hole in features.tilted {
         let (radius, angle) = (hole.diameter / 2.0 * scale, "${drawing.page.number(hole.angle, 1)}\u{b0}")
@@ -227,16 +236,22 @@ pub fn draw(side: drawing.flat.Side, view: drawing.flat.View, features: drawing.
                 figure.marks.push(.Line { points: [p, q], pen: .Center })
                 continue
             }
-            figure.cross(p, radius + 1.5)
+            figure.cross(p, radius)
             across.push(Tick { at: p[0], value: enters[side.u.0] - wide[0], weight: 2.0 })
             up.push(Tick { at: p[1], value: enters[side.v.0] - tall[0], weight: 2.0 })
             if p[0] > target[0] { target = p }
             // Whoever drills with this view must not take the hole for a straight one.
-            if !dimensions { figure.marks.push(.Text { at: [p[0] + radius + 2.0, p[1] + 1.0], size: SIZE, shown: "tilted ${angle}", anchor: .Start, turned: false }) }
+            if !dimensions { figure.tag(p, radius, "${hole.name} tilted ${angle}") }
         }
         if hole.axis != depth { continue }
         let words = "\u{d8}${drawing.page.number(hole.diameter, 2)}${if hole.through { " through" } else { " \u{d7} ${drawing.page.number(hole.depth, 2)} deep" }}"
-        notes.push(Note { lines: [counted(hole.places.len(), words), "tilted ${angle}"], target, radius, weight: 2.0 })
+        let lean = "tilted ${angle}"
+        if hole.places.len() == 1 {
+            let ends = hole.places[0][1]
+            let (u, v) = (side.u.0, side.v.0)
+            lean.push(", ends at ${drawing.features.AXES[u].upper()} ${drawing.page.number(ends[u] - wide[0], 2)}, ${drawing.features.AXES[v].upper()} ${drawing.page.number(ends[v] - tall[0], 2)}")
+        }
+        notes.push(Note { lines: [counted(hole.name, hole.places.len(), words), lean], target, radius, weight: 2.0 })
     }
     view.draw(mut figure.marks, scale, origin, true)
     if !dimensions { return figure }
@@ -247,7 +262,7 @@ pub fn draw(side: drawing.flat.Side, view: drawing.flat.View, features: drawing.
             let p = drawing.flat.moved(side.place(middle), scale, origin)
             if p[0] > target[0] { target = p }
         }
-        let words = counted(round.middles.len(), "R${drawing.page.number(round.radius, 2)}")
+        let words = counted(round.name, round.middles.len(), "R${drawing.page.number(round.radius, 2)}")
         notes.push(Note { lines: [words], target, radius: 0.0, weight: round.radius / features.size() })
     }
     // Each axis has the positions of its flat faces in one view: X and Z in the front view, and Y in the top view.

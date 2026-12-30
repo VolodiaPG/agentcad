@@ -2,6 +2,7 @@
 //
 //     flat      the edges of a shape as seen from one side
 //     features  the planes, holes, cylinders and rounded edges that get a dimension
+//     fits      which bodies sit in the holes of other parts
 //     figure    one view with its dimensions around it
 //     sheet     the pages
 //     page      what a page consists of, and svg, pdf and picture write it
@@ -15,12 +16,9 @@ pub struct Drawing {
     sheet: drawing.sheet.Sheet,
     /// None if the part is too large for printing it in true size.
     printed: Option<drawing.sheet.Printed>,
-    features: drawing.features.Features,
 }
 
-/// Draws `shape`. `parts` are the shapes in it that are separate parts, or `shape` itself if it is one part.
-pub fn of(shape: i64, parts: [i64], title: drawing.sheet.Title) -> Result<Drawing, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let features = drawing.features.find(parts)?
+pub fn of(shape: i64, features: drawing.features.Features, title: drawing.sheet.Title) -> Result<Drawing, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let size = features.size()
     let sides = drawing.flat.sides()
     let views = drawing.sheet.Views {
@@ -34,5 +32,5 @@ pub fn of(shape: i64, parts: [i64], title: drawing.sheet.Title) -> Result<Drawin
     if views.picture.is_empty() { return .Err("This shape has no edges to draw.") }
     let sheet = drawing.sheet.best(title, views, features)?
     let printed = drawing.sheet.printed(title, sheet, views, features)
-    .Ok(Drawing { sheet, printed, features })
+    .Ok(Drawing { sheet, printed })
 }

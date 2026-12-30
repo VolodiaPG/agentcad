@@ -165,8 +165,8 @@ COMMAND REFERENCE: RENDER, EXPORT, AND REVIEW
 
   agentcad drawing [SOURCE] [--part ID] [--whole]
     Draw each part on A4: front, top and left view with dimensions, and a
-    picture. Returns the dimensions as numbers, a PNG, an SVG, and a PDF whose
-    views print in true size (1:1). If a part is larger than A4, page 1 is an
+    picture. Returns the dimensions, material, tolerances and fits as JSON, and
+    writes them to a file beside a PNG, an SVG, and a PDF whose views print in true size (1:1). If a part is larger than A4, page 1 is an
     overview at a smaller scale. SOURCE is a version or a STEP file (default:
     current). Repeat --part for more parts, or use --whole for the whole model.
 
@@ -272,7 +272,8 @@ COMMAND REFERENCE: VERIFY AND DEBUG
 COMMAND REFERENCE: PROJECT AND INTEGRATIONS
   agentcad context
     Return project name, current version, version history, pending review
-    feedback, tool version, and interrupted versions needing recovery.
+    feedback, tool version, interrupted versions needing recovery, and how the
+    parts are made (material, process, tolerances), if agentcad.toml states it.
 
   agentcad recover VERSION_DIR [--make-current]
     Validate an interrupted directory's output.step and safely restore its
@@ -283,7 +284,7 @@ COMMAND REFERENCE: PROJECT AND INTEGRATIONS
   agentcad docs [SECTION] [--runtime ENGINE]
     Read the full built-in documentation or one section. Useful sections include
     quickstart, preamble, commands, workflow, recovery, render, drawing,
-    measure, check-spec, inspect, parts, editing, helpers, patterns, runtimes,
+    production, measure, check-spec, inspect, parts, editing, helpers, patterns, runtimes,
     feedback, and mcp.
 
   agentcad instructions install
