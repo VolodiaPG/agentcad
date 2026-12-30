@@ -5,6 +5,7 @@ namespace cmd_drawing
 priv const MOST_PARTS: u64 = 24
 
 priv const NOT_MATCHED: str = "The saved parts can't be told apart in the STEP file, so the drawing shows the whole model."
+priv const NOT_FOUND: str = "The saved parts can't be told apart in the STEP file, so there is no drawing of only"
 priv const UNNAMED: str = "The STEP file has no saved part names, so the parts are its solids: solid_1, solid_2 and so on."
 
 /// The model, where it comes from and where its drawings go.
@@ -291,6 +292,22 @@ priv fn written(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
     (try files.write(path, data)).map_err { move e => "cannot write $path: ${files.reason(e)}" }
 }
 
+/// The ids that no version of the project has. A version can hold one part of a larger model, so an id that only this one
+/// lacks isn't a mistake.
+priv fn unheard_of(ctx: project.Ctx, move ids: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let manifest = (try ctx.layout.read_manifest(false)).ok() ?? .Null
+    let versions = manifest.at("versions").items()
+    for k in 0..versions.len() {
+        if ids.is_empty() { break }
+        let .Ok(folder) = (try ctx.layout.version_dir(versions[versions.len() - 1 - k])) else { continue }
+        let .Ok(words) = project.read_text(paths.join(folder, "meta.json")) else { continue }
+        let .Ok(meta) = json.parse(words) else { continue }
+        let has: Vec<str> = [versioning.py_str(part.at("id")) for part in meta.at("parts").items()]
+        ids = [id.clone() for id in ids if !seq.contains(has, id)]
+    }
+    ids
+}
+
 pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
     let wanted = args.list("part_ids")
     let as_one = args.flag("whole")
@@ -313,6 +330,10 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     let ids: Vec<str> = [part.id.clone() for part in parts]
     let missing: Vec<str> = [id.clone() for id in wanted if !seq.contains(ids, id)]
     if !missing.is_empty() {
+        // The version has these parts, and the viewer lists them.
+        if seq.all(missing, { id => seq.any(source.parts, { p => versioning.py_str(p.at("id")) == id }) }) {
+            fail stopped(mut ctx, "$NOT_FOUND ${text.join(["'$id'" for id in missing], ", ")}. Draw the whole model instead.", [("next_actions", json.arr(["agentcad drawing v${versioning.py_str(source.version.at("version"))} --whole"]))])
+        }
         fail stopped(
             mut ctx,
             "No part has the id ${text.join(["'$id'" for id in missing], ", ")}.",
@@ -331,8 +352,8 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
         match project.production.read(ctx.layout.project_root) { .Ok(found) => found, .Err(message) => fail stopped(mut ctx, message, [("next_actions", json.arr(["agentcad docs production"]))]) }
     }
     if production is .Some(all) {
-        for (id, _) in all.at("parts").entries() {
-            if !seq.contains(ids, id) { warnings.push("agentcad.toml has [production.parts.$id], but this version has no part '$id'. Its parts are ${text.join(ids, ", ")}.") }
+        for id in unheard_of(ctx, [id.clone() for (id, _) in all.at("parts").entries() if !seq.contains(ids, id)]) {
+            warnings.push("agentcad.toml has [production.parts.$id], but no version has a part '$id'. The parts of this one are ${text.join(ids, ", ")}.")
         }
     }
     if (try std.sys.Fs.make_dir_all(source.folder)) is .Err(e) { fail stopped(mut ctx, "cannot make ${source.folder}: ${files.reason(e)}") }

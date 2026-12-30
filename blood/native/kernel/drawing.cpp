@@ -17,6 +17,7 @@
 #include <HLRBRep_HLRToShape.hxx>
 #include <HLRBRep_PolyAlgo.hxx>
 #include <HLRBRep_PolyHLRToShape.hxx>
+#include <IntCurvesFace_ShapeIntersector.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
@@ -78,6 +79,21 @@ static bool has_ring(const TopoDS_Shape& shape) {
   return false;
 }
 
+// Whether so many edges are free-form curves that the exact way would take minutes. It compares each edge with the others,
+// and that is slow for these curves: a printed shell with 285 of them took 3 minutes, and a plate with 1367 edges and 3 of
+// them took a second.
+static bool is_free_form(const TopoDS_Shape& shape) {
+  auto edges = indexed(shape, TopAbs_EDGE);
+  int count = 0;
+  for (int i = 1; i <= edges.Extent(); i++) {
+    const TopoDS_Edge& edge = TopoDS::Edge(edges.FindKey(i));
+    if (BRep_Tool::Degenerated(edge)) continue;
+    const auto type = BRepAdaptor_Curve(edge).GetType();
+    if (type == GeomAbs_BSplineCurve || type == GeomAbs_BezierCurve || type == GeomAbs_OffsetCurve || type == GeomAbs_OtherCurve) count++;
+  }
+  return count > 100;
+}
+
 // {shape, toward: the direction from the shape to the eye, right: the direction that points right on paper, deflection, exact}
 // -> {sharp, smooth, hidden}: the visible edges, those where two faces meet without a corner, and the hidden ones.
 // `exact` false takes the edges from a mesh, which is much faster for a shape with many faces.
@@ -94,7 +110,7 @@ static Json view(const Json& q) {
     hidden.add(edges.HCompound());
     hidden.add(edges.OutLineHCompound());
   };
-  if (q.truth("exact", true) && !has_ring(shape)) {
+  if (q.truth("exact", true) && !has_ring(shape) && !is_free_form(shape)) {
     Handle(HLRBRep_Algo) algorithm = new HLRBRep_Algo();
     algorithm->Add(shape, 0);
     algorithm->Projector(projector);
@@ -173,18 +189,47 @@ static Json features(const Json& q) {
 }
 static Register r2("drawing_features", features);
 
+// Tells whether points are in a solid. A ray from a point in the material leaves the solid once more than it enters it, so it
+// meets an odd number of faces. OpenCascade's own test is sure in every case, but it compares its ray with each edge, and
+// that takes half a second per point if many edges are free-form curves. So it only decides where two rays don't agree, or
+// where one of them meets the border of a face.
+class Material {
+ public:
+  explicit Material(const TopoDS_Shape& solid) : solid(solid) { rays.Load(solid, 1e-7); }
+
+  bool holds(const gp_Pnt& at) {
+    static const gp_Dir ways[2] = {gp_Dir(0.5377, 0.3119, 0.7833), gp_Dir(-0.4211, 0.8147, -0.3989)};
+    const int first = crossed(at, ways[0]), second = crossed(at, ways[1]);
+    if (first >= 0 && second >= 0 && first % 2 == second % 2) return first % 2 == 1;
+    if (!sure) sure = std::make_unique<BRepClass3d_SolidClassifier>(solid);
+    sure->Perform(at, 1e-6);
+    return sure->State() == TopAbs_IN;
+  }
+
+ private:
+  TopoDS_Shape solid;
+  IntCurvesFace_ShapeIntersector rays;
+  std::unique_ptr<BRepClass3d_SolidClassifier> sure;
+
+  // The number of faces that a ray meets, or -1 if that isn't certain.
+  int crossed(const gp_Pnt& at, const gp_Dir& way) {
+    rays.Perform(gp_Lin(at, way), 0, 1e6);
+    if (!rays.IsDone()) return -1;
+    for (int i = 1; i <= rays.NbPnt(); i++)
+      if (rays.State(i) != TopAbs_IN || rays.WParameter(i) < 1e-6) return -1;
+    return rays.NbPnt();
+  }
+};
+
 // {shape, points: [[x, y, z]]} -> {inside: [whether each is in the material]}
 static Json inside(const Json& q) {
-  std::vector<std::unique_ptr<BRepClass3d_SolidClassifier>> solids;
-  for (TopExp_Explorer e(kept(q), TopAbs_SOLID); e.More(); e.Next()) solids.push_back(std::make_unique<BRepClass3d_SolidClassifier>(e.Current()));
+  std::vector<std::unique_ptr<Material>> solids;
+  for (TopExp_Explorer e(kept(q), TopAbs_SOLID); e.More(); e.Next()) solids.push_back(std::make_unique<Material>(e.Current()));
   Json answers = Json::list();
   for (const Json& p : q.at("points").items) {
     const gp_Pnt at(p.items.at(0).number(), p.items.at(1).number(), p.items.at(2).number());
     bool in = false;
-    for (auto& solid : solids) {
-      solid->Perform(at, 1e-6);
-      in = in || solid->State() == TopAbs_IN;
-    }
+    for (auto& solid : solids) in = in || solid->holds(at);
     answers.add(in);
   }
   return Json::object().set("inside", answers);

@@ -135,6 +135,7 @@ def main():
             loose(project, agentcad, drawn)
             viewer(run["project_viewer"]["url"], project)
             mcp(project, env)
+            measured(project, agentcad, drawn)
             production(project, agentcad, drawn)
         finally:
             making.wait()
@@ -190,6 +191,23 @@ def facts(project, agentcad, drawn):
     check("ids to choose from", agentcad("drawing", "--part", "nope")[1]["available_ids"], ["bracket", "pin"])
     (project / "broken.step").write_text("ISO-10303-21;\nHEADER;\n")
     check("broken file", (lambda s, a: (s, a["status"]))(*agentcad("drawing", "broken.step")), (1, "malformed"))
+
+
+def measured(project, agentcad, drawn):
+    """Writing a complex shape to STEP and reading it again changes its numbers a little. The saved parts still have to be found."""
+    file = project / "v1_first/meta.json"
+    kept = file.read_text()
+    meta = json.loads(kept)
+    pin = next(part["metrics"] for part in meta["parts"] if part["id"] == "pin")
+    pin["edge_count"] += 2; pin["volume"] *= 1.000004; pin["bounding_box"]["x"][0] += 0.002
+    file.write_text(json.dumps(meta))
+    check("a part with slightly other numbers", [d["part_id"] for d in drawn("v1")["drawings"]], ["bracket", "pin"])
+    pin["volume"] *= 1.01
+    file.write_text(json.dumps(meta))
+    status, answer = agentcad("drawing", "v1", "--part", "pin")
+    check("a part that isn't in the file", (status, answer["message"], answer["next_actions"]),
+          (1, "The saved parts can't be told apart in the STEP file, so there is no drawing of only 'pin'. Draw the whole model instead.", ["agentcad drawing v1 --whole"]))
+    file.write_text(kept)
 
 
 def production(project, agentcad, drawn):
@@ -250,7 +268,10 @@ show_object(Pos(0, 0, 4) * Cylinder(9.9, 30, align=(Align.CENTER, Align.CENTER, 
     config.write_text(f"[production]\nnotes = '{'Many words. ' * 30}'\n")
     check("a note that is too long", ["has no room for all of this: notes." in w for w in drawn("--part", "pin")["warnings"]], [True])
     config.write_text("[production]\nmaterial = 'PLA'\n[production.parts.axle]\nmaterial = 'PETG'\n")
-    check("facts for an unknown part", drawn("--part", "pin")["warnings"], ["agentcad.toml has [production.parts.axle], but this version has no part 'axle'. Its parts are plate, pin."])
+    check("facts for an unknown part", drawn("--part", "pin")["warnings"], ["agentcad.toml has [production.parts.axle], but no version has a part 'axle'. The parts of this one are plate, pin."])
+    # Only the first version has the bracket.
+    config.write_text("[production.parts.bracket]\nmaterial = 'PETG'\n")
+    check("facts for a part of another version", drawn("--part", "pin")["warnings"], [])
     for words, why in (("tolerence_mm = 1", "[production] has the unknown key 'tolerence_mm'"), ("tolerance_mm = -1", "tolerance_mm in [production] must be"), ("tolerance_mm = [1]", "tolerance_mm in [production] must be"),
                        ("hole_tolerance_mm = 'H7'", "hole_tolerance_mm in [production] must be"), ("material = 7", "material in [production] must be text"),
                        ("process_settings = 1", "process_settings in [production] must be a table"), ("parts = 1", "[production.parts] must have"),

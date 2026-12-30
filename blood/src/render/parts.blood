@@ -1,4 +1,8 @@
 // part_rendering.py `saved_render_parts`: which sub-shape of a reloaded STEP each saved part is.
+//
+// The numbers of a part were measured before the STEP file was written. For a complex shape, writing and reading can add an
+// edge or change the volume by some millionths. Python then finds no part at all. Here, a part that has no exact match takes
+// the sub-shape that is at the same place with nearly the same volume and surface, if there is only one.
 namespace render.parts
 
 priv struct Member {
@@ -7,10 +11,10 @@ priv struct Member {
     metrics: json.Json,
 }
 
-/// Python's `math.isclose` with the tolerances of `_matches`, for a saved value that has to be a finite number.
-priv fn close(saved: Option<view json.Json>, measured: f64, relative: f64) -> bool {
+/// Python's `math.isclose`, for a saved value that has to be a finite number. The absolute tolerance is that of `_matches`.
+priv fn close(saved: Option<view json.Json>, measured: f64, relative: f64, absolute: f64 = 2.0e-4) -> bool {
     match (if saved is .Some(v) { v.num() } else { Option<f64>.None }) {
-        .Some(a) if a.is_finite() => a == measured || ((a - measured).abs() <= (relative * a.abs().max(measured.abs())).max(2.0e-4))
+        .Some(a) if a.is_finite() => a == measured || ((a - measured).abs() <= (relative * a.abs().max(measured.abs())).max(absolute))
         _ => false
     }
 }
@@ -26,9 +30,12 @@ priv fn counts(saved: Option<view json.Json>, measured: Option<i64>) -> bool {
         && value == (if measured is .Some(m) { .Some(m.to_f64()) } else { .None })
 }
 
-priv fn matches(saved: json.Json, measured: json.Json) -> bool {
-    if !counts(saved.get("face_count"), matches_count(measured, "face_count"))
-        || !counts(saved.get("edge_count"), matches_count(measured, "edge_count")) { return false }
+/// `exact` is Python's rule. Without it, the counts may differ, and places by 0.01 mm.
+priv fn matches(saved: json.Json, measured: json.Json, exact: bool) -> bool {
+    if exact && (!counts(saved.get("face_count"), matches_count(measured, "face_count"))
+        || !counts(saved.get("edge_count"), matches_count(measured, "edge_count"))) { return false }
+    let place = if exact { 2.0e-4 } else { 0.01 }
+    let share = if exact { 1.0e-6 } else { 1.0e-4 }
     let i: u64 = 0
     for axis in ["x", "y", "z"] {
         let side: Option<view json.Json> = if saved.get("bounding_box") is .Some(b) { b.get(axis) } else { .None }
@@ -38,6 +45,7 @@ priv fn matches(saved: json.Json, measured: json.Json) -> bool {
                 if side is .Some(s) { seq.get(s.items(), k) } else { .None },
                 matches_number(measured, key, i),
                 1.0e-9,
+                place,
             )) { return false }
             k += 1
         }
@@ -45,11 +53,12 @@ priv fn matches(saved: json.Json, measured: json.Json) -> bool {
             if saved.get("center_of_mass") is .Some(c) { c.get(axis) } else { .None },
             matches_number(measured, "center", i),
             1.0e-9,
+            place,
         )) { return false }
         i += 1
     }
-    close(saved.get("volume"), matches_one(measured, "volume"), 1.0e-6)
-        && close(saved.get("surface_area"), matches_one(measured, "surface_area"), 1.0e-6)
+    close(saved.get("volume"), matches_one(measured, "volume"), share)
+        && close(saved.get("surface_area"), matches_one(measured, "surface_area"), share)
 }
 
 priv fn matches_number(measured: json.Json, key: str, i: u64) -> f64 {
@@ -83,7 +92,8 @@ pub fn saved_render_parts(shape: i64, parts: json.Json) -> Result<Option<Vec<ren
             .Some(m) if m.is_obj() => m
             _ => return .Ok(.None)
         }
-        let found: Vec<view Member> = [seq.lent(m) for m in members if matches(metrics, m.metrics)]
+        let found: Vec<view Member> = [seq.lent(m) for m in members if matches(metrics, m.metrics, true)]
+        if found.is_empty() { found = [seq.lent(m) for m in members if matches(metrics, m.metrics, false)] }
         if found.len() != 1 { return .Ok(.None) }
         for i in found[0].faces {
             if used[i.to_u64()] { return .Ok(.None) }
