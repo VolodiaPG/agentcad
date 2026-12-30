@@ -43,6 +43,11 @@ def _await_jobs(folder):
         while json.loads(path.read_text())["status"] in ("queued", "running") and time.monotonic() < end: time.sleep(0.1)
 
 
+def _ahead(made):
+    """Whether a job finished one of its stages."""
+    return any(stage["status"] == "complete" for path, state in made.items() if path.endswith("state.json") for stage in state["stages"].values())
+
+
 def _scrub(value, key=""):
     if key in _VOLATILE and value is not None: return "VOLATILE"
     if key in ("metadata_sha256", "total_bytes", "returned_bytes", "data") and value is not None: return "BYTES"
@@ -75,9 +80,9 @@ if hasattr(_HARNESS, "execute") and not hasattr(_HARNESS, "pixels") and not geta
     def _scrubbed(*args, **kwargs):
         for _ in range(5):
             result, seconds, done = _execute(*args, **kwargs)
-            # The job can end before the command answers, and then the answer is the report. This case is about the other
-            # answer, so it tries again.
-            if args[1]["name"] != "job-background" or result["stdout"]["status"] != "success": break
+            # The job can end before the command answers, and then the answer is the report. Or it can end a stage before
+            # the harness reads its state. This case is about a job that only just started, so it tries again.
+            if args[1]["name"] != "job-background" or result["stdout"]["status"] != "success" and not _ahead(result["files"]): break
             _await_jobs(args[3])
         # An estimate counts bytes, and a time of zero microseconds is shorter.
         _pictures(args[3])
