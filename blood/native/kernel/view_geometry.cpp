@@ -179,7 +179,8 @@ static std::vector<int> indices_of(const TopoDS_Shape& member, const ShapeSet& w
   return out;
 }
 
-// {shape} -> {faces, members: [{shape, faces: [index], metrics}]}: part_rendering.py's candidates, in its order.
+// {shape} -> {faces, children, members: [{shape, faces: [index], metrics, child}]}: part_rendering.py's candidates, in its order.
+// `children` counts the shapes directly in the file's compound, and `child` is the place of a member among them, from 0.
 static Json members(const Json& q) {
   const TopoDS_Shape& shape = kept(q);
   ShapeSet faces;
@@ -187,6 +188,9 @@ static Json members(const Json& q) {
   Json all = Json::list();
   std::set<std::vector<int>> seen;
   std::vector<TopoDS_Shape> pending = {shape};
+  std::vector<TopoDS_Shape> direct;
+  if (shape.ShapeType() == TopAbs_COMPOUND)
+    for (TopoDS_Iterator children(shape); children.More(); children.Next()) direct.push_back(children.Value());
   while (faces.Extent() && !pending.empty()) {
     TopoDS_Shape member = pending.back();
     pending.pop_back();
@@ -210,17 +214,20 @@ static Json members(const Json& q) {
           .set("face_count", count).set("edge_count", edges.Extent());
       Json list = Json::list();
       for (int i : indices) list.add(i);
-      all.add(Json::object().set("shape", keep(member)).set("faces", list).set("metrics", metrics));
+      Json row = Json::object().set("shape", keep(member)).set("faces", list).set("metrics", metrics);
+      auto place = std::find_if(direct.begin(), direct.end(), [&](const TopoDS_Shape& one) { return one.IsSame(member); });
+      if (place != direct.end()) row.set("child", int(place - direct.begin()));
+      all.add(row);
     }
     if (member.ShapeType() == TopAbs_COMPOUND || member.ShapeType() == TopAbs_COMPSOLID)
       for (TopoDS_Iterator children(member); children.More(); children.Next()) pending.push_back(children.Value());
   }
-  return Json::object().set("faces", faces.Extent()).set("members", all);
+  return Json::object().set("faces", faces.Extent()).set("children", int(direct.size())).set("members", all);
 }
 
-// {shape, parts: [shape]} -> {covered}: whether the parts hold every edge and vertex of the shape.
+// {shape, parts: [shape]} -> {covered}: whether the parts hold every face, edge and vertex of the shape.
 static Json covers(const Json& q) {
-  for (TopAbs_ShapeEnum kind : {TopAbs_EDGE, TopAbs_VERTEX}) {
+  for (TopAbs_ShapeEnum kind : {TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX}) {
     ShapeSet whole;
     TopExp::MapShapes(kept(q), kind, whole);
     std::set<int> covered;

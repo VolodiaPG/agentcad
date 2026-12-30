@@ -4,8 +4,7 @@ namespace cmd_drawing
 /// A call without `--part` or `--whole` draws at most this many parts.
 priv const MOST_PARTS: u64 = 24
 
-priv const NOT_MATCHED: str = "The saved parts can't be told apart in the STEP file, so the drawing shows the whole model."
-priv const NOT_FOUND: str = "The saved parts can't be told apart in the STEP file, so there is no drawing of only"
+priv const NOT_MATCHED: str = "The STEP file has no shape where the saved parts are, so the drawing shows the whole model."
 priv const UNNAMED: str = "The STEP file has no saved part names, so the parts are its solids: solid_1, solid_2 and so on."
 
 /// The model, where it comes from and where its drawings go.
@@ -122,26 +121,29 @@ priv fn solids(shape: i64, name: str) -> Result<Vec<Part>, str> needs { host.C, 
 
 priv fn whole(shape: i64, name: str) -> Part { Part { id: "whole", name: text.copy(name), shape } }
 
-/// Every part of the model, and a warning if these aren't its saved parts.
-priv fn parts_of(source: Source, shape: i64) -> Result<(Vec<Part>, Option<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn not_found(ids: [str]) -> str { "The STEP file has no shape where the version's saved data has ${text.join(["'$id'" for id in ids], ", ")}." }
+
+/// Every part of the model that the file has, and a warning if these aren't all its saved parts. `as_one` asks for parts
+/// that make up the whole model.
+priv fn parts_of(source: Source, shape: i64, as_one: bool) -> Result<(Vec<Part>, Option<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if source.parts.is_empty() {
         let found = solids(shape, source.title)?
         let warning: Option<str> = if found.len() > 1 { .Some(UNNAMED.clone()) } else { .None }
         return .Ok((found, warning))
     }
-    let shapes: Vec<i64> = if source.parts.len() == 1 { [shape] } else {
-        match render.parts.saved_render_parts(shape, .Arr(source.parts.clone()))? {
-            .Some(found) => [one for part in found if part.shape is .Some(one)]
-            .None => []
-        }
-    }
-    if shapes.len() != source.parts.len() { return .Ok(([whole(shape, source.title)], .Some(NOT_MATCHED.clone()))) }
+    let shapes: Vec<Option<i64>> = if source.parts.len() == 1 { [.Some(shape)] } else { render.parts.shapes_of(shape, .Arr(source.parts.clone()))? }
     let out: Vec<Part> = []
+    let lost: Vec<str> = []
     for i in 0..shapes.len() {
         let id = versioning.py_str(source.parts[i].at("id"))
-        out.push(Part { name: (source.parts[i].str_at("name") ?? id).to_owned(), id, shape: shapes[i] })
+        match shapes[i] {
+            .Some(one) => out.push(Part { name: (source.parts[i].str_at("name") ?? id).to_owned(), id, shape: one })
+            .None => lost.push(id)
+        }
     }
-    .Ok((out, .None))
+    if lost.is_empty() { return .Ok((out, .None)) }
+    if as_one || out.is_empty() { return .Ok(([whole(shape, source.title)], .Some(NOT_MATCHED.clone()))) }
+    .Ok((out, .Some("${not_found(lost)} The other parts have drawings, but they don't show fits with a part that is missing.")))
 }
 
 /// A path as the answer shows it: from the current folder if the file is below it.
@@ -325,14 +327,14 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
         ]))
     }
     let warnings: Vec<str> = []
-    let (parts, warning) = match parts_of(source, shape) { .Ok(v) => v, .Err(message) => fail stopped(mut ctx, message) }
+    let (parts, warning) = match parts_of(source, shape, as_one) { .Ok(v) => v, .Err(message) => fail stopped(mut ctx, message) }
     if warning is .Some(message) && !as_one { warnings.push(message) }
     let ids: Vec<str> = [part.id.clone() for part in parts]
     let missing: Vec<str> = [id.clone() for id in wanted if !seq.contains(ids, id)]
     if !missing.is_empty() {
         // The version has these parts, and the viewer lists them.
         if seq.all(missing, { id => seq.any(source.parts, { p => versioning.py_str(p.at("id")) == id }) }) {
-            fail stopped(mut ctx, "$NOT_FOUND ${text.join(["'$id'" for id in missing], ", ")}. Draw the whole model instead.", [("next_actions", json.arr(["agentcad drawing v${versioning.py_str(source.version.at("version"))} --whole"]))])
+            fail stopped(mut ctx, "${not_found(missing)} Draw the whole model instead.", [("next_actions", json.arr(["agentcad drawing v${versioning.py_str(source.version.at("version"))} --whole"]))])
         }
         fail stopped(
             mut ctx,

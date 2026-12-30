@@ -3,12 +3,17 @@
 // The numbers of a part were measured before the STEP file was written. For a complex shape, writing and reading can add an
 // edge or change the volume by some millionths. Python then finds no part at all. Here, a part that has no exact match takes
 // the sub-shape that is at the same place with nearly the same volume and surface, if there is only one.
+//
+// The volume of a thin free-form part can change by much more, and two equal parts can be at one place. Then the order
+// decides: `run` writes the parts one after the other, and the reader keeps their order.
 namespace render.parts
 
 priv struct Member {
     shape: i64,
     faces: Vec<i64>,
     metrics: json.Json,
+    /// Its place among the shapes directly in the file's compound.
+    child: Option<i64>,
 }
 
 /// Python's `math.isclose`, for a saved value that has to be a finite number. The absolute tolerance is that of `_matches`.
@@ -69,44 +74,65 @@ priv fn matches_one(measured: json.Json, key: str) -> f64 { measured.num_at(key)
 
 priv fn matches_count(measured: json.Json, key: str) -> Option<i64> { measured.int_at(key) }
 
-/// A complete, unambiguous mapping of the saved `parts` to shapes, or None. Each result has the part's own fields
-/// for the renderer; the entries are in the order of `parts`.
-pub fn saved_render_parts(shape: i64, parts: json.Json) -> Result<Option<Vec<render.scene.Part>>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Whether each side of the two boxes is at the same place, to 0.1 mm.
+priv fn same_box(saved: json.Json, measured: json.Json) -> bool {
+    let i: u64 = 0
+    for axis in ["x", "y", "z"] {
+        let side: Option<view json.Json> = if saved.get("bounding_box") is .Some(b) { b.get(axis) } else { .None }
+        let k: u64 = 0
+        for key in ["low", "high"] {
+            if !close(if side is .Some(s) { seq.get(s.items(), k) } else { .None }, matches_number(measured, key, i), 1.0e-9, 0.1) { return false }
+            k += 1
+        }
+        i += 1
+    }
+    true
+}
+
+/// The shape of each saved part, in the order of `parts`. None for a part that isn't found, or whose faces an earlier part has.
+pub fn shapes_of(shape: i64, parts: json.Json) -> Result<Vec<Option<i64>>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let list = parts.items()
-    if (list.is_empty() || !seq.all(list, { p => p.is_obj() })) { return .Ok(.None) }
     let answer = render.ask("view_members", [("shape", .Int(shape))])?
-    let faces = render.handle(answer, "faces")?
-    if faces == 0 { return .Ok(.None) }
     let members: Vec<Member> = []
     for m in answer.at("members").items() {
         members.push(Member {
             shape: render.handle(m, "shape")?,
             faces: if m.get("faces") is .Some(f) { [found for v in f.items() if v.int() is .Some(found)] } else { [] },
             metrics: m.at("metrics").to_owned(),
+            child: m.int_at("child"),
         })
     }
-    let used = Vec.filled(faces.to_u64() + 1, false)
-    let result: Vec<render.scene.Part> = []
-    for part in list {
-        let metrics: view json.Json = match part.get("metrics") {
-            .Some(m) if m.is_obj() => m
-            _ => return .Ok(.None)
-        }
+    let in_order = answer.int_at("children") == .Some(list.len().to_i64())
+    let used = Vec.filled(render.handle(answer, "faces")?.to_u64() + 1, false)
+    let result: Vec<Option<i64>> = []
+    for i in 0..list.len() {
+        let metrics = list[i].at("metrics")
         let found: Vec<view Member> = [seq.lent(m) for m in members if matches(metrics, m.metrics, true)]
         if found.is_empty() { found = [seq.lent(m) for m in members if matches(metrics, m.metrics, false)] }
-        if found.len() != 1 { return .Ok(.None) }
-        for i in found[0].faces {
-            if used[i.to_u64()] { return .Ok(.None) }
-            used[i.to_u64()] = true
+        if found.len() != 1 && in_order { found = [seq.lent(m) for m in members if m.child == .Some(i.to_i64()) && same_box(metrics, m.metrics)] }
+        if found.len() != 1 || seq.any(found[0].faces, { f => used[f.to_u64()] }) {
+            result.push(.None)
+            continue
         }
-        result.push(render.scene.Part {
-            shape: .Some(found[0].shape),
-            color: part.at("color").to_owned(),
-            material: part.str_at("material").cloned(),
-        })
+        for f in found[0].faces { used[f.to_u64()] = true }
+        result.push(.Some(found[0].shape))
     }
-    if (!seq.all(seq.after_n(used, 1), { u => u })) { return .Ok(.None) }
-    let shapes: Vec<i64> = [found for p in result if p.shape is .Some(found)]
+    .Ok(result)
+}
+
+/// A complete, unambiguous mapping of the saved `parts` to shapes, or None. Each result has the part's own fields
+/// for the renderer; the entries are in the order of `parts`.
+pub fn saved_render_parts(shape: i64, parts: json.Json) -> Result<Option<Vec<render.scene.Part>>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let list = parts.items()
+    if (list.is_empty() || !seq.all(list, { p => p.is_obj() })) { return .Ok(.None) }
+    let found = shapes_of(shape, parts)?
+    let shapes: Vec<i64> = [one for part in found if part is .Some(one)]
+    if shapes.len() != list.len() { return .Ok(.None) }
     let covered = render.ask("view_covers", [("shape", .Int(shape)), ("parts", json.arr(shapes))])?.bool_at("covered") ?? false
-    .Ok(if covered { .Some(result) } else { .None })
+    if !covered { return .Ok(.None) }
+    .Ok(.Some([render.scene.Part {
+        shape: found[i],
+        color: list[i].at("color").to_owned(),
+        material: list[i].str_at("material").cloned(),
+    } for i in 0..list.len()]))
 }

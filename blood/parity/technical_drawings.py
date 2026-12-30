@@ -202,11 +202,21 @@ def measured(project, agentcad, drawn):
     pin["edge_count"] += 2; pin["volume"] *= 1.000004; pin["bounding_box"]["x"][0] += 0.002
     file.write_text(json.dumps(meta))
     check("a part with slightly other numbers", [d["part_id"] for d in drawn("v1")["drawings"]], ["bracket", "pin"])
+    # The volume of a thin free-form part can change by more than its place does. The order of the parts then decides.
     pin["volume"] *= 1.01
+    file.write_text(json.dumps(meta))
+    answer = drawn("v1", "--part", "pin")
+    check("a part with another volume", ([d["size_mm"]["z"] for d in answer["drawings"]], answer["warnings"]), ([25.0], []))
+    pin["bounding_box"]["x"] = [x + 5 for x in pin["bounding_box"]["x"]]
     file.write_text(json.dumps(meta))
     status, answer = agentcad("drawing", "v1", "--part", "pin")
     check("a part that isn't in the file", (status, answer["message"], answer["next_actions"]),
-          (1, "The saved parts can't be told apart in the STEP file, so there is no drawing of only 'pin'. Draw the whole model instead.", ["agentcad drawing v1 --whole"]))
+          (1, "The STEP file has no shape where the version's saved data has 'pin'. Draw the whole model instead.", ["agentcad drawing v1 --whole"]))
+    answer = drawn("v1")
+    check("the parts beside it", ([d["part_id"] for d in answer["drawings"]], answer["warnings"]),
+          (["bracket"], ["The STEP file has no shape where the version's saved data has 'pin'. The other parts have drawings, but they don't show fits with a part that is missing."]))
+    check("one part beside it", [d["part_id"] for d in drawn("v1", "--part", "bracket")["drawings"]], ["bracket"])
+    check("the whole model with it", [(d["part_id"], d["size_mm"]["z"]) for d in drawn("v1", "--whole")["drawings"]], [("whole", 47.0)])
     file.write_text(kept)
 
 
