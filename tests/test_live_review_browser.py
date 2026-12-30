@@ -58,8 +58,9 @@ def test_live_comments_survive_builds_and_preserve_unsent_text(
             panel_box = frame.locator("#comments-panel").bounding_box()
             assert canvas_box["x"] + canvas_box["width"] <= panel_box["x"]
             frame.click("#new-comment-btn")
-            # Frame coordinates are local; the live shell's header is outside it.
-            frame.locator("#canvas").click(position={"x": point["x"], "y": point["y"]})
+            # The point is in frame coordinates, and the canvas starts beside the part list.
+            corner = frame.evaluate("(({left, top}) => ({left, top}))(document.querySelector('#canvas').getBoundingClientRect())")
+            frame.locator("#canvas").click(position={"x": point["x"] - corner["left"], "y": point["y"] - corner["top"]})
             frame.locator("#comment-text").fill("Please soften this edge.")
             second = build(2, diff=True)
             assert second["project_viewer"]["url"] == url

@@ -86,8 +86,8 @@ def test_comparison_pin_updates_do_not_repeat_part_name_matching(engine, tmp_pat
         "function detectPartId(mesh, parts=PARTS) {",
         "function detectPartId(mesh, parts=PARTS) { window.partNameMatches = (window.partNameMatches || 0) + 1;",
     ).replace(
-        "setupReviewComments();\n</script>",
-        """setupReviewComments();
+        "setupDrawings();\n</script>",
+        """setupDrawings();
 reviewComments = Array.from({length: 20}, (_, i) => ({
   id: `C${i + 1}`, text: 'Assembly review', status: 'open',
   target: {part_id: `part_${String(i).padStart(4, '0')}`, scope: 'both', source_model: 'b'},

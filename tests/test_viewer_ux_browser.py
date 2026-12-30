@@ -599,3 +599,72 @@ def test_phone_layout_keeps_the_model_in_view(engine, runner, isolated_dir, monk
         finally:
             browser.close()
             live.stop_service()
+
+
+@pytest.mark.browser
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_desktop_panels_never_cover_the_model(engine, tmp_path):
+    """The canvas is the space that the panels leave, and switching between the models never moves it."""
+    if os.environ.get("AGENTCAD_BROWSER_SMOKE") != "1":
+        pytest.skip("set AGENTCAD_BROWSER_SMOKE=1")
+    import trimesh
+    from playwright.sync_api import sync_playwright
+
+    from agentcad.commands.view import _render_unified
+
+    glb = tmp_path / "model.glb"
+    glb.write_bytes(trimesh.creation.box(extents=[20, 10, 5]).export(file_type="glb"))
+    html = tmp_path / "viewer.html"
+    _render_unified(html, glb, glb, parts=[{"id": "box", "name": "Box"}], parts_model="b", default_mode="single-b")
+    with sync_playwright() as playwright:
+        browser = getattr(playwright, engine).launch(headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        try:
+            page.goto(html.as_uri())
+            page.wait_for_function("window.agentcadViewer?.debugState().ready", timeout=45_000)
+            page.click("#pause-btn")
+
+            def box(selector):
+                return page.locator(selector).bounding_box()
+
+            current = box("#canvas")
+            for panel in ("#viewer-topbar", "#part-controls", "#viewer-tools"):
+                assert not _boxes_overlap(current, box(panel)), panel
+            assert page.locator("#part-control-rows").is_visible()
+
+            # Previous and Overlay name the parts, but only Current can hide them.
+            for button in ("#btn-single-a", "#btn-overlay"):
+                page.click(button)
+                assert box("#canvas") == current
+                assert page.locator("#part-readonly-rows").is_visible()
+                assert page.locator("#part-control-rows").is_hidden()
+            page.click("#btn-single-b")
+            assert page.locator("#part-control-rows").is_visible()
+
+            hide = page.get_by_role("button", name="Hide Box")
+            hide.click()
+            page.get_by_role("button", name="Show Box").click()
+            assert hide.is_visible()
+
+            # The folded list gives its space to the model.
+            page.click("#part-sheet-toggle")
+            assert page.locator("#part-control-rows").is_hidden()
+            assert box("#canvas")["width"] > current["width"] + 200
+            page.click("#part-sheet-toggle")
+            assert box("#canvas") == current
+
+            # A page that starts too narrow, as a new frame can, opens the list when it gets its width.
+            page.set_viewport_size({"width": 400, "height": 800})
+            page.reload()
+            page.wait_for_function("window.agentcadViewer?.debugState().ready", timeout=45_000)
+            assert page.locator("#part-control-rows").is_hidden()
+            page.set_viewport_size({"width": 1280, "height": 800})
+            page.wait_for_timeout(150)
+            assert page.locator("#part-control-rows").is_visible()
+            assert box("#canvas") == current
+            assert not errors
+        finally:
+            browser.close()

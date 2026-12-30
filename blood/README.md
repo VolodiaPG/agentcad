@@ -114,7 +114,7 @@ A part takes the values of `[production]` that it does not state itself. But if 
 
 The drawing shows these values above its title block, and its data has them too. `agentcad context`, which an agent reads first, has them as `production`. With the tolerances of both parts, the data also has the least and the most play of a fit, and a warning if the parts may not go together. `agentcad docs production` has all keys.
 
-In the live viewer, click `Drawing`, or `Draw` in the row of a part. The service makes the drawing at that moment, and shows it with links to the four files. A version that was built before this feature has a page without these buttons, so use the command for it.
+In the live viewer, click `Drawing` below the model, or the sheet of paper in the row of a part. The service makes the drawing at that moment, and shows it with links to the four files. A version that was built before this feature has a page without these buttons, so use the command for it.
 
 The views follow ISO 128 in first-angle projection. Only faces and holes along the X, Y or Z axis get a dimension. The answer counts the others in `not_dimensioned`.
 

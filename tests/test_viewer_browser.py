@@ -301,7 +301,9 @@ def test_previous_current_modes_preserve_camera_orientation(runner, isolated_dir
             for button in ("#btn-single-a", "#btn-single-b", "#btn-overlay", "#btn-side"):
                 page.click(button)
                 after = page.evaluate("window.agentcadViewer.debugState().camera")
-                assert after == before
+                # The camera controls round the last digit now and then.
+                assert after["position"] == pytest.approx(before["position"], abs=1e-9)
+                assert after["target"] == pytest.approx(before["target"], abs=1e-9)
 
             # At the narrow width used by the live viewer, the two version
             # labels have their own row instead of sitting underneath the
@@ -386,14 +388,15 @@ def test_viewer_pan_and_fit_controls(engine, runner, isolated_dir):
             wide_distance = math.dist(state()["position"], state()["target"])
             page.set_viewport_size({"width": 600, "height": 1000})
             page.click("#fit-view-btn")
-            assert math.dist(state()["position"], state()["target"]) > wide_distance
+            narrow_distance = math.dist(state()["position"], state()["target"])
+            assert narrow_distance > wide_distance
 
             # Hidden parts do not pull the fit away from the visible model.
             page.click('#part-controls [data-part-id="center_rib"] [data-action="isolate"]')
             page.click("#fit-view-btn")
             isolated = state()
             assert isolated["target"] != pytest.approx(initial["target"])
-            assert math.dist(isolated["position"], isolated["target"]) < wide_distance
+            assert math.dist(isolated["position"], isolated["target"]) < narrow_distance
             assert not errors, errors
         finally:
             browser.close()

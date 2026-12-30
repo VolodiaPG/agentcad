@@ -7,715 +7,482 @@
 <link rel="icon" type="image/svg+xml" href="__FAVICON_URL__">
 <title>agentcad viewer</title>
 <style>
-  body { margin: 0; overflow: hidden; background: #efefef; font-family: monospace; }
+  /* One layout for all windows: views on top, tools at the bottom, panels at the
+     edges. Panels never cover the model: resize() gives the canvas the space
+     that they leave, and writes that space to the --canvas-* variables. */
+  body {
+    --ink: #1f2937; --muted: #5b6675; --line: #dfe3e8; --panel: #fff; --hover: #eef2f6;
+    --accent: #1b75bb; --accent-soft: #e8f1fb; --cut: #b45309;
+    --pass: #1f7a50; --pass-soft: #e8f5ef; --fail: #b42318; --fail-soft: #fdeceb;
+    --shadow: 0 2px 10px rgba(16,24,40,.14);
+    --topbar: 44px; --panel-width: 300px; --tools-height: 56px;
+    --canvas-left: 0px; --canvas-top: var(--topbar); --canvas-width: 100vw; --canvas-height: calc(100vh - var(--topbar) - var(--tools-height));
+    margin: 0; overflow: hidden; background: #efefef; color: var(--ink);
+    font: 13px/1.4 system-ui, -apple-system, sans-serif;
+  }
+  button, select, textarea { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .icon { width: 18px; height: 18px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .swatch { width: 12px; height: 12px; border: 1px solid rgba(0,0,0,.18); border-radius: 3px; box-sizing: border-box; display: inline-block; flex: 0 0 auto; }
   canvas { display: block; }
-  #canvas { position: fixed; top: 0; left: 0; }
-  body.spec-open #canvas { right: 396px; }
-  #viewer-topbar {
-    position: fixed; top: 0; left: 0; width: var(--viewer-width, 100vw);
-    box-sizing: border-box; padding: 10px 12px 0;
-    display: flex; flex-wrap: wrap; align-items: flex-start;
-    gap: 8px 12px;
-    z-index: 30; pointer-events: none;
-  }
-  body.split-open #viewer-topbar { justify-content: flex-end; }
-  #viewer-topbar > * { pointer-events: auto; }
-  #modes {
-    position: static;
-    margin-left: auto;
-    flex: 0 1 auto; max-width: 100%;
-    background: rgba(255,255,255,0.92);
-    border-radius: 6px; overflow: hidden;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.12);
-    display: flex; flex-wrap: wrap; user-select: none;
-  }
-  #modes button {
-    background: transparent; border: none; padding: 8px 12px;
-    font-family: monospace; font-size: 12px; color: #333;
-    cursor: pointer; border-right: 1px solid rgba(0,0,0,0.08);
-    white-space: nowrap;
-  }
-  #modes button:last-child { border-right: none; }
-  #modes button:hover { background: rgba(0,0,0,0.05); }
-  #modes button.active { background: #333; color: #fff; }
-  #modes button.spec.active { background: #1b75bb; color: #fff; }
-  #modes button.disabled { opacity: 0.32; cursor: not-allowed; }
-  #modes button.disabled:hover { background: rgba(0,0,0,0.03); }
-  #mode-tooltip {
-    position: fixed; z-index: 60; display: none; pointer-events: none;
-    max-width: min(320px, calc(100vw - 24px));
-    padding: 8px 10px; border-radius: 6px;
-    background: #1f2933; color: #f8fafc;
-    font: 11px/1.45 system-ui, -apple-system, sans-serif;
-    box-shadow: 0 6px 18px rgba(0,0,0,0.22);
-  }
-  .label {
-    color: #333;
-    padding: 4px 10px; background: rgba(255,255,255,0.88);
-    border-radius: 4px; font-size: 12px; user-select: none;
-    box-shadow: 0 1px 4px rgba(0,0,0,0.08);
-    box-sizing: border-box;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  #label-left {
-    flex: 0 1 auto; min-width: 0; max-width: 100%;
-    align-items: center; gap: 6px;
-  }
-  #label-left .label-text {
-    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  #label-left .label-copy-btn {
-    flex: 0 0 auto; border: 1px solid rgba(0,0,0,0.15); border-radius: 4px;
-    background: #fff; color: #334155; font: 10px monospace; padding: 2px 6px;
-    cursor: pointer; white-space: nowrap;
-  }
-  #label-left .label-copy-btn:hover { background: #eef2f6; }
-  #label-right {
-    position: fixed;
-    left: calc(var(--viewer-width, 100vw) / 2 + 12px);
-    top: calc(var(--topbar-height, 44px) + 10px);
-    max-width: calc(var(--viewer-width, 100vw) / 2 - 24px);
-    z-index: 22;
-  }
-  body.split-open #label-left {
-    position: fixed;
-    left: 16px;
-    top: calc(var(--topbar-height, 44px) + 10px);
-    max-width: calc(var(--viewer-width, 100vw) / 2 - 24px);
-    flex: none;
-    z-index: 22;
-  }
-  #divider {
-    position: fixed; top: 0; bottom: 0; left: calc(var(--viewer-width, 100vw) / 2);
-    width: 1px; background: rgba(0,0,0,0.2);
-    pointer-events: none; display: none;
-  }
-  #overlay-controls {
-    position: absolute; top: var(--controls-top, calc(var(--topbar-height, 48px) + 12px)); left: 12px;
-    max-width: calc(var(--viewer-width, 100vw) - 24px); box-sizing: border-box;
-    background: rgba(255,255,255,0.92); padding: 14px;
-    border-radius: 6px; font-size: 12px; color: #333;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.1); user-select: none;
-    display: none; row-gap: 4px; z-index: 20;
-  }
-  #overlay-controls .row { display: flex; align-items: center; gap: 8px; }
-  #overlay-controls .swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
-  #overlay-controls input[type=range] { width: 120px; }
-  #agent-view {
-    position: fixed; top: 0; left: 0; right: 0; bottom: 0;
-    background: #f5f5f5; overflow: auto;
-    padding: calc(var(--topbar-height, 48px) + 16px) 24px 24px; display: none;
-    box-sizing: border-box;
-  }
-  #agent-view .panel { margin: 0 auto 24px; max-width: 1200px; background: #fff; border-radius: 8px; padding: 16px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
-  #agent-view .panel h3 { margin: 0 0 8px; font-size: 14px; color: #555; font-weight: normal; }
-  #agent-view .panel img { max-width: 100%; display: block; }
-  #agent-view .agent-note { margin: 0 0 14px; color: #222; font-size: 13px; line-height: 1.5; max-width: 840px; }
-  #agent-view .agent-state-grid { display: grid; grid-template-columns: minmax(140px, 220px) minmax(0, 1fr); gap: 8px 14px; font-size: 13px; }
-  #agent-view .agent-state-key { color: #667085; }
-  #agent-view .agent-state-value { color: #222; min-width: 0; }
-  #agent-view .agent-chip {
-    display: inline-flex; align-items: center; gap: 6px; margin: 0 6px 6px 0;
-    padding: 3px 7px; border: 1px solid rgba(0,0,0,0.12); border-radius: 999px;
-    background: #f8fafc; color: #222; font-size: 12px;
-  }
-  #agent-view .agent-swatch { width: 10px; height: 10px; border: 1px solid rgba(0,0,0,0.18); border-radius: 2px; display: inline-block; box-sizing: border-box; }
-  #agent-view .empty-state { color: #667085; font-size: 13px; line-height: 1.5; }
-  #agent-view .empty-state strong { display: block; margin-bottom: 4px; color: #222; font-weight: 600; }
-  #parts-view {
-    position: fixed; top: 0; left: 0; right: 0; bottom: 0;
-    background: #f5f5f5; overflow: auto;
-    padding: calc(var(--topbar-height, 48px) + 16px) 24px 24px; display: none;
-    box-sizing: border-box;
-  }
-  #parts-view .panel { margin: 0 auto; max-width: 720px; background: #fff; border-radius: 8px; padding: 20px 24px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
-  #parts-view h3 { margin: 0 0 12px; font-size: 14px; color: #555; font-weight: normal; }
-  #parts-view h4 { margin: 16px 0 8px; font-size: 11px; color: #667085; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
-  #parts-view ol { margin: 0; padding-left: 24px; font-family: monospace; font-size: 13px; color: #222; }
-  #parts-view ol li { margin: 6px 0; }
-  #parts-view .swatch { width: 11px; height: 11px; border: 1px solid rgba(0,0,0,0.18); border-radius: 2px; display: inline-block; margin-right: 8px; vertical-align: -1px; box-sizing: border-box; }
-  #parts-view .group-list { display: grid; gap: 6px; margin-bottom: 10px; }
-  #parts-view .group-row {
-    display: grid; grid-template-columns: 16px minmax(0, 1fr) auto;
-    align-items: center; gap: 8px; padding: 8px 10px;
-    border: 1px solid rgba(0,0,0,0.08); border-radius: 6px;
-    background: #f8fafc; font-family: monospace; font-size: 13px;
-  }
-  #parts-view .group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #222; }
-  #parts-view .meta { color: #667085; font-size: 11px; white-space: nowrap; }
-  #parts-view .part-group-tag {
-    display: inline-block; margin-left: 8px; padding: 1px 5px;
-    border: 1px solid rgba(0,0,0,0.12); border-radius: 999px;
-    color: #3f4856; background: #f8fafc; font-size: 11px;
-  }
-  #parts-view .changes { margin-bottom: 18px; padding: 14px; border: 1px solid #d9dee7; border-radius: 7px; background: #f8fafc; }
-  #parts-view .changes h4 { margin-top: 0; }
-  #parts-view .change-summary { margin: 0 0 10px; color: #222; font-size: 13px; font-weight: 700; }
-  #parts-view .parts-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 20px; margin-top: 8px; }
-  #parts-view .parts-col h4 { margin-top: 0; }
-  #parts-view .parts-col.previous ol { color: #52606d; }
-  #parts-view .change-empty { margin: 0; color: #667085; font-size: 12px; }
-  #parts-view .change-list { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
-  #parts-view .change-row { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; font-size: 12px; line-height: 1.4; }
-  #parts-view .change-kind { color: #667085; text-transform: uppercase; font-size: 10px; font-weight: 700; letter-spacing: .04em; }
-  #parts-view .change-items { color: #222; }
-  #part-controls {
-    position: absolute; top: var(--controls-top, calc(var(--topbar-height, 48px) + 12px)); left: 12px; z-index: 20;
-    width: 340px; max-width: calc(var(--viewer-width, 100vw) - 24px); box-sizing: border-box;
-    max-height: calc(100vh - var(--controls-top, calc(var(--topbar-height, 48px) + 12px)) - var(--bottom-reserved, 80px)); overflow: auto;
-    background: rgba(255,255,255,0.94); border: 1px solid rgba(0,0,0,0.10);
-    border-radius: 6px; box-shadow: 0 2px 10px rgba(0,0,0,0.12);
-    color: #1f2933; display: none; user-select: none;
-  }
-  #part-controls .head {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 10px 12px; border-bottom: 1px solid rgba(0,0,0,0.08);
-  }
-  #part-controls h3 { margin: 0; font-size: 13px; font-weight: 700; }
-  #part-controls #part-sheet-toggle { display: none; }
-  #part-controls .actions { display: flex; gap: 6px; align-items: center; }
-  #part-controls .actions button { white-space: nowrap; }
-  #part-controls .handoff {
-    display: none; margin: 10px 10px 0; padding: 8px 10px;
-    border: 1px solid rgba(27,117,187,0.20); border-radius: 6px;
-    background: rgba(232,241,251,0.78);
-  }
-  #part-controls .handoff-title {
-    margin: 0; color: #1d4f7a; font-size: 11px; font-weight: 700;
-  }
-  #part-controls .handoff-note {
-    margin: 4px 0 0; color: #2f3b4a; font-size: 11px; line-height: 1.35;
-  }
-  #part-controls button {
-    border: 1px solid rgba(0,0,0,0.14); background: #fff; color: #27313f;
-    border-radius: 5px; padding: 5px 7px; font-family: monospace; font-size: 11px;
-    cursor: pointer;
-  }
-  #part-controls button:hover { background: #f2f5f8; }
-  #part-controls button.active { background: #27313f; color: #fff; border-color: #27313f; }
-  #part-controls .rows { display: grid; gap: 6px; padding: 10px; }
-  #part-controls .section-title { padding: 8px 10px 0; color: #667085; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; }
-  #part-controls .part-row {
-    display: grid; grid-template-columns: 16px minmax(0, 1fr) auto;
-    align-items: center; gap: 8px; padding: 7px; border: 1px solid rgba(0,0,0,0.08);
-    border-radius: 6px; background: rgba(255,255,255,0.85);
-  }
-  #part-controls .part-row.selected { border-color: #1b75bb; box-shadow: 0 0 0 3px rgba(27,117,187,0.12); }
-  #part-controls .part-row.hidden { opacity: 0.48; }
-  #part-controls .group-row { background: rgba(248,250,252,0.95); border-style: solid; }
-  #part-controls .swatch { width: 12px; height: 12px; border: 1px solid rgba(0,0,0,0.18); border-radius: 2px; box-sizing: border-box; }
-  #part-controls .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-  #part-controls .sub { color: #667085; font-size: 10px; margin-top: 2px; }
-  #part-controls .row-actions { display: flex; gap: 4px; }
-  #part-controls .foot { padding: 0 12px 10px; color: #667085; font-size: 10px; line-height: 1.35; }
-  #spec-panel {
-    position: fixed; top: 0; right: 0; bottom: 0; width: min(396px, 46vw);
-    background: #fff; border-left: 1px solid #d9dee7;
-    display: none; grid-template-rows: auto minmax(0, 1fr);
-    box-sizing: border-box; z-index: 25; color: #1d2430;
-  }
-  @media (max-width: 960px) {
-    #spec-panel { width: min(360px, 38vw); }
-    #comments-panel { width: min(320px, 36vw); }
-  }
-  body.spec-open #spec-panel { display: grid; }
-  #spec-panel .head { padding: 14px 16px; border-bottom: 1px solid #d9dee7; background: #fbfcfd; }
-  #spec-panel .verdict { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
-  #close-spec-btn {
-    margin-left: auto; flex: 0 0 auto;
-    border: 1px solid #cfd5de; border-radius: 6px;
-    background: #fff; color: #27313f;
-    padding: 5px 10px; font: 11px monospace; cursor: pointer;
-    white-space: nowrap;
-  }
-  #close-spec-btn:hover { background: #eef2f6; }
-  #spec-panel .pill {
-    display: inline-grid; place-items: center; padding: 4px 12px;
-    border-radius: 999px; font-size: 12px; font-weight: 800;
-    text-transform: uppercase; letter-spacing: .04em;
-  }
-  #spec-panel .pill.pass { background: #e8f5ef; color: #1f8a5b; }
-  #spec-panel .pill.fail { background: #fae9e8; color: #c2413f; }
-  #spec-panel .pill.info { background: #e8f1fb; color: #1b75bb; }
-  #spec-panel h1 { margin: 0; font-size: 14px; line-height: 1.2; }
-  #spec-panel h1 small { display: block; margin-top: 2px; color: #667085; font-size: 11px; font-weight: normal; }
-  #spec-panel .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-  #spec-panel .stat { padding: 8px; border: 1px solid #d9dee7; border-radius: 6px; background: #fff; }
-  #spec-panel .stat span { display: block; color: #667085; font-size: 10px; text-transform: uppercase; letter-spacing: .03em; }
-  #spec-panel .stat strong { display: block; margin-top: 3px; font-size: 13px; white-space: nowrap; }
-  #spec-panel .scroll { min-height: 0; overflow: auto; padding: 14px 16px 18px; }
-  #spec-panel section { margin-bottom: 20px; }
-  #spec-panel h2 { margin: 0 0 8px; color: #3b4554; font-size: 12px; text-transform: uppercase; }
-  #spec-panel .rows { display: grid; gap: 8px; }
-  #spec-panel .review-row {
-    width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto;
-    gap: 10px; align-items: center; text-align: left;
-    border: 1px solid #d9dee7; border-radius: 7px; background: #fff;
-    padding: 10px; cursor: pointer; font: inherit; color: inherit;
-  }
-  #spec-panel .review-row:hover, #spec-panel .review-row.active {
-    border-color: #1b75bb; box-shadow: 0 0 0 3px rgba(27,117,187,0.12);
-  }
-  #spec-panel .review-row.pass { border-left: 3px solid #1f8a5b; }
-  #spec-panel .review-row.fail { border-left: 3px solid #c2413f; }
-  #spec-panel .title { min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; }
-  #spec-panel .title span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #spec-panel .dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; background: #1b75bb; }
-  #spec-panel .dot.pass { background: #1f8a5b; }
-  #spec-panel .dot.fail { background: #c2413f; }
-  #spec-panel .sub { grid-column: 1 / -1; color: #667085; font-size: 12px; line-height: 1.4; }
-  #spec-panel .badge {
-    min-width: 56px; height: 24px; display: inline-grid; place-items: center;
-    padding: 0 8px; border-radius: 999px; background: #f7f8fa;
-    color: #3f4856; font-size: 11px; font-weight: 800; text-transform: uppercase;
-  }
-  #spec-panel .badge.pass { background: #e8f5ef; color: #1f8a5b; }
-  #spec-panel .badge.fail { background: #fae9e8; color: #c2413f; }
-  #spec-panel .metric-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-  #spec-panel .metric { padding: 10px 8px; border: 1px solid #d9dee7; border-radius: 6px; background: #fff; }
-  #spec-panel .metric span { display: block; font-size: 10px; color: #667085; text-transform: uppercase; }
-  #spec-panel .metric strong { display: block; margin-top: 4px; font-size: 14px; }
-  #spec-panel .cmd {
-    width: 100%; min-height: 32px; border: 1px solid #d9dee7; border-radius: 6px;
-    background: #f8fafc; padding: 7px 9px; color: #313b4b; text-align: left;
-    font-family: monospace; font-size: 11px; cursor: pointer;
-  }
-  #info {
-    position: absolute; bottom: 12px; left: 16px; color: #666;
-    font-size: 11px; user-select: none;
-  }
-  #viewer-tools {
-    position: absolute; bottom: 38px; left: 16px; z-index: 35;
-    display: flex; gap: 6px;
-  }
-  #viewer-tools button {
-    height: 34px; padding: 0 12px; border: 1px solid rgba(0,0,0,.14);
-    border-radius: 6px; background: rgba(255,255,255,.94); color: #27313f;
-    font: 12px monospace; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.12);
-  }
-  #viewer-tools button:hover { background: #e8eef5; }
-  #viewer-tools button[aria-pressed="true"] { background: #333; color: #fff; }
+  #canvas { position: fixed; top: var(--canvas-top); left: var(--canvas-left); }
   #canvas.pan-mode { cursor: grab; }
   #canvas.pan-mode:active { cursor: grabbing; }
-  #pause-btn {
-    position: absolute; bottom: 16px; right: calc(100vw - var(--viewer-width, 100vw) + 16px);
-    width: 32px; height: 32px; border: none; border-radius: 50%;
-    background: rgba(0,0,0,0.4); color: #fff;
-    font-size: 14px; line-height: 32px; text-align: center;
-    cursor: pointer; user-select: none;
+
+  /* Buttons inside panels */
+  :where(#part-controls, #spec-panel, #comments-panel, #section-controls, #drawing-dialog, #agent-handoff-banner) :is(button, select, .links a) {
+    min-height: 30px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px;
+    background: #fff; color: inherit; font-size: 12px; white-space: nowrap; cursor: pointer;
   }
-  #pause-btn:hover { background: rgba(0,0,0,0.6); }
-  #export-gif-btn {
-    position: absolute; bottom: 16px; right: calc(100vw - var(--viewer-width, 100vw) + 56px);
-    height: 32px; padding: 0 12px; border: none; border-radius: 16px;
-    background: rgba(0,0,0,0.4); color: #fff;
-    font-family: monospace; font-size: 12px;
-    cursor: pointer; user-select: none;
+  :where(#part-controls, #spec-panel, #comments-panel, #section-controls, #drawing-dialog, #agent-handoff-banner) :is(button, .links a):hover { background: var(--hover); }
+  :is(#comments-panel button.primary, #drawing-dialog .links a.primary) { background: var(--accent) !important; border-color: var(--accent) !important; color: #fff !important; }
+  :is(#comments-panel button.primary, #drawing-dialog .links a.primary):hover { background: #155c93 !important; }
+
+  /* Views */
+  #viewer-topbar {
+    position: fixed; inset: 0 0 auto; z-index: 30; height: var(--topbar); box-sizing: border-box;
+    display: flex; align-items: center; padding: 0 8px; background: var(--panel); border-bottom: 1px solid var(--line);
   }
-  #export-gif-btn:hover { background: rgba(0,0,0,0.6); }
-  #export-gif-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-  #export-progress {
-    position: absolute; bottom: 56px; right: calc(100vw - var(--viewer-width, 100vw) + 16px);
-    background: rgba(0,0,0,0.7); color: #fff;
-    font-family: monospace; font-size: 11px;
-    padding: 6px 10px; border-radius: 4px; user-select: none;
+  #modes { position: relative; display: flex; gap: 12px; max-width: 100%; overflow-x: auto; scrollbar-width: none; user-select: none; }
+  #modes::-webkit-scrollbar { display: none; }
+  #modes .group { display: flex; gap: 2px; flex: 0 0 auto; }
+  #modes .group + .group { padding-left: 12px; border-left: 1px solid var(--line); }
+  #modes button {
+    height: 32px; padding: 0 12px; border: 0; border-radius: 6px; background: none;
+    color: var(--muted); font-weight: 500; cursor: pointer; white-space: nowrap;
   }
-  #viewer-tools #comment-toggle-btn.active { background: #1b75bb; border-color: #1b75bb; color: #fff; }
-  #viewer-tools #section-btn[aria-pressed="true"] { background: #d97706; border-color: #b45309; color: #fff; }
-  #comment-toggle-btn[disabled] { opacity: .5; cursor: not-allowed; }
-  #drawing-dialog {
-    width: min(1180px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px); padding: 0;
-    border: 1px solid #d9dee7; border-radius: 8px; color: #27313f; font: 12px monospace;
-    box-shadow: 0 12px 40px rgba(0,0,0,.28);
+  #modes button:focus-visible { outline-offset: -2px; }
+  #modes button:hover { background: var(--hover); color: var(--ink); }
+  #modes button.active { background: var(--accent-soft); color: #125987; font-weight: 600; }
+  #modes button.disabled { opacity: .45; cursor: not-allowed; }
+  #modes button.disabled:hover { background: none; }
+  #mode-tooltip {
+    position: fixed; z-index: 60; display: none; pointer-events: none;
+    max-width: min(320px, calc(100vw - 24px)); padding: 8px 10px; border-radius: 6px;
+    background: #1f2933; color: #f8fafc; font-size: 12px; box-shadow: var(--shadow);
   }
-  #drawing-dialog[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); }
-  #drawing-dialog::backdrop { background: rgba(23,43,61,.45); }
-  #drawing-dialog .head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid #e3e6eb; }
-  #drawing-dialog h2 { margin: 0 auto 0 0; font-size: 14px; }
-  #drawing-dialog :is(button, select, .links a) {
-    height: 30px; box-sizing: border-box; padding: 0 10px; border: 1px solid rgba(0,0,0,.18); border-radius: 5px;
-    background: #fff; color: inherit; font: inherit; line-height: 28px; text-decoration: none; cursor: pointer;
+
+  /* Labels on the canvas */
+  .label {
+    position: fixed; z-index: 22; top: calc(var(--canvas-top) + 10px); box-sizing: border-box; height: 28px;
+    align-items: center; padding: 0 10px; border-radius: 6px; background: rgba(255,255,255,.9); box-shadow: 0 1px 3px rgba(16,24,40,.12);
+    font-size: 12px; line-height: 28px; user-select: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  #drawing-dialog :is(button, .links a):hover { background: #f2f5f8; }
-  #drawing-dialog .links { display: flex; gap: 8px; }
-  #drawing-dialog .links a.primary { background: #1b75bb; border-color: #1b75bb; color: #fff; }
-  #drawing-dialog .links a[hidden] { display: none; }
-  #drawing-status { margin: 0; padding: 9px 14px; line-height: 1.5; background: #f8fafc; color: #475467; }
-  #drawing-status.error { background: #fef3f2; color: #b42318; }
-  #drawing-sheet { overflow: auto; }
-  #drawing-sheet img { display: block; width: 100%; min-width: 860px; }
-  #drawing-dialog.busy #drawing-sheet { opacity: .35; }
-  #section-controls {
-    display: none; flex-direction: column; gap: 8px;
-    width: 292px; max-width: calc(var(--viewer-width, 100vw) - 32px); box-sizing: border-box;
-    padding: 10px 12px; border: 1px solid rgba(180,83,9,0.28); border-radius: 7px;
-    background: rgba(255,255,255,0.96); color: #1f2933;
-    box-shadow: 0 3px 12px rgba(0,0,0,0.14); font: 11px monospace; user-select: none;
+  #label-left { left: calc(var(--canvas-left) + 12px); max-width: min(460px, calc(var(--canvas-width) - 24px)); gap: 8px; }
+  #label-left .label-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  #label-left .label-copy-btn { flex: 0 0 auto; padding: 2px 4px; border: 0; background: none; color: var(--accent); font-size: 12px; cursor: pointer; }
+  #label-right { left: calc(var(--canvas-left) + var(--canvas-width) / 2 + 12px); max-width: calc(var(--canvas-width) / 2 - 24px); }
+  body.split-open #label-left { max-width: calc(var(--canvas-width) / 2 - 24px); }
+  #divider {
+    position: fixed; top: var(--canvas-top); height: var(--canvas-height); left: calc(var(--canvas-left) + var(--canvas-width) / 2);
+    width: 1px; background: rgba(0,0,0,.2); pointer-events: none; display: none;
   }
-  #section-controls.open { display: flex; }
-  #section-controls .sec-head {
-    display: flex; align-items: center; gap: 6px;
+  #overlay-controls {
+    position: fixed; z-index: 20; top: calc(var(--canvas-top) + 10px); left: calc(var(--canvas-left) + 12px);
+    max-width: calc(var(--canvas-width) - 24px); box-sizing: border-box; padding: 10px 14px;
+    grid-template-columns: minmax(0, 1fr) auto; gap: 8px 14px; align-items: center; display: none;
+    background: rgba(255,255,255,.95); border-radius: 8px; box-shadow: var(--shadow); font-size: 12px; user-select: none;
   }
-  #section-controls .sec-head strong { font-size: 11px; color: #9a3412; text-transform: uppercase; letter-spacing: .03em; }
-  #section-controls #section-kept-label { color: #667085; font-size: 10px; margin-left: auto; white-space: nowrap; }
-  #section-controls .sec-row { display: flex; align-items: center; gap: 8px; }
-  #section-controls .sec-axes { display: inline-flex; border: 1px solid rgba(0,0,0,0.14); border-radius: 5px; overflow: hidden; }
-  #section-controls .sec-axes button {
-    border: none; border-right: 1px solid rgba(0,0,0,0.10); border-radius: 0;
-    background: #fff; color: #27313f; padding: 4px 10px; font: 11px monospace; cursor: pointer;
+  #overlay-controls .row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  #overlay-controls label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #overlay-controls input[type=range] { width: 96px; accent-color: var(--accent); }
+
+  /* Tools */
+  #viewer-tools {
+    position: fixed; z-index: 27; bottom: 0; left: var(--canvas-left); width: var(--canvas-width); height: var(--tools-height);
+    display: flex; justify-content: safe center; gap: 2px; padding: 4px; box-sizing: border-box; overflow-x: auto; scrollbar-width: none; container-type: inline-size;
+    background: var(--panel); border-top: 1px solid var(--line);
   }
-  #section-controls .sec-axes button:last-child { border-right: none; }
-  #section-controls .sec-axes button.active { background: #27313f; color: #fff; font-weight: 700; }
-  #section-controls button {
-    border: 1px solid rgba(0,0,0,0.16); border-radius: 5px; background: #fff; color: #27313f;
-    padding: 4px 8px; font: 11px monospace; cursor: pointer; white-space: nowrap;
+  #viewer-tools button {
+    position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    min-width: 44px; height: 47px; padding: 0 8px; border: 0; border-radius: 7px; background: none;
+    font-size: 11px; line-height: 14px; white-space: nowrap; cursor: pointer;
   }
-  #section-controls button:hover { background: #f2f5f8; }
-  #section-controls #section-flip-btn[aria-pressed="true"] { background: #27313f; border-color: #27313f; color: #fff; }
-  #section-controls input[type=range] { flex: 1 1 auto; min-width: 0; accent-color: #d97706; }
-  #section-controls #section-offset-value { min-width: 64px; text-align: right; font-weight: 700; color: #1f2933; }
+  @container (max-width: 400px) { #viewer-tools button { min-width: 0; padding: 0 3px; font-size: 10px; } }
+  #comment-count {
+    position: absolute; top: 2px; left: calc(50% + 4px); min-width: 16px; padding: 0 4px; box-sizing: border-box; border-radius: 8px;
+    background: var(--accent); color: #fff; font-size: 10px; line-height: 16px; font-weight: 600;
+  }
+  #comment-count:empty { display: none; }
+  #viewer-tools button[hidden] { display: none; }
+  #viewer-tools button:hover { background: var(--hover); }
+  #viewer-tools button:is([aria-pressed="true"], .active) { background: var(--accent-soft); color: #125987; }
+  #viewer-tools #section-btn[aria-pressed="true"] { background: #fdf0e1; color: var(--cut); }
+  #viewer-tools button:disabled { opacity: .45; cursor: not-allowed; }
+  #info, #export-progress {
+    position: fixed; z-index: 21; bottom: calc(100vh - var(--canvas-top) - var(--canvas-height) + 8px); left: calc(var(--canvas-left) + var(--canvas-width) / 2); transform: translateX(-50%);
+    width: max-content; max-width: calc(var(--canvas-width) - 16px); text-align: center; font-size: 12px; user-select: none; pointer-events: none;
+  }
+  #info { color: var(--muted); }
+  #info.seen, body.placing-comment #info, body:has(:is(#section-controls.open, #agent-handoff-banner.visible, #offline-snapshot-banner.visible)) #info { visibility: hidden; }
+  #export-progress { z-index: 37; padding: 6px 12px; box-sizing: border-box; border-radius: 6px; background: #1f2933; color: #fff; }
+
+  /* Notes, section and placement: a stack above the tools */
   #viewer-banners {
-    position: absolute; bottom: 80px; left: 16px; z-index: 36;
-    display: flex; flex-direction: column; gap: 6px; align-items: flex-start;
-    max-width: min(540px, calc(var(--viewer-width, 100vw) - 32px));
-    pointer-events: none;
+    position: fixed; z-index: 26; bottom: calc(100vh - var(--canvas-top) - var(--canvas-height) + 10px); left: calc(var(--canvas-left) + var(--canvas-width) / 2); transform: translateX(-50%);
+    display: flex; flex-direction: column; gap: 8px; align-items: center; width: calc(var(--canvas-width) - 24px); pointer-events: none;
   }
-  #viewer-banners > * { pointer-events: auto; }
-  #agent-handoff-banner {
-    display: none; align-items: flex-start; gap: 10px;
-    padding: 8px 12px; border: 1px solid #1b75bb; border-radius: 6px;
-    background: rgba(240,247,255,0.96); color: #16324f;
-    box-shadow: 0 2px 10px rgba(0,0,0,0.12); font: 11px monospace;
-  }
+  #viewer-banners > * { pointer-events: auto; box-sizing: border-box; max-width: min(540px, 100%); border-radius: 8px; box-shadow: var(--shadow); font-size: 12px; }
+  #agent-handoff-banner { display: none; align-items: flex-start; gap: 10px; padding: 8px 8px 8px 12px; background: #f0f7ff; border: 1px solid #a9cdea; color: #16324f; }
   #agent-handoff-banner.visible { display: flex; }
   #agent-handoff-banner .body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   #agent-handoff-banner .ids { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
-  #agent-handoff-banner .id-pill {
-    padding: 1px 5px; border-radius: 4px; background: rgba(27,117,187,0.12); color: #155c93;
-  }
-  #agent-handoff-banner button {
-    border: 1px solid rgba(27,117,187,0.3); border-radius: 4px; background: #fff;
-    color: #16324f; cursor: pointer; font: 11px monospace; padding: 2px 6px;
-  }
-  #offline-snapshot-banner {
-    display: none; align-items: center; flex-wrap: wrap; gap: 8px;
-    padding: 8px 12px; border: 1px solid #d4a72c; border-radius: 6px;
-    background: rgba(255,250,235,0.96); color: #5c4308;
-    box-shadow: 0 2px 10px rgba(0,0,0,0.12); font: 11px monospace;
-  }
+  #agent-handoff-banner .id-pill { padding: 1px 6px; border-radius: 4px; background: rgba(27,117,187,.12); color: #155c93; }
+  #agent-handoff-banner button { border: 0; background: none; font-size: 16px; }
+  #offline-snapshot-banner { display: none; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; border: 1px solid #e3c36b; background: #fffaeb; color: #5c4308; }
   #offline-snapshot-banner.visible { display: flex; }
-  #offline-snapshot-banner a {
-    padding: 4px 8px; border-radius: 4px; background: #1b75bb; color: #fff;
-    text-decoration: none; font-weight: 700; white-space: nowrap;
-  }
-  #offline-snapshot-banner a:hover { background: #155c93; }
-  #offline-snapshot-banner code {
-    padding: 1px 4px; border-radius: 3px; background: rgba(0,0,0,0.06);
-  }
-  body.placing-comment #canvas {
-    cursor: crosshair;
-    outline: 4px solid rgba(27,117,187,.8);
-    outline-offset: -4px;
-  }
+  #offline-snapshot-banner a { padding: 5px 10px; border-radius: 6px; background: var(--accent); color: #fff; text-decoration: none; font-weight: 600; white-space: nowrap; }
+  #section-controls { display: none; flex-direction: column; gap: 8px; width: 320px; padding: 10px 12px; background: var(--panel); user-select: none; }
+  #section-controls.open { display: flex; }
+  #section-controls .sec-head, #section-controls .sec-row { display: flex; align-items: center; gap: 8px; }
+  #section-controls .sec-head strong { font-size: 13px; }
+  #section-controls #section-kept-label { margin-right: auto; color: var(--muted); white-space: nowrap; }
+  #section-controls .sec-axes { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  #section-controls .sec-axes button { min-height: 28px; border: 0; border-radius: 0; padding: 0 14px; }
+  #section-controls :is(.sec-axes button.active, #section-flip-btn[aria-pressed="true"]) { background: #fdf0e1; color: var(--cut); font-weight: 600; }
+  #section-controls input[type=range] { flex: 1 1 auto; min-width: 0; accent-color: #d97706; }
+  #section-controls #section-offset-value { min-width: 64px; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
   #comment-placement-hud {
-    position: fixed; top: var(--hud-top, calc(var(--topbar-height, 48px) + 10px));
-    left: calc(var(--viewer-width, 100vw) / 2); z-index: 44;
-    display: none; transform: translateX(-50%); align-items: center; flex-wrap: wrap;
-    justify-content: center; gap: 8px 10px;
-    max-width: calc(var(--viewer-width, 100vw) - 24px); padding: 9px 14px; border-radius: 8px;
-    background: #172b3d; color: #fff; box-shadow: 0 5px 18px rgba(0,0,0,.28);
-    font: 12px monospace; pointer-events: auto; box-sizing: border-box;
+    display: none; align-items: center; flex-wrap: wrap; justify-content: center; gap: 8px 10px; padding: 8px 12px; background: #172b3d; color: #fff;
   }
   body.placing-comment #comment-placement-hud { display: flex; }
-  #comment-placement-hud strong { color: #78c8ff; text-transform: uppercase; }
-  #comment-placement-hud kbd {
-    padding: 2px 5px; border: 1px solid rgba(255,255,255,.4); border-radius: 4px;
-    background: rgba(255,255,255,.1); color: #fff; font: 10px monospace;
+  #comment-placement-hud button { min-height: 28px; padding: 0 10px; border: 1px solid rgba(255,255,255,.35); border-radius: 6px; background: none; color: #fff; cursor: pointer; }
+  #comment-placement-hud button:hover { background: rgba(255,255,255,.12); }
+  #comment-placement-hud kbd { font: inherit; opacity: .7; }
+  #overlay-pin-target { display: none; align-items: center; gap: 5px; }
+  #overlay-pin-target button.active { background: var(--accent); border-color: #78c8ff; font-weight: 600; }
+  #overlay-pin-target button:disabled { opacity: .35; cursor: not-allowed; }
+
+  /* Part list: a column at the left that folds to a strip */
+  #part-controls {
+    position: fixed; z-index: 20; top: var(--topbar); left: 0; bottom: 0; width: var(--panel-width); box-sizing: border-box;
+    display: none; overflow: auto; background: var(--panel); border-right: 1px solid var(--line); user-select: none;
   }
-  #comment-placement-hud #cancel-placement-btn {
-    padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer;
+  #part-controls .head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 14px; background: var(--panel); }
+  #part-controls h3 { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #part-controls .actions { display: flex; gap: 6px; }
+  #part-controls .actions button { padding: 0 8px; }
+  #part-controls button.active { background: var(--accent-soft); border-color: #a9cdea; color: #125987; }
+  #part-controls #part-sheet-toggle { flex: 0 0 auto; width: 28px; padding: 0; border: 0; order: 1; }
+  #part-sheet-toggle .icon { display: block; margin: auto; transition: transform .15s; }
+  #part-controls:not(.expanded) #part-sheet-toggle .icon { transform: rotate(180deg); }
+  #part-controls .handoff { display: none; margin: 0 10px 8px; padding: 8px 10px; border-radius: 6px; background: var(--accent-soft); font-size: 12px; }
+  #part-controls .handoff-title { margin: 0; color: #125987; font-weight: 600; }
+  #part-controls .handoff-note { margin: 2px 0 0; }
+  #part-controls .rows { padding: 0 6px 12px; }
+  #part-controls .section-title { padding: 8px 8px 4px; color: var(--muted); font-size: 11px; font-weight: 600; }
+  #part-controls .part-row { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; align-items: center; gap: 0 10px; min-height: 44px; padding: 0 4px 0 8px; border-radius: 6px; }
+  #part-controls .part-row:hover { background: #f6f8fa; }
+  #part-controls .part-row.selected { background: var(--accent-soft); }
+  #part-controls .part-row.hidden :is(.swatch, .name, .sub) { opacity: .45; }
+  #part-controls .name { display: block; max-width: 100%; min-height: 0; padding: 0; border: 0; border-radius: 3px; background: none; font-size: 13px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #part-controls button.name:hover { background: none; text-decoration: underline; }
+  #part-controls .sub { color: var(--muted); font-size: 11px; line-height: 1.3; overflow-wrap: anywhere; }
+  #part-controls .row-actions { display: flex; }
+  #part-controls .row-actions button { width: 30px; padding: 0; border: 0; background: none; color: var(--muted); }
+  #part-controls .row-actions .icon { display: block; margin: auto; }
+  #part-controls .row-actions button:hover { background: rgba(16,24,40,.08); color: var(--ink); }
+  #part-controls .row-actions button.active { color: var(--accent); }
+  #part-controls .foot { display: none; padding: 0 14px 12px; color: var(--muted); font-size: 12px; }
+  #part-readonly-rows { display: none; }
+  #part-controls.readonly :is(.actions, .handoff, #part-control-rows) { display: none !important; }
+  #part-controls.readonly :is(.foot, #part-readonly-rows) { display: block; }
+  #part-controls .part-comment-badge { margin-left: 6px; color: var(--accent); font-size: 11px; font-weight: 600; }
+
+  /* Spec check and comments: columns at the right */
+  #spec-panel, #comments-panel {
+    position: fixed; top: var(--topbar); right: 0; bottom: 0; width: 360px; box-sizing: border-box; display: none;
+    background: var(--panel); border-left: 1px solid var(--line);
   }
-  #overlay-pin-target {
-    display: none; align-items: center; gap: 5px;
-    padding: 2px 6px; border-radius: 6px; background: rgba(255,255,255,0.08);
-  }
-  #overlay-pin-target .target-label { color: #cbd5e1; font-size: 11px; }
-  #overlay-pin-target button {
-    border: 1px solid rgba(255,255,255,0.28); border-radius: 4px;
-    background: rgba(255,255,255,0.08); color: #fff;
-    padding: 3px 8px; font: 11px monospace; cursor: pointer;
-  }
-  #overlay-pin-target button.active { background: #1b75bb; border-color: #78c8ff; font-weight: 700; }
-  #overlay-pin-target button:disabled { opacity: 0.35; cursor: not-allowed; }
-  #comment-target-preview[data-target-role="a"] {
-    background: rgba(0,114,178,.28);
-    box-shadow: 0 0 0 3px #0072b2, 0 3px 12px rgba(0,0,0,.35);
-  }
-  #comment-target-preview[data-target-role="b"] {
-    background: rgba(230,159,0,.28);
-    box-shadow: 0 0 0 3px #e69f00, 0 3px 12px rgba(0,0,0,.35);
-  }
-  #comment-target-preview {
-    position: fixed; z-index: 43; display: none; width: 28px; height: 28px;
-    transform: translate(-50%, -50%); box-sizing: border-box; border: 3px solid #fff;
-    border-radius: 50%; background: rgba(27,117,187,.3);
-    box-shadow: 0 0 0 3px #1b75bb, 0 3px 12px rgba(0,0,0,.35);
-    pointer-events: none;
-  }
-  #comment-target-preview::before {
-    content: ''; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px;
-    transform: translate(-50%, -50%); border-radius: 50%; background: #fff;
-  }
-  #comment-target-preview.locked {
-    width: 34px; height: 34px; background: #1b75bb;
-    box-shadow: 0 0 0 4px rgba(27,117,187,.28), 0 3px 12px rgba(0,0,0,.35);
-  }
-  #comment-target-preview.locked::after {
-    content: 'Comment here'; position: absolute; top: 39px; left: 50%;
-    transform: translateX(-50%); width: max-content; padding: 4px 7px; border-radius: 4px;
-    background: #172b3d; color: #fff; font: 10px monospace;
-  }
-  #comment-pins { position: fixed; inset: 0; z-index: 34; pointer-events: none; }
-  .comment-pin {
-    position: absolute; transform: translate(-50%, -50%); pointer-events: auto;
-    min-width: 26px; height: 26px; padding: 0 6px; border: 2px solid #fff;
-    border-radius: 14px; background: #1b75bb; color: #fff; font: 700 11px monospace;
-    box-shadow: 0 2px 7px rgba(0,0,0,.32); cursor: pointer;
-  }
-  .comment-pin.addressed { background: #d97706; }
-  .comment-pin.resolved { background: #667085; }
-  .comment-pin.draft { background: #b54708; border-style: dashed; }
-  body.placing-comment .comment-pin { pointer-events: none; opacity: .35; }
-  #comments-panel {
-    position: fixed; top: 0; right: 0; bottom: 0; z-index: 45; width: min(360px, 44vw);
-    display: none; grid-template-rows: auto auto minmax(0,1fr) auto;
-    box-sizing: border-box; background: #fff; border-left: 1px solid #d9dee7;
-    box-shadow: -4px 0 18px rgba(0,0,0,.10); color: #1d2430;
-  }
+  #spec-panel { z-index: 25; grid-template-rows: auto minmax(0, 1fr); }
+  body.spec-open #spec-panel { display: grid; }
+  #spec-panel .head { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  #spec-panel .verdict { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 12px; }
+  #close-spec-btn { margin-left: auto; flex: 0 0 auto; }
+  #spec-panel :is(.pill, .badge) { flex: 0 0 auto; padding: 3px 9px; border-radius: 999px; background: #f1f3f6; font-size: 11px; font-weight: 600; }
+  #spec-panel :is(.pill, .badge)::first-letter { text-transform: uppercase; }
+  #spec-panel :is(.pill, .badge).pass { background: var(--pass-soft); color: var(--pass); }
+  #spec-panel :is(.pill, .badge).fail { background: var(--fail-soft); color: var(--fail); }
+  #spec-panel .pill.info { background: var(--accent-soft); color: #125987; }
+  #spec-panel h1 { min-width: 0; margin: 0; font-size: 14px; line-height: 1.4; }
+  #spec-panel h1 small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; overflow-wrap: anywhere; }
+  #spec-panel :is(.stats, .metric-grid) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  #spec-panel :is(.stat, .metric) { padding: 6px 10px; border-radius: 6px; background: #f6f8fa; }
+  #spec-panel :is(.stat, .metric) span { display: block; color: var(--muted); font-size: 11px; }
+  #spec-panel .metric span { text-transform: uppercase; }
+  #spec-panel :is(.stat, .metric) strong { font-size: 13px; font-weight: 600; white-space: nowrap; }
+  #spec-panel .scroll { min-height: 0; overflow: auto; padding: 14px; }
+  #spec-panel section { margin-bottom: 20px; }
+  #spec-panel h2 { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  #spec-panel .rows { display: grid; gap: 6px; }
+  #spec-panel .review-row { width: 100%; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; align-items: center; padding: 9px 10px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  #spec-panel .review-row.active { border-color: var(--accent); background: var(--accent-soft); }
+  #spec-panel .title { min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+  #spec-panel .title span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #spec-panel .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; background: var(--accent); }
+  #spec-panel .dot.pass { background: var(--pass); }
+  #spec-panel .dot.fail { background: var(--fail); }
+  #spec-panel .sub { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
+  #spec-panel .cmd { width: 100%; text-align: left; font-family: ui-monospace, monospace; }
+  #comments-panel { z-index: 28; width: 320px; grid-template-rows: auto auto minmax(0, 1fr) auto; }
   #comments-panel.open { display: grid; }
-  #comments-panel .head { display: flex; justify-content: space-between; align-items: center; padding: 14px; border-bottom: 1px solid #e3e6eb; }
-  #comments-panel h2 { margin: 0; font-size: 14px; }
-  #comments-panel button {
-    border: 1px solid #d5dae2; border-radius: 5px; background: #fff; color: #27313f;
-    padding: 6px 8px; font: 11px monospace; cursor: pointer;
-  }
-  #comments-panel button:hover { background: #f2f5f8; }
-  #comments-panel button.primary { background: #1b75bb; border-color: #1b75bb; color: #fff; }
-  #comments-panel button.active { background: #27313f; border-color: #27313f; color: #fff; }
-  #comment-tools { display: grid; gap: 8px; padding: 12px; border-bottom: 1px solid #e3e6eb; }
-  #comments-panel #new-comment-btn {
-    width: 100%; padding: 10px 12px; font-size: 12px; font-weight: 700;
-  }
-  #comment-status { min-height: 15px; color: #667085; font-size: 10px; line-height: 1.4; }
-  body.placing-comment #comment-status {
-    margin: 0 -4px; padding: 7px 8px; border-radius: 5px;
-    background: #eaf5fc; color: #125987; font-weight: 700;
-  }
-  #comments-list { min-height: 0; overflow: auto; padding: 10px; display: grid; align-content: start; gap: 8px; }
-  .comment-row { border: 1px solid #d9dee7; border-left: 3px solid #1b75bb; border-radius: 6px; padding: 9px; cursor: pointer; }
-  .comment-row.draft { border-color: #f0c36d; border-left-color: #b54708; background: #fff8e7; }
-  .comment-row.addressed { border-left-color: #d97706; }
-  .comment-row.resolved { border-left-color: #667085; opacity: .7; }
-  .comment-row.selected { box-shadow: 0 0 0 3px rgba(27,117,187,.12); }
-  .comment-row .meta { display: flex; justify-content: space-between; gap: 8px; color: #667085; font-size: 10px; text-transform: uppercase; }
-  .comment-row p { margin: 7px 0; font-size: 12px; line-height: 1.4; white-space: pre-wrap; }
-  .comment-row .target { color: #667085; font-size: 10px; }
-  .comment-row .author { margin-top: 7px; color: #344054; font-size: 10px; font-weight: 700; text-transform: uppercase; }
-  .comment-row .actions { display: flex; gap: 5px; margin-top: 8px; }
-  .comment-row .draft-note { margin-top: 6px; color: #8a3b0a; font-size: 10px; font-weight: 700; }
-  .comment-thread { display: grid; gap: 7px; margin-top: 9px; padding-top: 8px; border-top: 1px solid #e3e6eb; }
-  .comment-reply { padding-left: 9px; border-left: 2px solid #b8c2cf; }
-  .comment-reply.agent { border-left-color: #1b75bb; }
-  .comment-reply .byline { color: #667085; font-size: 9px; font-weight: 700; text-transform: uppercase; }
-  .comment-reply p { margin: 3px 0 0; font-size: 11px; }
-  .thread-composer { display: grid; gap: 6px; margin-top: 9px; }
-  .thread-composer textarea {
-    width: 100%; min-height: 52px; resize: vertical; box-sizing: border-box;
-    border: 1px solid #b8c2cf; border-radius: 6px; padding: 7px; font: 11px monospace;
-  }
+  #comments-panel .head { display: flex; justify-content: space-between; align-items: center; padding: 10px 10px 10px 14px; }
+  #comments-panel h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  #comment-tools { display: grid; gap: 8px; padding: 0 14px 12px; border-bottom: 1px solid var(--line); }
+  #comments-panel #new-comment-btn { min-height: 36px; font-size: 13px; font-weight: 600; }
+  #comment-status { color: var(--muted); font-size: 12px; }
+  #comment-status:empty { display: none; }
+  body.placing-comment #comment-status { padding: 8px 10px; border-radius: 6px; background: var(--accent-soft); color: #125987; }
+  #comments-list { min-height: 0; overflow: auto; padding: 12px 14px; display: grid; align-content: start; gap: 8px; }
+  #comments-empty { color: var(--muted); }
+  .comment-row { padding: 10px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+  .comment-row:hover { background: #f6f8fa; }
+  .comment-row.draft { border-color: #f0c36d; background: #fff8e7; }
+  .comment-row.resolved { opacity: .65; }
+  .comment-row.selected { border-color: var(--accent); }
+  .comment-row .meta { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11px; }
+  .comment-row p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .comment-row :is(.target, .comment-unplaced) { color: var(--muted); font-size: 11px; }
+  .comment-row .author { margin-top: 6px; font-size: 12px; font-weight: 600; }
+  .comment-row .actions { display: flex; gap: 6px; margin-top: 8px; }
+  .comment-row .draft-note { margin-top: 6px; color: #8a3b0a; font-size: 12px; }
+  .comment-thread { display: grid; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .comment-reply { padding-left: 10px; border-left: 2px solid #b8c2cf; }
+  .comment-reply.agent { border-left-color: var(--accent); }
+  .comment-reply .byline { color: var(--muted); font-size: 11px; font-weight: 600; }
+  .comment-reply p { margin: 2px 0 0; }
+  .thread-composer { display: grid; gap: 6px; margin-top: 8px; }
+  #comments-panel :is(textarea, select) { width: 100%; box-sizing: border-box; border: 1px solid #b8c2cf; border-radius: 6px; padding: 8px; font-size: 13px; }
+  #comments-panel textarea { min-height: 72px; resize: vertical; }
   .thread-composer .actions { justify-content: flex-end; margin-top: 0; }
-  #comments-panel button.danger { color: #b42318; }
-  #comment-composer { display: none; padding: 12px; border-top: 1px solid #d9dee7; background: #fbfcfd; }
+  #comments-panel button.danger { color: var(--fail); }
+  #comment-composer { display: none; padding: 12px 14px; border-top: 1px solid var(--line); }
   #comment-composer.open { display: block; }
-  #comment-anchor-summary { margin-bottom: 7px; color: #667085; font-size: 10px; }
-  #comment-part-field { display: none; margin: 0 0 9px; }
-  #comment-part-field.visible { display: grid; gap: 4px; }
-  #comment-part-field span { color: #344054; font-size: 10px; font-weight: 700; }
-  #comment-part-select {
-    width: 100%; box-sizing: border-box; border: 1px solid #b8c2cf; border-radius: 6px;
-    background: #fff; color: #1d2430; padding: 7px 8px; font: 11px monospace;
-  }
-  #comment-part-hint { color: #667085; font-size: 9px; line-height: 1.35; }
-  #comment-scope-field { display: none; margin: 0 0 9px; padding: 0; border: 0; }
-  #comment-scope-field.visible { display: grid; gap: 5px; }
-  #comment-scope-field legend { padding: 0; color: #344054; font-size: 10px; font-weight: 700; }
+  #comment-anchor-summary { margin-bottom: 8px; color: var(--muted); font-size: 12px; }
+  :is(#comment-part-field, #comment-scope-field) { display: none; gap: 4px; margin: 0 0 10px; padding: 0; border: 0; }
+  :is(#comment-part-field, #comment-scope-field).visible { display: grid; }
+  :is(#comment-part-field span, #comment-scope-field legend) { padding: 0; font-size: 12px; font-weight: 600; }
+  :is(#comment-part-hint, #comment-scope-hint) { color: var(--muted); font-size: 11px; }
   #comment-scope-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
-  #comments-panel #comment-scope-options button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #comment-scope-options button.active { background: #1b75bb; border-color: #1b75bb; color: #fff; }
-  #comment-scope-hint { color: #667085; font-size: 9px; line-height: 1.35; }
-  .comment-scope-badge {
-    display: inline-flex; align-items: center; margin-left: 6px; padding: 1px 5px;
-    border-radius: 999px; background: #eaf5fc; color: #125987; font: 700 9px monospace;
-  }
-  #parts-view .part-comment-badge {
-    margin-left: 9px; padding: 3px 7px; border: 0; border-radius: 999px;
-    background: #1b75bb; color: #fff; font: 700 10px monospace; cursor: pointer;
-  }
-  #part-controls .part-comment-badge { margin-left: 5px; color: #1b75bb; font-size: 9px; font-weight: 700; }
-  #comment-text { width: 100%; min-height: 72px; resize: vertical; box-sizing: border-box; border: 1px solid #cfd5de; border-radius: 6px; padding: 8px; font: 12px monospace; }
-  #comment-composer .actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 7px; }
-  #submit-review-btn { margin: 10px 12px 12px; }
-  #comments-empty { color: #667085; padding: 18px 8px; font-size: 12px; line-height: 1.5; }
+  #comments-panel #comment-scope-options button.active { background: var(--accent-soft); border-color: #a9cdea; color: #125987; font-weight: 600; }
+  #comment-composer .actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+  #submit-review-btn { margin: 0 14px 14px; }
+  .comment-scope-badge { margin-left: 6px; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: #125987; font-size: 11px; }
 
-  /* Phones: modes on top, tools at the bottom, and one panel at a time as a
-     sheet above the tools. The model keeps the space between them.
-     phoneLayout in the script uses the same width. */
+  /* Comments on the model */
+  body.placing-comment #canvas { cursor: crosshair; outline: 3px solid var(--accent); outline-offset: -3px; }
+  #comment-pins { position: fixed; inset: 0; z-index: 19; pointer-events: none; }
+  .comment-pin {
+    position: absolute; transform: translate(-50%, -50%); pointer-events: auto; min-width: 26px; height: 26px; padding: 0 8px;
+    border: 2px solid #fff; border-radius: 14px; background: var(--accent); color: #fff; font-size: 11px; font-weight: 600; white-space: nowrap; box-shadow: var(--shadow); cursor: pointer;
+  }
+  .comment-pin.addressed, .comment-pin.draft { background: #b54708; }
+  .comment-pin.draft { border-style: dashed; }
+  .comment-pin.resolved { background: #667085; }
+  body.placing-comment .comment-pin { pointer-events: none; opacity: .35; }
+  #comment-target-preview {
+    position: fixed; z-index: 23; display: none; width: 28px; height: 28px; transform: translate(-50%, -50%); box-sizing: border-box;
+    border: 3px solid #fff; border-radius: 50%; background: rgba(27,117,187,.3); box-shadow: 0 0 0 3px var(--accent), var(--shadow); pointer-events: none;
+  }
+  #comment-target-preview[data-target-role="a"] { background: rgba(0,114,178,.28); box-shadow: 0 0 0 3px #0072b2, var(--shadow); }
+  #comment-target-preview[data-target-role="b"] { background: rgba(230,159,0,.28); box-shadow: 0 0 0 3px #e69f00, var(--shadow); }
+  #comment-target-preview::before {
+    content: ''; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; transform: translate(-50%, -50%); border-radius: 50%; background: #fff;
+  }
+  #comment-target-preview.locked { width: 34px; height: 34px; background: var(--accent); box-shadow: 0 0 0 4px rgba(27,117,187,.28), var(--shadow); }
+  #comment-target-preview.locked::after {
+    content: 'Comment here'; position: absolute; top: 39px; left: 50%; transform: translateX(-50%); width: max-content; padding: 4px 8px;
+    border-radius: 6px; background: #172b3d; color: #fff; font-size: 11px;
+  }
+
+  /* Pages without a model: Agent view and Parts */
+  #agent-view, #parts-view { position: fixed; inset: var(--topbar) 0 var(--tools-height); display: none; overflow: auto; box-sizing: border-box; padding: 24px; background: #f5f6f8; }
+  :is(#agent-view, #parts-view) .panel { margin: 0 auto 20px; max-width: 1100px; box-sizing: border-box; padding: 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  #parts-view .panel { max-width: 760px; }
+  :is(#agent-view, #parts-view) h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
+  #agent-view .panel img { max-width: 100%; display: block; }
+  #agent-view .agent-note { margin: 0 0 14px; line-height: 1.5; max-width: 840px; }
+  #agent-view .agent-state-grid { display: grid; grid-template-columns: minmax(100px, 200px) minmax(0, 1fr); gap: 8px 14px; }
+  #agent-view .agent-state-key { color: var(--muted); }
+  #agent-view .agent-state-value { min-width: 0; }
+  #agent-view .agent-chip { display: inline-flex; align-items: center; gap: 6px; margin: 0 6px 6px 0; padding: 3px 9px; border-radius: 999px; background: #f1f3f6; font-size: 12px; }
+  #agent-view .agent-swatch { width: 10px; height: 10px; border: 1px solid rgba(0,0,0,.18); border-radius: 3px; box-sizing: border-box; }
+  #agent-view .empty-state { color: var(--muted); }
+  #agent-view .empty-state strong { display: block; color: var(--ink); }
+  #parts-view h4 { margin: 16px 0 8px; font-size: 12px; color: var(--muted); font-weight: 600; }
+  #parts-view ol { margin: 0; padding: 0; list-style: none; }
+  #parts-view ol li { padding: 7px 0; border-top: 1px solid #eef0f3; }
+  #parts-view .swatch { margin-right: 8px; vertical-align: -1px; }
+  #parts-view .group-list { display: grid; gap: 6px; margin-bottom: 10px; }
+  #parts-view .group-row { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 6px; background: #f6f8fa; }
+  #parts-view .group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #parts-view .meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  #parts-view .part-group-tag { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: #f1f3f6; color: var(--muted); font-size: 11px; }
+  #parts-view .changes { margin-bottom: 18px; padding: 14px; border-radius: 8px; background: var(--accent-soft); }
+  #parts-view .changes h4 { margin-top: 0; }
+  #parts-view .change-summary { margin: 0 0 8px; font-weight: 600; }
+  #parts-view .parts-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 20px; margin-top: 8px; }
+  #parts-view .parts-col h4 { margin-top: 0; }
+  #parts-view .parts-col.previous ol, #parts-view .change-empty { color: var(--muted); }
+  #parts-view .change-empty { margin: 0; }
+  #parts-view .change-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+  #parts-view .change-row { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; }
+  #parts-view .change-kind { color: var(--muted); }
+  #parts-view .part-comment-badge { margin-left: 9px; padding: 3px 8px; border: 0; border-radius: 999px; background: var(--accent); color: #fff; font-size: 11px; font-weight: 600; cursor: pointer; }
+
+  #drawing-dialog {
+    width: min(1180px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px); padding: 0;
+    border: 0; border-radius: 10px; color: var(--ink); box-shadow: 0 12px 40px rgba(0,0,0,.28);
+  }
+  #drawing-dialog[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr); }
+  #drawing-dialog::backdrop { background: rgba(23,43,61,.45); }
+  #drawing-dialog .head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  #drawing-dialog h2 { margin: 0 auto 0 0; font-size: 14px; font-weight: 600; }
+  #drawing-dialog .links { display: flex; flex-wrap: wrap; gap: 8px; }
+  #drawing-dialog .links a { line-height: 28px; text-decoration: none; }
+  #drawing-dialog .links a[hidden] { display: none; }
+  #drawing-status { margin: 0; padding: 9px 14px; background: #f6f8fa; color: var(--muted); }
+  #drawing-status.error { background: var(--fail-soft); color: var(--fail); }
+  #drawing-sheet { overflow: auto; }
+  #drawing-sheet img { display: block; width: 100%; min-width: 860px; }
+  #drawing-dialog.busy #drawing-sheet { opacity: .35; }
+
+  @media (min-width: 600px) {
+    /* The folded part list is a strip with only its button. */
+    #part-controls:not(.expanded) { width: 44px; overflow: hidden; }
+    #part-controls:not(.expanded) .head { padding: 8px; }
+    #part-controls:not(.expanded) :is(h3, .actions, .handoff, .rows, .foot) { display: none !important; }
+  }
+  @media (max-width: 960px) {
+    body { --panel-width: 282px; }
+    #spec-panel { width: min(320px, 40vw); }
+    #comments-panel { width: min(290px, 40vw); }
+  }
+  /* Phones: the same parts, but the panels are sheets above the tools, one at a
+     time. phoneLayout in the script uses the same width. */
   @media (max-width: 599px) {
-    body { --tools-height: 60px; }
-    #canvas { top: var(--canvas-top, 44px); }
-
-    #viewer-topbar { padding: 0; gap: 0; flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
-    #modes {
-      position: relative; order: -1; margin: 0; flex: 0 0 auto; flex-wrap: nowrap;
-      overflow-x: auto; scrollbar-width: none; border-radius: 0; background: #fff;
-      box-shadow: 0 1px 0 rgba(0,0,0,0.12);
-    }
-    #modes::-webkit-scrollbar { display: none; }
-    #modes button { flex: 0 0 auto; height: 44px; padding: 0 14px; font-size: 13px; }
-    #modes button.disabled { order: 1; }
-    #label-left { align-self: flex-start; margin: 8px 0 0 8px; max-width: calc(100% - 160px); }
-    body.split-open #label-left {
-      left: 0; top: var(--canvas-top, 44px); max-width: calc(100% - 160px);
-    }
-    #label-left .label-copy-btn { padding: 6px 10px; font-size: 11px; }
-    #label-right {
-      left: 8px; top: calc(var(--canvas-top, 44px) + var(--viewer-height, 100vh) / 2 + 8px);
-      max-width: calc(100% - 16px);
-    }
-    #divider {
-      top: calc(var(--canvas-top, 44px) + var(--viewer-height, 100vh) / 2); bottom: auto; left: 0;
-      width: 100%; height: 1px;
-    }
-    #pause-btn, #export-gif-btn { top: calc(var(--canvas-top, 44px) + 8px); bottom: auto; height: 36px; }
-    #pause-btn { right: 8px; width: 36px; line-height: 36px; }
-    #export-gif-btn { right: 52px; border-radius: 18px; }
-    #export-progress { top: calc(var(--canvas-top, 44px) + 52px); bottom: auto; right: 8px; }
-    body.placing-comment #pause-btn, body.placing-comment #export-gif-btn { display: none; }
-    #info { left: 8px; right: 8px; bottom: calc(var(--dock-height, 60px) + 10px); text-align: center; pointer-events: none; }
-    #viewer-banners {
-      left: 8px; right: 8px; bottom: calc(var(--dock-height, 60px) + 8px); max-width: none; align-items: stretch;
-    }
-    #section-controls { width: auto; max-width: none; }
-    #section-controls button, #section-controls .sec-axes button { min-height: 36px; padding: 0 14px; font-size: 12px; }
-    #section-controls input[type=range] { height: 32px; }
+    body { --tools-height: 60px; --topbar: 45px; }
+    #viewer-topbar { padding: 0; }
+    #modes { gap: 6px; padding: 0 6px; }
+    #modes .group { gap: 0; }
+    #modes .group + .group { padding-left: 6px; }
+    #modes button { height: 44px; padding: 0 11px; border-radius: 0; }
+    #modes button.active { background: none; box-shadow: inset 0 -3px var(--accent); }
+    #modes button.disabled { display: none; }
+    #label-left, body.split-open #label-left { left: 8px; top: calc(var(--canvas-top) + 8px); max-width: calc(100% - 16px); }
+    #label-right { left: 8px; top: calc(var(--canvas-top) + var(--canvas-height) / 2 + 8px); max-width: calc(100% - 16px); }
+    #divider { top: calc(var(--canvas-top) + var(--canvas-height) / 2); bottom: auto; left: 0; width: 100%; height: 1px; }
 
     /* The bottom padding keeps the buttons clear of the system gesture bar. */
     #viewer-tools {
-      position: fixed; left: 0; right: 0; bottom: 0; height: var(--tools-height); box-sizing: border-box;
-      padding: 6px 8px 14px; background: #fff; border-top: 1px solid #d9dee7;
+      gap: 0; padding: 3px 4px 11px;
     }
-    #viewer-tools button { flex: 1 1 auto; height: 40px; padding: 0 6px; box-shadow: none; }
+    #viewer-tools button { flex: 1 1 0; min-width: 0; height: 45px; padding: 0; font-size: 10px; }
 
-    #part-controls, #overlay-controls, #spec-panel, #comments-panel {
+    #part-controls, #overlay-controls, #spec-panel, #comments-panel, #section-controls {
       position: fixed; top: auto; left: 0; right: 0; bottom: var(--tools-height);
-      width: auto; max-width: none; box-sizing: border-box; background: #fff;
-      border: 0; border-top: 1px solid #d9dee7; border-radius: 12px 12px 0 0;
-      box-shadow: 0 -2px 12px rgba(0,0,0,0.10);
+      width: auto; max-width: none; box-sizing: border-box; background: var(--panel);
+      border: 0; border-top: 1px solid var(--line); border-radius: 12px 12px 0 0;
+      box-shadow: 0 -2px 12px rgba(16,24,40,.10);
     }
-    body.spec-open #part-controls,
-    body:has(#comments-panel.open) :is(#part-controls, #overlay-controls, #spec-panel) { display: none !important; }
+    /* #viewer-banners is transformed, so its fixed child would stay inside it. */
+    #viewer-banners { left: 12px; transform: none; }
+    body:has(#section-controls.open) :is(#part-controls, #overlay-controls, #spec-panel),
+    body:has(#comments-panel.open) :is(#part-controls, #overlay-controls, #spec-panel, #section-controls),
+    body.spec-open #part-controls, #part-controls.readonly { display: none !important; }
+    /* Fingers need larger targets than a mouse. */
+    :where(#part-controls, #spec-panel, #comments-panel, #section-controls, #drawing-dialog, #comment-placement-hud) :is(button, select, .links a) { min-height: 36px; }
 
     #part-controls { max-height: 45vh; }
-    #part-controls .head {
-      position: sticky; top: 0; z-index: 1; padding: 6px 8px 6px 14px; border-bottom: 0; background: #fff;
-    }
-    #part-controls h3 { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #part-controls button { min-height: 36px; padding: 0 10px; font-size: 12px; }
+    #part-controls .head { padding: 6px 10px 6px 14px; }
     #part-controls .head .actions { position: relative; z-index: 1; }
-    #part-controls #part-sheet-toggle { display: block; order: -1; min-height: 0; padding: 0; border: 0; background: none; }
-    #part-sheet-toggle::before { content: '\25B4'; display: inline-block; font-size: 14px; }
-    #part-controls.expanded #part-sheet-toggle::before { content: '\25BC'; }
     /* The whole header opens and closes the sheet. */
+    #part-controls #part-sheet-toggle { order: -1; width: 20px; min-height: 0; position: static; }
     #part-sheet-toggle::after { content: ''; position: absolute; inset: 0; }
-    #part-controls .handoff { margin: 0 10px 10px; }
-    #part-controls:not(.expanded) :is(.rows, .foot) { display: none; }
-    #part-controls .rows { padding-top: 4px; }
-    #part-controls .part-row > div:not(.row-actions) { display: contents; }
-    #part-controls .name { grid-area: 1 / 2; justify-self: start; max-width: 100%; }
-    #part-controls .row-actions { grid-area: 1 / 3; }
-    #part-controls .sub { grid-area: 2 / 2 / auto / -1; margin: 0; font-size: 11px; }
+    #part-sheet-toggle .icon { transform: rotate(-90deg); }
+    #part-controls:not(.expanded) #part-sheet-toggle .icon { transform: rotate(90deg); }
+    #part-controls:not(.expanded) :is(.rows, .foot, .handoff) { display: none !important; }
+    #part-controls .part-row { min-height: 48px; }
+    #part-controls .row-actions button { width: 42px; min-height: 42px; }
+    #part-controls button.name { min-height: 26px; }
 
-    #overlay-controls { padding: 10px 14px; grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; }
+    #overlay-controls { padding: 8px 14px; gap: 0 12px; }
     #overlay-controls .row { min-height: 36px; }
-    #overlay-controls .row > span:not(.swatch) { display: none; }
-    #overlay-controls .swatch { flex: 0 0 auto; }
-    #overlay-controls label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #overlay-controls input[type=range] { width: 96px; }
-
+    #section-controls { padding: 12px 14px; }
+    #section-controls .sec-axes button { min-height: 36px; padding: 0 18px; }
+    #section-controls input[type=range] { height: 32px; }
     #spec-panel { height: 50vh; overflow: hidden; }
-    #spec-panel .head { padding: 10px 12px; }
+    #spec-panel .head { padding: 10px 14px; }
     #spec-panel .verdict { margin-bottom: 8px; }
-    #spec-panel .stat { padding: 6px 8px; }
-    #close-spec-btn { min-height: 36px; }
 
     #comments-panel { max-height: 50vh; overflow: auto; }
-    #comments-panel .head { padding: 8px 12px; border-bottom: 0; }
-    #comments-panel button { min-height: 36px; padding: 0 12px; font-size: 12px; }
-    #comment-tools { padding: 0 12px 10px; }
+    #comments-panel .head { padding: 6px 10px 6px 14px; }
     #comments-panel #new-comment-btn { min-height: 40px; }
-    #comment-status:empty { display: none; }
-    #comments-empty { padding: 4px 2px 10px; }
     /* A 16px field stops iOS from zooming the page when it gets the focus. */
     #comments-panel :is(textarea, select) { font-size: 16px; }
     /* Placement needs the model, so only the status line stays. */
     body.placing-comment #comments-panel :is(.head, #new-comment-btn, #comments-list, #submit-review-btn) { display: none !important; }
     body.placing-comment #comment-tools { padding: 10px 14px; border: 0; }
     body.placing-comment #comment-placement-hint { display: none; }
-    #comment-placement-hud { width: max-content; }
-    #comment-placement-hud kbd { display: none; }
-    #comment-placement-hud #cancel-placement-btn, #overlay-pin-target button {
-      min-height: 36px; padding: 0 12px; border: 1px solid rgba(255,255,255,.4); border-radius: 6px;
-    }
-    #cancel-placement-btn::first-letter { text-transform: uppercase; }
+    :is(#comment-part-hint, #comment-scope-hint), #comment-placement-hud kbd { display: none; }
     /* The composer needs the space of the list. */
     #comments-panel:has(#comment-composer.open) :is(.head, #comment-tools, #comments-list, #submit-review-btn) { display: none !important; }
 
-    #agent-view, #parts-view { top: var(--topbar-height, 44px); bottom: var(--tools-height); padding: 12px; }
-    #agent-view .agent-state-grid { grid-template-columns: 100px minmax(0, 1fr); }
-    #parts-view .panel { padding: 14px; }
+    #agent-view, #parts-view { padding: 12px; }
+    :is(#agent-view, #parts-view) .panel { padding: 14px; }
   }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
+<svg hidden>
+  <symbol id="icon-pan" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/></symbol>
+  <symbol id="icon-fit" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
+  <symbol id="icon-section" viewBox="0 0 24 24"><path d="M12 2v20M9 5H5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h4"/><path d="M15 5h4a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-4" stroke-dasharray="2.5 3"/></symbol>
+  <symbol id="icon-rotate" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9L20 8.5"/><path d="M20 3.5v5h-5"/></symbol>
+  <symbol id="icon-drawing" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M8.5 13h7M8.5 11v4M15.5 11v4"/></symbol>
+  <symbol id="icon-gif" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5v5l4.5-2.5z"/></symbol>
+  <symbol id="icon-comment" viewBox="0 0 24 24"><path d="M4 5h16v11H11l-4 4v-4H4z"/></symbol>
+  <symbol id="icon-show" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+  <symbol id="icon-hide" viewBox="0 0 24 24"><path d="M4 4l16 16M9.5 5.9A9.6 9.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16 16 0 0 1-3 3.7M6.2 7.7A16 16 0 0 0 2.5 12S6 18.5 12 18.5a9.5 9.5 0 0 0 4-.9"/></symbol>
+  <symbol id="icon-isolate" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v3.5M12 17.5V21M3 12h3.5M17.5 12H21"/></symbol>
+  <symbol id="icon-fold" viewBox="0 0 24 24"><path d="M14.5 6l-6 6 6 6"/></symbol>
+</svg>
 <canvas id="canvas"></canvas>
 <div id="divider"></div>
 <header id="viewer-topbar">
-  <div class="label" id="label-left" style="display:none;">
-    <span class="label-text" id="label-left-text"></span>
-    <button type="button" class="label-copy-btn" id="label-left-copy" title="Copy full label" aria-label="Copy full label" style="display:none;">Copy</button>
-  </div>
   <div id="modes" role="toolbar" aria-label="Viewer modes">
-    <button data-mode="single-a" id="btn-single-a">Previous</button>
-    <button data-mode="single-b" id="btn-single-b">Current</button>
-    <button data-mode="side-by-side" id="btn-side">Side-by-side</button>
-    <button data-mode="overlay" id="btn-overlay">Overlay</button>
-    <button data-mode="agent-view" id="btn-agent">Agent view</button>
-    <button data-mode="parts" id="btn-parts">Parts</button>
-    <button data-mode="spec" id="btn-spec" class="spec" aria-controls="spec-panel" aria-expanded="false" aria-pressed="false">Spec check</button>
+    <div class="group" role="group" aria-label="3D views">
+      <button data-mode="single-a" id="btn-single-a">Previous</button>
+      <button data-mode="single-b" id="btn-single-b">Current</button>
+      <button data-mode="side-by-side" id="btn-side">Side-by-side</button>
+      <button data-mode="overlay" id="btn-overlay">Overlay</button>
+    </div>
+    <div class="group" role="group" aria-label="Details">
+      <button data-mode="parts" id="btn-parts">Parts</button>
+      <button data-mode="spec" id="btn-spec" class="spec" aria-controls="spec-panel" aria-expanded="false" aria-pressed="false">Spec check</button>
+      <button data-mode="agent-view" id="btn-agent">Agent view</button>
+    </div>
   </div>
 </header>
+<div class="label" id="label-left" style="display:none;">
+  <span class="label-text" id="label-left-text"></span>
+  <button type="button" class="label-copy-btn" id="label-left-copy" title="Copy full label" aria-label="Copy full label" style="display:none;">Copy</button>
+</div>
 <div class="label" id="label-right" style="display:none;"></div>
 <div id="overlay-controls">
   <div class="row">
+    <input type="checkbox" id="visible-a" checked>
     <span class="swatch" style="background:#0072b2;"></span>
-    <label><input type="checkbox" id="visible-a" checked> Previous · <span id="ov-label-a"></span></label>
+    <label for="visible-a">Previous · <span id="ov-label-a"></span></label>
   </div>
-  <div class="row"><span style="width:12px;"></span>opacity <input type="range" id="opacity-a" min="0" max="100" value="45"></div>
+  <input type="range" id="opacity-a" min="0" max="100" value="45" aria-label="Opacity of Previous" title="Opacity">
   <div class="row">
+    <input type="checkbox" id="visible-b" checked>
     <span class="swatch" style="background:#e69f00;"></span>
-    <label><input type="checkbox" id="visible-b" checked> Current · <span id="ov-label-b"></span></label>
+    <label for="visible-b">Current · <span id="ov-label-b"></span></label>
   </div>
-  <div class="row"><span style="width:12px;"></span>opacity <input type="range" id="opacity-b" min="0" max="100" value="75"></div>
+  <input type="range" id="opacity-b" min="0" max="100" value="75" aria-label="Opacity of Current" title="Opacity">
 </div>
 <div id="agent-view">
   <div class="panel" id="panel-agent-handoff" style="display:none;">
@@ -773,11 +540,11 @@
 </div>
 <div id="part-controls">
   <div class="head">
-    <h3 id="part-controls-heading">Part controls</h3>
-    <button id="part-sheet-toggle" type="button" aria-expanded="false" aria-controls="part-control-rows" aria-label="Show or hide the part list"></button>
+    <h3 id="part-controls-heading">Parts</h3>
+    <button id="part-sheet-toggle" type="button" aria-expanded="false" aria-controls="part-control-rows" aria-label="Show or hide the part list" title="Show or hide the part list"><svg class="icon" aria-hidden="true"><use href="#icon-fold"/></svg></button>
     <div class="actions">
-      <button id="ghost-rest-btn" title="Make non-selected parts transparent">Ghost rest</button>
-      <button id="reset-parts-btn" title="Show every part and clear isolate state">Reset</button>
+      <button id="ghost-rest-btn" title="Make all parts except the selected one transparent" aria-pressed="false">Fade others</button>
+      <button id="reset-parts-btn" title="Show every part again">Show all</button>
     </div>
   </div>
   <div class="handoff" id="part-handoff">
@@ -785,7 +552,8 @@
     <p class="handoff-note" id="part-handoff-note"></p>
   </div>
   <div class="rows" id="part-control-rows"></div>
-  <div class="foot">Focus or isolate by stable part id. This state can be generated by agents with agentcad parts view.</div>
+  <div class="rows" id="part-readonly-rows"></div>
+  <div class="foot" id="part-readonly-note"></div>
 </div>
 <aside id="spec-panel">
   <div class="head">
@@ -816,11 +584,13 @@
   </div>
 </aside>
 <div id="viewer-tools" role="toolbar" aria-label="Viewer controls">
-  <button id="pan-btn" aria-pressed="false" title="Toggle drag to pan (or hold Shift while dragging)">Pan</button>
-  <button id="fit-view-btn" title="Center and fit the visible model">Fit view</button>
-  <button id="section-btn" aria-pressed="false" aria-expanded="false" aria-controls="section-controls" title="Toggle interactive Section/Cutaway plane (X/Y/Z)">Section</button>
-  <button id="drawing-btn" aria-haspopup="dialog" title="Make a technical drawing of a part, with a PDF that prints in true size" hidden>Drawing</button>
-  <button id="comment-toggle-btn" aria-expanded="false" aria-controls="comments-panel" title="Open comments, then choose + New comment (or press C)">Comments</button>
+  <button id="pan-btn" aria-pressed="false" title="Drag moves the model instead of turning it (or hold Shift while dragging)"><svg class="icon" aria-hidden="true"><use href="#icon-pan"/></svg>Pan</button>
+  <button id="fit-view-btn" title="Center and fit the visible model"><svg class="icon" aria-hidden="true"><use href="#icon-fit"/></svg>Fit view</button>
+  <button id="pause-btn" aria-pressed="true" title="Start or stop the slow rotation"><svg class="icon" aria-hidden="true"><use href="#icon-rotate"/></svg>Rotate</button>
+  <button id="section-btn" aria-pressed="false" aria-expanded="false" aria-controls="section-controls" title="Cut the model open along X, Y or Z"><svg class="icon" aria-hidden="true"><use href="#icon-section"/></svg>Section</button>
+  <button id="drawing-btn" aria-haspopup="dialog" title="Make a technical drawing of a part, with a PDF that prints in true size" hidden><svg class="icon" aria-hidden="true"><use href="#icon-drawing"/></svg>Drawing</button>
+  <button id="export-gif-btn" aria-label="Export GIF" title="Save this view as an animated GIF"><svg class="icon" aria-hidden="true"><use href="#icon-gif"/></svg>GIF</button>
+  <button id="comment-toggle-btn" aria-expanded="false" aria-controls="comments-panel" title="Open comments, then choose + New comment (or press C)"><svg class="icon" aria-hidden="true"><use href="#icon-comment"/></svg><span id="comment-count"></span>Comments</button>
 </div>
 <dialog id="drawing-dialog" aria-labelledby="drawing-heading">
   <div class="head">
@@ -856,7 +626,7 @@
       <strong>Section</strong>
       <span id="section-kept-label"></span>
       <button id="section-reset-btn" type="button" title="Reset section plane to center">Reset</button>
-      <button id="section-close-btn" type="button" title="Turn off section cutaway" aria-label="Turn off section cutaway">Off</button>
+      <button id="section-close-btn" type="button" title="Turn off section cutaway" aria-label="Turn off section cutaway">Close</button>
     </div>
     <div class="sec-row">
       <div class="sec-axes" role="group" aria-label="Section axis">
@@ -871,21 +641,19 @@
       <span id="section-offset-value">0.0 mm</span>
     </div>
   </div>
+  <div id="comment-placement-hud">
+    <strong>Place comment</strong>
+    <span id="comment-placement-hint">Click the surface you mean</span>
+    <div id="overlay-pin-target" role="group" aria-label="Overlay pin target">
+      <span class="target-label">Pin target:</span>
+      <button type="button" data-overlay-target="a" id="overlay-target-a">Previous</button>
+      <button type="button" data-overlay-target="b" id="overlay-target-b">Current</button>
+    </div>
+    <button id="cancel-placement-btn" type="button">Cancel <kbd>Esc</kbd></button>
+  </div>
 </div>
 <div id="info">drag to orbit · Shift + drag to pan · scroll to zoom</div>
-<button id="pause-btn" title="Pause / play rotation">&#9646;&#9646;</button>
-<button id="export-gif-btn" title="Export current view as animated GIF">Export GIF</button>
 <div id="export-progress" style="display:none;">Encoding GIF… <span id="export-progress-pct">0%</span></div>
-<div id="comment-placement-hud">
-  <strong>Place comment</strong>
-  <span id="comment-placement-hint">Click the surface you mean</span>
-  <div id="overlay-pin-target" role="group" aria-label="Overlay pin target">
-    <span class="target-label">Pin target:</span>
-    <button type="button" data-overlay-target="a" id="overlay-target-a">Previous</button>
-    <button type="button" data-overlay-target="b" id="overlay-target-b">Current</button>
-  </div>
-  <button id="cancel-placement-btn" type="button"><kbd>Esc</kbd> <span>cancel</span></button>
-</div>
 <div id="comment-target-preview"></div>
 <div id="comment-pins"></div>
 <div id="mode-tooltip" role="tooltip"></div>
@@ -961,8 +729,9 @@ const PREVIOUS_PARTS = __COMMENT_PARTS_JSON__;
 const COMMENT_PARTS = [...new Map([...PREVIOUS_PARTS, ...PARTS].map(p => [p.id, p])).values()];
 
 const hasB = MODEL_B_URL.length > 0;
-// Same width as the phone styles: the panels are sheets at the bottom.
-const phoneLayout = window.matchMedia('(max-width: 599px)');
+// Same width as the phone styles. Not matchMedia: while a window changes its
+// size, WebKit still gives the old answer, and Chromium can leave out the event.
+const phoneLayout = { get matches() { return window.innerWidth < 600; } };
 const touchInput = window.matchMedia('(pointer: coarse)');
 const liveProject = parent !== window && new URLSearchParams(location.search).get('live') === '1';
 const hasAgentImgs = PREVIEW_PNG_URL.length > 0 || DIFF_SIDE_PNG_URL.length > 0 || DIFF_OVERLAY_PNG_URL.length > 0 || DIFF_VOLUME_PNG_URL.length > 0;
@@ -1314,6 +1083,24 @@ function setupModeButtons() {
 }
 setupModeButtons();
 
+function setIcon(button, name) {
+  let icon = button.querySelector('.icon use');
+  if (!icon) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'icon');
+    svg.setAttribute('aria-hidden', 'true');
+    icon = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    svg.appendChild(icon);
+    button.appendChild(svg);
+  }
+  icon.setAttribute('href', `#icon-${name}`);
+}
+
+function nameButton(button, text) {
+  button.setAttribute('aria-label', text);
+  button.title = text;
+}
+
 function partLabel(part) {
   return part.name || part.id;
 }
@@ -1426,12 +1213,14 @@ function setupPartHandoff() {
   handoff.style.display = 'block';
 }
 
+function partHeading() {
+  return hasGroups ? `Parts ${PARTS.length} · Groups ${GROUPS.length}` : `Parts (${PARTS.length})`;
+}
+
 function setupStaticPartsPanel() {
   setupPartChangesPanel();
   const hasPreviousParts = Boolean(hasB && Array.isArray(PREVIOUS_PARTS) && PREVIOUS_PARTS.length > 0);
-  document.getElementById('parts-heading').textContent = hasGroups
-    ? `Parts ${PARTS.length} · Groups ${GROUPS.length}`
-    : (hasParts ? `Parts (${PARTS.length})` : 'Parts');
+  document.getElementById('parts-heading').textContent = hasParts ? partHeading() : 'Parts';
   const listHeading = document.getElementById('parts-list-heading');
   if (hasPreviousParts) {
     listHeading.textContent = `Current · ${LABEL_B} (${PARTS.length})`;
@@ -1575,7 +1364,7 @@ function makeStaticPartRow(part) {
   return li;
 }
 
-// Only phones have a closed state. Wider windows always show the list.
+// The part list starts closed on phones, where the model needs the space.
 function setPartSheet(open) {
   document.getElementById('part-controls').classList.toggle('expanded', open);
   document.getElementById('part-sheet-toggle').setAttribute('aria-expanded', String(open));
@@ -1585,12 +1374,13 @@ function setupPartControls() {
   setupPartHandoff();
   document.getElementById('part-sheet-toggle').addEventListener('click', () => {
     setPartSheet(!document.getElementById('part-controls').classList.contains('expanded'));
+    resize({ keepFraming: true });
+    renderFrame();
   });
+  setPartSheet(!phoneLayout.matches);
   const rows = document.getElementById('part-control-rows');
   rows.innerHTML = '';
-  document.getElementById('part-controls-heading').textContent = hasGroups
-    ? `Parts ${PARTS.length} · Groups ${GROUPS.length}`
-    : `Part controls (${PARTS.length})`;
+  document.getElementById('part-controls-heading').textContent = partHeading();
   if (hasGroups) {
     const heading = document.createElement('div');
     heading.className = 'section-title';
@@ -1614,7 +1404,7 @@ function setupPartControls() {
     rows.appendChild(makeControlRow({
       id: p.id,
       label: partLabel(p),
-      sub: [p.part_of ? `${p.id} · ${p.part_of}` : p.id, connectionSummary(p)].filter(Boolean).join(' · '),
+      sub: [partLabel(p) === p.id ? '' : p.id, p.part_of, connectionSummary(p)].filter(Boolean).join(' · '),
       color: p.color,
       isGroup: false,
     }));
@@ -1630,6 +1420,43 @@ function setupPartControls() {
     applyPartState();
   });
   applyPartState();
+}
+
+// Folds the part list if the panels at the right leave too little for the model.
+function keepRoomForModel() {
+  if (phoneLayout.matches) return;
+  const taken = ['spec-panel', 'comments-panel'].map(id => document.getElementById(id).offsetWidth);
+  if (taken[1] && window.innerWidth - taken[0] - taken[1] < 780) setPartSheet(false);
+}
+
+// The part list belongs to one model. For the other views it only names the
+// parts, so that the canvas keeps its place when the person switches between them.
+function showPartPanel(role) {
+  const panel = document.getElementById('part-controls');
+  const live = role === PARTS_MODEL;
+  panel.style.display = 'block';
+  panel.classList.toggle('readonly', !live);
+  if (live) {
+    document.getElementById('part-controls-heading').textContent = partHeading();
+    return;
+  }
+  const parts = role === 'a' ? PREVIOUS_PARTS : role === 'overlay' ? PARTS : [];
+  document.getElementById('part-controls-heading').textContent = `Parts (${parts.length})`;
+  document.getElementById('part-readonly-rows').replaceChildren(...parts.map(part => {
+    const row = document.createElement('div');
+    row.className = 'part-row';
+    const swatch = document.createElement('span');
+    swatch.className = 'swatch';
+    swatch.style.background = part.color
+      || partRows.get(part.id)?.querySelector('.swatch').style.background || '#c0c0c0';
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = partLabel(part);
+    row.append(swatch, name);
+    return row;
+  }));
+  document.getElementById('part-readonly-note').textContent =
+    `${parts.length ? '' : 'This model has no named parts. '}To hide or isolate parts, choose ${PARTS_MODEL === 'b' ? 'Current' : 'Previous'}.`;
 }
 
 function makeControlRow({ id, label, sub, color, isGroup }) {
@@ -1663,8 +1490,7 @@ function makeControlRow({ id, label, sub, color, isGroup }) {
     const hide = document.createElement('button');
     hide.type = 'button';
     hide.dataset.action = 'hide';
-    hide.textContent = 'Hide';
-    hide.title = `Hide or show ${id}`;
+    setIcon(hide, 'show');
     hide.addEventListener('click', () => {
       if (isGroup) toggleGroupHidden(id);
       else togglePartHidden(id);
@@ -1672,8 +1498,8 @@ function makeControlRow({ id, label, sub, color, isGroup }) {
     const isolate = document.createElement('button');
     isolate.type = 'button';
     isolate.dataset.action = 'isolate';
-    isolate.textContent = 'Iso';
-    isolate.title = `Isolate ${id}`;
+    setIcon(isolate, 'isolate');
+    nameButton(isolate, `Show only ${label}`);
     isolate.addEventListener('click', () => {
       if (isGroup) toggleGroupIsolated(id);
       else togglePartIsolated(id);
@@ -2000,8 +1826,9 @@ function setupDrawings() {
   for (const [id, row] of drawingVersion(PARTS_MODEL) ? partRows : []) {
     const draw = document.createElement('button');
     draw.type = 'button';
-    draw.textContent = 'Draw';
-    draw.title = `Make a technical drawing of ${id}`;
+    draw.dataset.action = 'draw';
+    setIcon(draw, 'drawing');
+    nameButton(draw, `Draw ${partLabel(partById(id))}`);
     draw.addEventListener('click', () => openDrawing(PARTS_MODEL, id));
     row.querySelector('.row-actions').appendChild(draw);
   }
@@ -2063,7 +1890,6 @@ function syncOverlayPinTargetUI() {
   if (currentMode !== 'overlay' || !hasB) {
     group.style.display = 'none';
     hint.textContent = 'Click the surface you mean';
-    updateTopbarMetrics();
     return;
   }
   const resolved = resolveOverlayPinTarget();
@@ -2094,7 +1920,6 @@ function syncOverlayPinTargetUI() {
       setCommentStatus(`Pin target: ${label}. Click directly on the model.`);
     }
   }
-  updateTopbarMetrics();
 }
 
 function commentableModel(event=null) {
@@ -2215,6 +2040,7 @@ function captureCommentScreenshot() {
 function setCommentPanel(open, { preserveCamera=false }={}) {
   const oldWidth = canvas.clientWidth;
   document.getElementById('comments-panel').classList.toggle('open', open);
+  if (open) keepRoomForModel();
   document.getElementById('comment-toggle-btn').classList.toggle('active', open);
   document.getElementById('comment-toggle-btn').setAttribute('aria-expanded', String(open));
   resize();
@@ -2240,7 +2066,6 @@ function beginCommentPlacement() {
   } else {
     setCommentStatus('Click the exact place you mean. The nearest visible part will be selected.');
   }
-  updateTopbarMetrics();
   updateCommentTargetPreview();
 }
 
@@ -2254,7 +2079,6 @@ function cancelCommentPlacement() {
   document.getElementById('comment-part-field').classList.remove('visible');
   document.getElementById('comment-scope-field').classList.remove('visible');
   document.getElementById('comment-text').value = '';
-  updateTopbarMetrics();
   updateCommentTargetPreview();
   setCommentStatus('');
 }
@@ -2356,7 +2180,6 @@ function openCommentComposer(anchor) {
   commentPlacement = null;
   commentHoverPoint = null;
   document.body.classList.remove('placing-comment');
-  updateTopbarMetrics();
   document.getElementById('comment-anchor-summary').textContent = pendingAnchorLabel(anchor);
   setupCommentPartSelector(anchor);
   setupCommentScopeSelector(anchor);
@@ -2993,7 +2816,8 @@ function renderReviewComments() {
   }
   const drafts = reviewComments.filter(comment => comment.status === 'draft').length;
   const activeCount = reviewComments.filter(comment => comment.status !== 'resolved').length;
-  document.getElementById('comment-toggle-btn').textContent = activeCount ? `Comments (${activeCount})` : 'Comments';
+  document.getElementById('comment-count').textContent = activeCount || '';
+  document.getElementById('comment-toggle-btn').setAttribute('aria-label', activeCount ? `Comments (${activeCount})` : 'Comments');
   const submit = document.getElementById('submit-review-btn');
   submit.style.display = drafts ? 'block' : 'none';
   submit.textContent = `Send all drafts${drafts ? ` (${drafts})` : ''}`;
@@ -3195,6 +3019,17 @@ window.agentcadViewer.selectedPartScreenPoint = () => {
   };
 };
 
+function syncToggle(button, on) {
+  button.classList.toggle('active', on);
+  button.setAttribute('aria-pressed', String(on));
+}
+
+function syncHideButton(button, hidden, label) {
+  button.classList.toggle('active', hidden);
+  setIcon(button, hidden ? 'hide' : 'show');
+  nameButton(button, `${hidden ? 'Show' : 'Hide'} ${label}`);
+}
+
 function applyPartState() {
   if (!hasParts) return;
   for (const p of PARTS) {
@@ -3215,14 +3050,13 @@ function applyPartState() {
       const hideBtn = row.querySelector('[data-action="hide"]');
       const isolateBtn = row.querySelector('[data-action="isolate"]');
       if (hideBtn) {
-        hideBtn.classList.toggle('active', partState.hidden.has(p.id));
-        hideBtn.textContent = partState.hidden.has(p.id) ? 'Show' : 'Hide';
+        syncHideButton(hideBtn, partState.hidden.has(p.id), partLabel(p));
       }
-      if (isolateBtn) isolateBtn.classList.toggle('active', partState.isolated.has(p.id));
+      if (isolateBtn) syncToggle(isolateBtn, partState.isolated.has(p.id));
     }
   }
   const ghostBtn = document.getElementById('ghost-rest-btn');
-  if (ghostBtn) ghostBtn.classList.toggle('active', partState.ghostRest);
+  if (ghostBtn) syncToggle(ghostBtn, partState.ghostRest);
   for (const g of GROUPS) {
     const row = groupRows.get(g.id);
     if (!row) continue;
@@ -3234,10 +3068,9 @@ function applyPartState() {
     const hideBtn = row.querySelector('[data-action="hide"]');
     const isolateBtn = row.querySelector('[data-action="isolate"]');
     if (hideBtn) {
-      hideBtn.classList.toggle('active', hidden);
-      hideBtn.textContent = hidden ? 'Show' : 'Hide';
+      syncHideButton(hideBtn, hidden, groupLabel(g));
     }
-    if (isolateBtn) isolateBtn.classList.toggle('active', isolated);
+    if (isolateBtn) syncToggle(isolateBtn, isolated);
   }
 
   for (const mesh of allPartMeshes()) {
@@ -3888,6 +3721,7 @@ function refreshActiveReviewMarkers() {
 
 // ---- Renderer + camera (shared across 3D modes) ----
 const canvas = document.getElementById('canvas');
+const PANELS = ['part-controls', 'overlay-controls', 'section-controls', 'spec-panel', 'comments-panel'];
 // preserveDrawingBuffer keeps the canvas readable for GIF export between
 // renders (without it, toDataURL / drawImage returns a blank frame).
 const renderer = new THREE.WebGLRenderer({ antialias: true, canvas, preserveDrawingBuffer: true, stencil: true });
@@ -3895,50 +3729,6 @@ renderer.setPixelRatio(window.devicePixelRatio);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.1;
 renderer.localClippingEnabled = true;
-function updateTopbarMetrics() {
-  const topbar = document.getElementById('viewer-topbar');
-  if (!topbar) return;
-  const rect = topbar.getBoundingClientRect();
-  const height = Math.max(Math.ceil(rect.bottom), topbar.offsetHeight || 0, 40);
-  document.body.style.setProperty('--topbar-height', `${height}px`);
-  let hudTop = height + 10;
-  if (document.body.classList.contains('split-open')) {
-    const labelL = document.getElementById('label-left');
-    if (labelL && labelL.style.display !== 'none') {
-      hudTop = Math.max(hudTop, Math.ceil(labelL.getBoundingClientRect().bottom) + 10);
-    }
-  }
-  document.body.style.setProperty('--hud-top', `${hudTop}px`);
-
-  let controlsTop = height + 12;
-  if (document.body.classList.contains('placing-comment')) {
-    const hud = document.getElementById('comment-placement-hud');
-    const hudRect = hud ? hud.getBoundingClientRect() : null;
-    if (hudRect && hudRect.width > 0 && hudRect.height > 0) {
-      for (const id of ['part-controls', 'overlay-controls']) {
-        const panel = document.getElementById(id);
-        if (!panel || panel.style.display === 'none') continue;
-        const panelRect = panel.getBoundingClientRect();
-        if (panelRect.width > 0 && panelRect.right + 10 > hudRect.left) {
-          controlsTop = Math.max(controlsTop, Math.ceil(hudRect.bottom) + 10);
-        }
-      }
-    }
-  }
-  document.body.style.setProperty('--controls-top', `${controlsTop}px`);
-  const banners = document.getElementById('viewer-banners');
-  const bannersHeight = banners ? Math.ceil(banners.getBoundingClientRect().height) : 0;
-  const bottomReserved = bannersHeight > 0 ? Math.max(80, 80 + bannersHeight + 10) : 80;
-  document.body.style.setProperty('--bottom-reserved', `${bottomReserved}px`);
-}
-if (typeof ResizeObserver !== 'undefined') {
-  const topbarEl = document.getElementById('viewer-topbar');
-  if (topbarEl) new ResizeObserver(updateTopbarMetrics).observe(topbarEl);
-  const hudEl = document.getElementById('comment-placement-hud');
-  if (hudEl) new ResizeObserver(updateTopbarMetrics).observe(hudEl);
-  const bannersEl = document.getElementById('viewer-banners');
-  if (bannersEl) new ResizeObserver(updateTopbarMetrics).observe(bannersEl);
-}
 // The Previous ('a') or Current ('b') half of a split view in the area of rect.
 // Phones put one above the other, because half of a phone's width is too narrow.
 function splitHalf(role, { left, top, width, height }) {
@@ -3961,36 +3751,51 @@ function fitHalfAngle() {
   return Math.min(halfFov, Math.atan(Math.tan(halfFov) * view.width / view.height));
 }
 
-// The space between the modes and the tools or open sheet of the phone layout.
-function phoneCanvasArea() {
-  const top = Math.ceil(document.getElementById('modes').getBoundingClientRect().bottom);
-  let bottom = window.innerHeight;
-  for (const id of ['viewer-tools', 'part-controls', 'overlay-controls', 'spec-panel', 'comments-panel']) {
-    const rect = document.getElementById(id).getBoundingClientRect();
-    if (rect.height > 0) bottom = Math.min(bottom, Math.floor(rect.top));
+// The space that the panels leave for the model. Phones have sheets at the
+// bottom, wider windows have columns at the sides.
+function canvasArea() {
+  const rect = id => document.getElementById(id).getBoundingClientRect();
+  const top = Math.ceil(rect('viewer-topbar').bottom);
+  let left = 0, right = window.innerWidth, bottom = Math.floor(rect('viewer-tools').top);
+  if (phoneLayout.matches) {
+    for (const id of PANELS) {
+      if (rect(id).height > 0) bottom = Math.min(bottom, Math.floor(rect(id).top));
+    }
+  } else {
+    left = Math.round(rect('part-controls').right);
+    for (const id of ['spec-panel', 'comments-panel']) {
+      if (rect(id).width > 0) right = Math.min(right, Math.floor(rect(id).left));
+    }
   }
-  return { top, height: Math.max(1, bottom - top) };
+  return { left, top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) };
 }
 
 let framedHalfAngle = null;
+let windowSize = '';
+let laidOutForPhone = phoneLayout.matches;
 // With keepFraming, a model that fits the canvas still fits after the canvas
 // changes shape. A canvas that stays wider than tall needs no camera move.
+// A new window size always keeps it, whichever event reports the change first.
 function resize({ keepFraming = phoneLayout.matches } = {}) {
+  const nextSize = `${window.innerWidth}x${window.innerHeight}`;
+  if (windowSize && nextSize !== windowSize) {
+    framedHalfAngle = fitHalfAngle();
+    keepFraming = true;
+  }
+  windowSize = nextSize;
+  if (laidOutForPhone !== phoneLayout.matches) {
+    laidOutForPhone = phoneLayout.matches;
+    setPartSheet(!laidOutForPhone);
+  }
   // Must NOT pass updateStyle=false here — that leaves the canvas CSS at its
   // previous size and the canvas ends up 2x the viewport on high-DPR displays,
   // pushing the model off-screen.
-  const phone = phoneLayout.matches;
-  const specEl = document.getElementById('spec-panel');
-  const specWidth = !phone && currentMode === "spec" && hasReview ? (specEl?.offsetWidth || 396) : 0;
-  const panel = document.getElementById('comments-panel');
-  const commentWidth = !phone && panel.classList.contains('open') ? panel.offsetWidth : 0;
-  const width = Math.max(1, window.innerWidth - specWidth - commentWidth);
-  panel.style.right = `${specWidth}px`;
-  document.body.style.setProperty('--viewer-width', `${width}px`);
-  const { top, height } = phone ? phoneCanvasArea() : { top: 0, height: window.innerHeight };
-  document.body.style.setProperty('--canvas-top', `${top}px`);
-  document.body.style.setProperty('--viewer-height', `${height}px`);
-  document.body.style.setProperty('--dock-height', `${window.innerHeight - top - height}px`);
+  // With both open, the comments are beside the checks.
+  document.getElementById('comments-panel').style.right =
+    `${phoneLayout.matches ? 0 : document.getElementById('spec-panel').offsetWidth}px`;
+  const area = canvasArea();
+  const { width, height } = area;
+  for (const [side, value] of Object.entries(area)) document.body.style.setProperty(`--canvas-${side}`, `${value}px`);
   const size = renderer.getSize(new THREE.Vector2());
   if (size.x !== width || size.y !== height) renderer.setSize(width, height);
   const halfAngle = fitHalfAngle();
@@ -3999,21 +3804,17 @@ function resize({ keepFraming = phoneLayout.matches } = {}) {
       .multiplyScalar(Math.sin(framedHalfAngle) / Math.sin(halfAngle)).add(controls.target);
   }
   framedHalfAngle = halfAngle;
-  updateTopbarMetrics();
 }
-window.addEventListener('resize', () => {
-  framedHalfAngle = fitHalfAngle();
-  resize({ keepFraming: true });
-});
+window.addEventListener('resize', () => resize());
 if (typeof ResizeObserver !== 'undefined') {
-  // A sheet can open or grow without a mode change. Draw at once, because a
+  // A panel can open or grow without a mode change. Draw at once, because a
   // canvas with a new size is empty.
   const sheets = new ResizeObserver(() => {
-    if (!phoneLayout.matches || !viewerReady) return;
+    if (!viewerReady) return;
     resize();
     renderFrame();
   });
-  for (const id of ['part-controls', 'overlay-controls', 'spec-panel', 'comments-panel']) {
+  for (const id of PANELS) {
     sheets.observe(document.getElementById(id));
   }
 }
@@ -4568,7 +4369,6 @@ function setMode(mode) {
     infoEl.style.display = 'none';
     pauseBtnEl.style.display = 'none';
     exportBtnEl.style.display = 'none';
-    updateTopbarMetrics();
     return;
   }
 
@@ -4579,7 +4379,6 @@ function setMode(mode) {
     infoEl.style.display = 'none';
     pauseBtnEl.style.display = 'none';
     exportBtnEl.style.display = 'none';
-    updateTopbarMetrics();
     return;
   }
 
@@ -4590,12 +4389,12 @@ function setMode(mode) {
     clearReviewMarkers();
     currentScene = sceneA_single;
     setPrimaryLabel(`${hasB ? 'Previous' : singleModelRole} · ${LABEL_A}`, { copyValue: copyIdA });
-    if (hasParts && PARTS_MODEL === 'a') partControls.style.display = 'block';
+    if (hasParts) showPartPanel('a');
   } else if (mode === 'single-b') {
     clearReviewMarkers();
     currentScene = sceneB_single;
     setPrimaryLabel(`Current · ${LABEL_B}`);
-    if (hasParts && PARTS_MODEL === 'b') partControls.style.display = 'block';
+    if (hasParts) showPartPanel('b');
   } else if (mode === 'side-by-side') {
     clearReviewMarkers();
     splitMode = true;
@@ -4609,10 +4408,12 @@ function setMode(mode) {
     clearReviewMarkers();
     currentScene = sceneOverlay;
     overlayPanel.style.display = 'grid';
+    if (hasParts) showPartPanel('overlay');
   } else if (mode === 'spec') {
     currentScene = sceneA_single;
-    if (hasParts && PARTS_MODEL === 'a') partControls.style.display = 'block';
+    if (hasParts) showPartPanel('a');
     specPanel.style.display = 'grid';
+    keepRoomForModel();
     setPrimaryLabel(`${hasB ? 'Previous' : singleModelRole} · ${LABEL_A}`, { copyValue: copyIdA });
     if (document.querySelector('#spec-panel .review-row.active')) {
       refreshActiveReviewMarkers();
@@ -4911,7 +4712,6 @@ function updateSectionControlsUI() {
     axBtn.classList.toggle('active', active);
     axBtn.setAttribute('aria-pressed', String(active));
   }
-  updateTopbarMetrics();
 }
 
 function setSectionState(next = {}, { replace = false } = {}) {
@@ -5048,7 +4848,7 @@ function setAutoRotate(enabled) {
     controls.update();
     controls.enableDamping = true;
   }
-  pauseBtn.innerHTML = controls.autoRotate ? '&#9646;&#9646;' : '&#9654;';
+  pauseBtn.setAttribute('aria-pressed', String(controls.autoRotate));
 }
 function pauseAutoRotate() {
   setAutoRotate(false);
@@ -5056,7 +4856,11 @@ function pauseAutoRotate() {
 pauseBtn.addEventListener('click', () => {
   setAutoRotate(!controls.autoRotate);
 });
-controls.addEventListener('start', pauseAutoRotate);
+controls.addEventListener('start', () => {
+  pauseAutoRotate();
+  // The person knows how to move the model now.
+  document.getElementById('info').classList.add('seen');
+});
 
 function setPanMode(enabled) {
   controls.mouseButtons.LEFT = enabled ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
