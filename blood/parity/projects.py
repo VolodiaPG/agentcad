@@ -560,6 +560,12 @@ RUN_SCRIPTS = {
         "show_object(pin, name='Pin', part_of='Hardware', group_color='#3366cc')\n"
         "show_object(far, id='far', options={'expect_solids': 1})\n"
     ),
+    "materials.py": (
+        "show_object(Box(10, 10, 10), name='gold', options={'color': '#D4A84D', 'metalness': 0.9, 'roughness': 0.35})\n"
+        "show_object(Pos(20, 0, 0) * Box(9, 9, 9), name='glow', options={'opacity': 0.9, 'emissive': '#C89A62'})\n"
+        "show_object(Pos(40, 0, 0) * Box(8, 8, 8), name='plain', options={'color': 'red'})\n"
+    ),
+    "bad_material.py": "show_object(Box(1, 1, 1), options={'opacity': 90})\n",
     "overlap.py": "show_object(Box(10, 10, 10), name='a')\nshow_object(Pos(5, 0, 0) * Box(10, 10, 10), name='b')\n",
     "surface.py": "show_object(Face.make_rect(10, 10))\n",
     "syntax.py": "show_object(Box(1, 1, 1)\n",

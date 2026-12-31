@@ -2260,6 +2260,7 @@ def _run_impl(
             entry["color"] = p["color"]
         elif group_id is not None and group_color is not None:
             entry["color"] = group_color
+        entry.update(p.get("material_options") or {})
         if single_part_is_whole:
             # Same shape as the whole: reuse the metrics computed above.
             entry["metrics"] = dict(metrics)

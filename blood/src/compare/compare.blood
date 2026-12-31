@@ -119,7 +119,7 @@ pub fn write_artifacts(comparison: Comparison, glb: str, png: str) -> Result<boo
     if parts.is_empty() { return .Ok(false) }
     let shapes: Vec<json.Json> = [json.Json.Int(p.2.at0) for p in parts]
     let compound = (kernel.call("compare_compound", json.obj([("shapes", .Arr(shapes))]))?.int_at("shape") ?? 0)
-    let exported: Vec<geom_export.Part> = [geom_export.Part { shape, name: id.clone(), color: .Some(.Str(color.clone())) } for (id, color, shape) in parts]
+    let exported: Vec<geom_export.Part> = [geom_export.Part { shape, name: id.clone(), color: .Some(.Str(color.clone())), material: json.obj([]) } for (id, color, shape) in parts]
     geom_export.glb(geom_base.Shape { at0: compound }, text.copy(glb), geom_export.LINEAR_DEFLECTION, exported)?
     let shown: Vec<render.scene.Part> = [render.scene.Part { shape: .Some(shape.at0), color: .Str(color.clone()), material: .Some("matte") } for (_, color, shape) in parts]
     render.compose.render_solid_comparison(compound, shown, png, 512, comparison.data)?

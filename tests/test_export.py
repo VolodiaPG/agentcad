@@ -3,6 +3,7 @@ import struct
 from pathlib import Path
 
 import cadquery as cq
+import pytest
 
 from agentcad.export import _GLB_PALETTE, export_glb, export_obj
 
@@ -198,3 +199,56 @@ def test_export_glb_y_up_coordinate_system(tmp_path):
     assert y_range > z_range, (
         f"Expected Y extent > Z extent (Y-up), got Y={y_range}, Z={z_range}"
     )
+
+
+def _parts_materials(path, *parts):
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+
+    shapes = [BRepPrimAPI_MakeBox(10.0 + i, 10.0, 10.0).Shape() for i in range(len(parts))]
+    export_glb(shapes[0], str(path), parts=[{**part, "topo_shape": s} for part, s in zip(parts, shapes)])
+    return _parse_glb_json(path)["materials"]
+
+
+def test_export_glb_parts_material_keys(tmp_path):
+    gold, glowing, plain = _parts_materials(
+        tmp_path / "materials.glb",
+        {"id": "gold", "color": "#D4A84D", "metalness": 0.9, "roughness": 0.35},
+        {"id": "glowing", "color": "#F7F5EB", "opacity": 0.9, "emissive": "#C89A62"},
+        {"id": "plain", "color": "#D4A84D"},
+    )
+    pbr = gold["pbrMetallicRoughness"]
+    assert (pbr["metallicFactor"], pbr["roughnessFactor"]) == pytest.approx((0.9, 0.35))
+    # An sRGB color as linear light, which is what glTF stores
+    assert pbr["baseColorFactor"] == pytest.approx([0.658, 0.392, 0.074, 1.0], abs=2e-3)
+    assert "alphaMode" not in gold and "emissiveFactor" not in gold
+    assert glowing["alphaMode"] == "BLEND"
+    assert glowing["pbrMetallicRoughness"]["baseColorFactor"][3] == pytest.approx(0.9)
+    assert glowing["pbrMetallicRoughness"]["metallicFactor"] == 1.0
+    assert glowing["emissiveFactor"] == pytest.approx([0.578, 0.323, 0.122], abs=2e-3)
+    # A part without the keys stays as it was before they existed.
+    assert set(plain) == {"name", "pbrMetallicRoughness", "doubleSided"}
+    assert plain["pbrMetallicRoughness"] == {
+        "baseColorFactor": pytest.approx([0xD4 / 255, 0xA8 / 255, 0x4D / 255, 1.0])
+    }
+
+
+@pytest.mark.parametrize("options, message", [
+    ({"opacity": 90}, "opacity must be a number from 0 to 1"),
+    ({"metalness": "high"}, "metalness must be a number"),
+    ({"roughness": True}, "roughness must be a number"),
+    ({"opacity": float("nan")}, "opacity must be a number"),
+    ({"emissive": "sunny"}, "emissive must be a color name"),
+])
+def test_material_options_reject_bad_values(options, message):
+    from agentcad.appearance import material_options
+
+    with pytest.raises(ValueError, match=message):
+        material_options(options)
+
+
+def test_material_options_keep_only_material_keys():
+    from agentcad.appearance import material_options
+
+    assert material_options(None) == {}
+    assert material_options({"color": "red", "opacity": None, "metalness": 1, "emissive": "gold"}) == {
+        "metalness": 1.0, "emissive": "gold"}

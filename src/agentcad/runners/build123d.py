@@ -122,7 +122,7 @@ def execute(
             )
         source = _apply_overrides(source, params)
 
-    # List of (obj, explicit_id, name, color, part_of, group_color) tuples
+    # List of (obj, explicit_id, name, color, part_of, group_color, structure, material) tuples
     # in declaration order.
     captured: list[tuple] = []
     # Keep strong references: assembly parenting can otherwise release nodes
@@ -220,9 +220,10 @@ def execute(
                 part_of = options.get("part_of") or options.get("group")
             if group_color is None:
                 group_color = options.get("group_color")
+        from agentcad.appearance import material_options
         from agentcad.validation_guidance import structure_options
         register_objects([obj])
-        captured.append((obj, id, name, color, part_of, group_color, structure_options(options)))
+        captured.append((obj, id, name, color, part_of, group_color, structure_options(options), material_options(options)))
 
     def show_assembly(
         shapes,
@@ -279,6 +280,7 @@ def execute(
             if group_color is None:
                 group_color = options.get("group_color")
 
+        from agentcad.appearance import material_options
         from agentcad.validation_guidance import structure_options
         register_objects(children)
         assembly = Compound(children=children)
@@ -287,7 +289,7 @@ def execute(
         # assembly node remains to be recorded.
         captured_objects[builtins.id(assembly)] = assembly
         captured.append(
-            (assembly, id, name, color, part_of, group_color, structure_options(options))
+            (assembly, id, name, color, part_of, group_color, structure_options(options), material_options(options))
         )
         assembly_requested = True
 
@@ -449,8 +451,9 @@ def execute(
             "group_color": group_color,
             "topo_shape": _topods_shape(obj),
             "validation_options": validation_options,
+            "material_options": material,
         }
-        for idx, (obj, explicit_id, name, color, part_of, group_color, validation_options) in enumerate(captured)
+        for idx, (obj, explicit_id, name, color, part_of, group_color, validation_options, material) in enumerate(captured)
     ]
 
     return ExecutionResult(

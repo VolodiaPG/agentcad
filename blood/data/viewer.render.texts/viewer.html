@@ -1728,7 +1728,7 @@ function cloneMaterialForPart(mesh) {
     mesh.userData.ghostMaterial = mesh.material.map(m => {
       const g = m.clone();
       g.transparent = true;
-      g.opacity = 0.16;
+      g.opacity = Math.min(0.16, m.opacity);
       g.depthWrite = false;
       g.forceSinglePass = true;
       return g;
@@ -1737,7 +1737,7 @@ function cloneMaterialForPart(mesh) {
     mesh.userData.originalMaterial = mesh.material.clone();
     mesh.userData.ghostMaterial = mesh.material.clone();
     mesh.userData.ghostMaterial.transparent = true;
-    mesh.userData.ghostMaterial.opacity = 0.16;
+    mesh.userData.ghostMaterial.opacity = Math.min(0.16, mesh.material.opacity);
     mesh.userData.ghostMaterial.depthWrite = false;
     mesh.userData.ghostMaterial.forceSinglePass = true;
   }
@@ -1792,8 +1792,8 @@ function meshMaterials(mesh) {
 }
 
 function meshIsGhosted(mesh) {
-  const materials = meshMaterials(mesh);
-  return materials.length > 0 && materials.every(m => m.transparent && m.opacity <= 0.2);
+  // Not by its opacity: a part of the script can be as transparent as a faded one.
+  return Boolean(mesh.material) && mesh.material === mesh.userData.ghostMaterial;
 }
 
 function viewerDebugState() {
@@ -3927,6 +3927,19 @@ renderer.setPixelRatio(window.devicePixelRatio);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.1;
 renderer.localClippingEnabled = true;
+// All parts have the same origin, by which three.js sorts, so sort see-through
+// parts by their nearest point. An inner part is then drawn before the part
+// around it. Everything else that is transparent keeps its order and comes first.
+renderer.setTransparentSort((a, b) => {
+  const [partA, partB] = [a, b].map(item => Boolean(item.object.userData.seeThrough));
+  return a.groupOrder - b.groupOrder || a.renderOrder - b.renderOrder || partA - partB
+    || (partA ? nearestDistance(b.object) - nearestDistance(a.object) : b.z - a.z) || a.id - b.id;
+});
+function nearestDistance(mesh) {
+  if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
+  const { center, radius } = mesh.geometry.boundingSphere.clone().applyMatrix4(mesh.matrixWorld);
+  return camera.position.distanceTo(center) - radius;
+}
 // The Previous ('a') or Current ('b') half of a split view in the area of rect.
 // Phones put one above the other, because half of a phone's width is too narrow.
 function splitHalf(role, { left, top, width, height }) {
@@ -4058,6 +4071,7 @@ const sceneA_split = buildScene();   // model A for side-by-side
 const sceneB_split = buildScene();   // model B for side-by-side
 const sceneOverlay = buildScene();   // both models with tinted materials
 const reviewMarkerGroup = new THREE.Group();
+reviewMarkerGroup.renderOrder = 1;  // after the see-through parts
 sceneA_single.add(reviewMarkerGroup);
 
 // Track loaded model meshes for overlay mode so UI can toggle visibility
@@ -4113,6 +4127,16 @@ function expandByMesh(box, mesh) {
   return box;
 }
 
+// The loader lets see-through materials write no depth, so the far side of a
+// hollow part would cover its near side.
+function prepareSeeThrough(model) {
+  model.traverse(mesh => {
+    if (!mesh.isMesh || !mesh.material.transparent) return;
+    mesh.userData.seeThrough = true;
+    mesh.material.depthWrite = true;
+  });
+}
+
 function attach(scene, url, { material, onMesh, alignToCenter=false }) {
   return new Promise((resolve, reject) => {
     if (!url) { resolve(null); return; }
@@ -4153,7 +4177,10 @@ function attach(scene, url, { material, onMesh, alignToCenter=false }) {
 
       // Overlay blends the two models face by face. With whole solids, equal
       // models would get patches in the color of the one that is drawn last.
-      if (!material) mergeFaces(gltf);
+      if (!material) {
+        mergeFaces(gltf);
+        prepareSeeThrough(model);
+      }
       requestFrame();
 
       // All scene copies get an index once, so pin updates never need to

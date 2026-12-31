@@ -68,11 +68,21 @@ pub fn parse_color(value: json.Json) -> Option<[f64; 3]> {
     .Some(out)
 }
 
-/// One part of a GLB: its shape, the label (`id`, else `name`, else `part_N`) and the requested color.
+/// One part of a GLB: its shape, the label (`id`, else `name`, else `part_N`), the requested color, and `material`.
 pub struct Part {
     shape: geom_base.Shape,
     name: str,
     color: Option<json.Json>,
+    material: json.Json,
+}
+
+/// The material keys of a recorded part. A key that the script didn't set is missing.
+pub fn material(part: json.Json) -> json.Json {
+    let out = json.obj([])
+    for key in ["metalness", "roughness", "opacity", "emissive"] {
+        if part.get(key) is .Some(value) && !value.is_null() { out.set(key, value.to_owned()) }
+    }
+    out
 }
 
 priv fn rgb(c: [f64; 3]) -> json.Json { json.arr(c) }
@@ -98,6 +108,10 @@ pub fn glb(shape: geom_base.Shape, path: str, deflection: f64, parts: [Part]) ->
                     for p in parts {
                         let row = json.obj([("shape", .Int(p.shape.at0)), ("name", .Str(p.name.clone()))])
                         if p.color is .Some(value) && parse_color(value) is .Some(c) { row.set("color", rgb(c)) }
+                        for key in ["metalness", "roughness", "opacity"] {
+                            if p.material.at(key).num() is .Some(value) { row.set(key, .Float(value)) }
+                        }
+                        if parse_color(p.material.at("emissive")) is .Some(c) { row.set("emissive", rgb(c)) }
                         out.push(row)
                     }
                     out

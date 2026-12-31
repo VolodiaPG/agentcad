@@ -7,6 +7,30 @@ from agentcad.project import project_options
 from agentcad.runners import dispatch
 
 
+# The keys beside options.color, for the parts section of both runtimes
+_MATERIAL_HELP = (
+    "  Material: four optional keys beside color make a part look real in the\n"
+    "  viewer and in exported GLB files. They do not change the geometry.\n"
+    "    metalness  0 to 1. 0 is plastic, paint or glass, and 1 is bare metal.\n"
+    "    roughness  0 to 1. 0 is a mirror, and 1 is fully matte.\n"
+    "    opacity    0 to 1. Below 1, you can see through the part.\n"
+    "    emissive   the light that the part gives off, in the same forms as\n"
+    "               color. It does not light up other parts.\n"
+    "  Without them, metalness and roughness are 1, opacity is 1, and the part\n"
+    "  gives off no light. So set metalness to 0 for a part that is not metal.\n"
+    "  With at least one of these keys, the GLB has the true color, so black\n"
+    "  looks black. Without them, it has a paler one.\n"
+    "  A value outside these ranges stops the script with an error.\n"
+    "  PNG previews show only the color. A group has no material keys.\n"
+    "    show_object(shell, name=\"shell\", options={\"color\": \"#D4A84D\",\n"
+    "      \"metalness\": 0.9, \"roughness\": 0.35})              # satin gold\n"
+    "    show_object(diffuser, name=\"diffuser\", options={\"color\": \"white\",\n"
+    "      \"metalness\": 0, \"roughness\": 0.5, \"opacity\": 0.9,\n"
+    "      \"emissive\": \"#C89A62\"})                           # lit lamp shade\n"
+    "    show_object(stand, name=\"stand\", options={\"color\": \"#1A1A1A\",\n"
+    "      \"metalness\": 0, \"roughness\": 0.6})                # matte black\n"
+)
+
 # Base SECTIONS is build123d-native — build123d is the default runtime, so
 # the default docs ARE the build123d docs. Runtime-agnostic sections
 # (commands, render, schema, ...) serve both runtimes unchanged.
@@ -2212,6 +2236,8 @@ SECTIONS = {
         "                   id_source   explicit | name | generated\n"
         "                   name        from name= kwarg/options, or null\n"
         "                   color       from options.color, or null\n"
+        "                   metalness, roughness, opacity, emissive\n"
+        "                               from options, only if set (see below)\n"
         "                   part_of     optional lightweight group id\n"
         "                   metrics     bbox/volume/dimensions/etc. (per-part)\n"
         "                   preview     PNG path (when preview is on)\n"
@@ -2223,6 +2249,7 @@ SECTIONS = {
         "  Available colors: red, green, blue, yellow, orange, purple,\n"
         "    gray/grey, white, black, brown, pink, teal, gold, silver, cyan,\n"
         "    steelblue, coral, forestgreen, or #RRGGBB.\n"
+        + _MATERIAL_HELP +
         "\n"
         "  Single show_object(Compound(children=[...])) still works and is\n"
         "  the right call when you've built the assembly explicitly and don't\n"
@@ -3438,6 +3465,7 @@ CADQUERY_OVERLAY = {
         "  Available colors: red, green, blue, yellow, orange, purple,\n"
         "    gray/grey, white, black, brown, pink, teal, gold, silver, cyan,\n"
         "    steelblue, coral, forestgreen, or #RRGGBB.\n"
+        + _MATERIAL_HELP +
         "  Group color: set options.group_color with options.part_of to give\n"
         "    every uncolored member of that lightweight group the same color.\n"
         "\n"
@@ -3447,6 +3475,7 @@ CADQUERY_OVERLAY = {
         "      \"id_source\": \"explicit\",  # explicit | name | generated\n"
         "      \"name\": \"Deck\",            # optional, omitted if not set\n"
         "      \"color\": \"gray\",           # optional, omitted if not set\n"
+        "      \"metalness\": 0.9,          # optional, like roughness, opacity, emissive\n"
         "      \"part_of\": \"frame\",       # optional lightweight group id\n"
         "      \"metrics\": {\"volume\": ..., \"center_of_mass\": ..., \"face_count\": ..., \"is_valid\": ...},\n"
         "      \"preview\": \"v1_label/parts/deck.png\"\n"

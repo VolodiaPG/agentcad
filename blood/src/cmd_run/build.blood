@@ -109,6 +109,7 @@ priv fn describe_parts(raw: [json.Json], shapes: [geom_base.Shape], whole: geom_
         let group_color = if memberships[i] is .Some(g) && seq.find(groups, { r => text_at(r, "id") == g }) is .Some(r) { r.at("color").to_owned() } else { json.Json.Null }
         entry.set("part_of", json.of(memberships[i].clone()))
         if !part.at("color").is_null() { entry.set("color", part.at("color").to_owned()) } else if !group_color.is_null() { entry.set("color", group_color) }
+        entry.update(part.at("material_options").to_owned())
         let own = metrics.clone()
         if !single { own = match geom_metrics.compute(shapes[i], true) { .Ok(v) => v, .Err(e) => fail cmd_run.Fail.from_string(e) } }
         entry.set("metrics", own)
@@ -142,6 +143,7 @@ priv fn glb_parts(shown: [Shown]) -> Vec<geom_export.Part> {
                 shape: p.shape,
                 name: text_at(p.entry, "id").to_owned(),
                 color: p.entry.get("color").cloned(),
+                material: geom_export.material(p.entry),
             })
         }
         out

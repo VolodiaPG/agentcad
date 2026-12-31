@@ -19,6 +19,8 @@
 #include <XCAFDoc_ColorTool.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
+#include <XCAFDoc_VisMaterial.hxx>
+#include <XCAFDoc_VisMaterialTool.hxx>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -41,7 +43,28 @@ static TopoDS_Shape y_up(const TopoDS_Shape& shape) {
   return BRepBuilderAPI_Transform(shape, turn, true).Shape();
 }
 
-// {shape, path, deflection, parts: [{shape, name, color?}], palette: [[r,g,b]]} -> {written}
+static bool has_material(const Json& part) {
+  return part.find("metalness") || part.find("roughness") || part.find("opacity") || part.find("emissive");
+}
+
+// Gives a painted label the material keys of its part. A missing key keeps glTF's default. The writer takes the red,
+// green and blue of the label's color, and the rest from here.
+static void set_material(const Handle(TDocStd_Document)& document, const TDF_Label& label, const Json& part) {
+  XCAFDoc_VisMaterialPBR pbr;
+  pbr.Metallic = float(part.number("metalness", 1));
+  pbr.Roughness = float(part.number("roughness", 1));
+  pbr.BaseColor.SetAlpha(float(part.number("opacity", 1)));
+  if (const Json* emissive = part.find("emissive")) {
+    Quantity_Color light(emissive->items[0].number(), emissive->items[1].number(), emissive->items[2].number(), Quantity_TOC_sRGB);
+    pbr.EmissiveFactor = NCollection_Vec3<float>(float(light.Red()), float(light.Green()), float(light.Blue()));
+  }
+  Handle(XCAFDoc_VisMaterial) material = new XCAFDoc_VisMaterial();
+  material->SetPbrMaterial(pbr);
+  Handle(XCAFDoc_VisMaterialTool) materials = XCAFDoc_DocumentTool::VisMaterialTool(document->Main());
+  materials->SetShapeMaterial(label, materials->AddMaterial(material, ""));
+}
+
+// {shape, path, deflection, parts: [{shape, name, color?, metalness?, roughness?, opacity?, emissive?}], palette: [[r,g,b]]} -> {written}
 static Json geom_glb(const Json& q) {
   Quiet quiet;
   double deflection = q.at("deflection").number();
@@ -53,8 +76,8 @@ static Json geom_glb(const Json& q) {
   Handle(XCAFDoc_ShapeTool) shapes = XCAFDoc_DocumentTool::ShapeTool(document->Main());
   Handle(XCAFDoc_ColorTool) colors = XCAFDoc_DocumentTool::ColorTool(document->Main());
   const Json& palette = q.at("palette");
-  auto paint = [&](const TDF_Label& label, const Json& rgb) {
-    colors->SetColor(label, Quantity_Color(rgb.items[0].number(), rgb.items[1].number(), rgb.items[2].number(), Quantity_TOC_RGB), XCAFDoc_ColorSurf);
+  auto paint = [&](const TDF_Label& label, const Json& rgb, Quantity_TypeOfColor space = Quantity_TOC_RGB) {
+    colors->SetColor(label, Quantity_Color(rgb.items[0].number(), rgb.items[1].number(), rgb.items[2].number(), space), XCAFDoc_ColorSurf);
   };
   std::vector<std::pair<TopoDS_Shape, const Json*>> parts;
   if (const Json* list = q.find("parts"))
@@ -69,7 +92,11 @@ static Json geom_glb(const Json& q) {
       const std::string& name = parts[i].second->at("name").string();
       if (!name.empty()) TDataStd_Name::Set(label, TCollection_ExtendedString(name.c_str(), true));
       const Json* color = parts[i].second->find("color");
-      paint(label, color ? *color : palette.items[i % palette.items.size()]);
+      // glTF wants linear light, but a color is written as a screen shows it (sRGB). A part without material keys
+      // keeps the paler look that it always had.
+      bool material = has_material(*parts[i].second);
+      paint(label, color ? *color : palette.items[i % palette.items.size()], material ? Quantity_TOC_sRGB : Quantity_TOC_RGB);
+      if (material) set_material(document, label, *parts[i].second);
     }
   } else {
     std::vector<TopoDS_Shape> solids;

@@ -11,14 +11,21 @@ from OCP.TColStd import TColStd_IndexedDataMapOfStringString
 from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDocStd import TDocStd_Document
-from OCP.Quantity import Quantity_Color, Quantity_TOC_RGB
+from OCP.Quantity import Quantity_Color, Quantity_ColorRGBA, Quantity_TOC_RGB, Quantity_TOC_sRGB
 from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID, TopAbs_REVERSED
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.gp import gp_Trsf
 from OCP.XCAFApp import XCAFApp_Application
-from OCP.XCAFDoc import XCAFDoc_ColorSurf, XCAFDoc_DocumentTool
+from OCP.XCAFDoc import (
+    XCAFDoc_ColorSurf,
+    XCAFDoc_DocumentTool,
+    XCAFDoc_VisMaterial,
+    XCAFDoc_VisMaterialPBR,
+)
+
+from agentcad.appearance import MATERIAL_KEYS, _parse_color
 
 
 _GLB_PALETTE = [
@@ -35,52 +42,6 @@ _GLB_PALETTE = [
 ]
 
 
-_NAMED_COLORS = {
-    "red": (1.0, 0.0, 0.0),
-    "green": (0.0, 0.50, 0.0),
-    "blue": (0.0, 0.0, 1.0),
-    "yellow": (1.0, 1.0, 0.0),
-    "orange": (1.0, 0.55, 0.0),
-    "purple": (0.50, 0.0, 0.50),
-    "gray": (0.50, 0.50, 0.50),
-    "grey": (0.50, 0.50, 0.50),
-    "white": (1.0, 1.0, 1.0),
-    "black": (0.0, 0.0, 0.0),
-    "brown": (0.55, 0.27, 0.07),
-    "pink": (1.0, 0.41, 0.71),
-    "teal": (0.0, 0.50, 0.50),
-    "gold": (1.0, 0.84, 0.0),
-    "silver": (0.75, 0.75, 0.75),
-    "cyan": (0.0, 1.0, 1.0),
-    # Common agent/CSS names used in examples and friction runs.
-    "steelblue": (0.27, 0.51, 0.71),
-    "coral": (1.0, 0.50, 0.31),
-    "forestgreen": (0.13, 0.55, 0.13),
-}
-
-
-def _parse_color(value):
-    if value is None:
-        return None
-    if isinstance(value, str):
-        raw = value.strip().lower()
-        if raw in _NAMED_COLORS:
-            return _NAMED_COLORS[raw]
-        if raw.startswith("#") and len(raw) == 7:
-            try:
-                return tuple(int(raw[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
-            except ValueError:
-                return None
-    if isinstance(value, (list, tuple)) and len(value) == 3:
-        try:
-            rgb = tuple(float(c) for c in value)
-        except (TypeError, ValueError):
-            return None
-        if all(0.0 <= c <= 1.0 for c in rgb):
-            return rgb
-    return None
-
-
 def _transform_y_up(shape):
     trsf = gp_Trsf()
     # Exact quarter-turn: (x, y, z) -> (x, z, -y). A trigonometric
@@ -95,11 +56,36 @@ def _set_label_name(label, name):
         TDataStd_Name.Set_s(label, TCollection_ExtendedString(str(name)))
 
 
+def _material_values(part):
+    return {key: part[key] for key in MATERIAL_KEYS if part.get(key) is not None}
+
+
+def _set_material(doc, label, values):
+    """Give a painted label the material keys of its part. A missing key keeps glTF's default.
+
+    The writer takes the red, green and blue of the label's color, and the rest from here.
+    """
+    pbr = XCAFDoc_VisMaterialPBR()
+    pbr.Metallic = values.get("metalness", 1.0)
+    pbr.Roughness = values.get("roughness", 1.0)
+    base = Quantity_ColorRGBA()
+    base.SetAlpha(values.get("opacity", 1.0))
+    pbr.BaseColor = base
+    emissive = _parse_color(values.get("emissive"))
+    if emissive:
+        light = Quantity_Color(*emissive, Quantity_TOC_sRGB)
+        pbr.EmissiveFactor = type(pbr.EmissiveFactor)(light.Red(), light.Green(), light.Blue())
+    material = XCAFDoc_VisMaterial()
+    material.SetPbrMaterial(pbr)
+    tool = XCAFDoc_DocumentTool.VisMaterialTool_s(doc.Main())
+    tool.SetShapeMaterial(label, tool.AddMaterial(material, TCollection_AsciiString("")))
+
+
 def export_glb(shape, output_path, linear_deflection=0.1, parts=None):
     """Export an OCP TopoDS_Shape to binary glTF (.glb).
 
-    When `parts` is provided, each part's `topo_shape`, id/name, and requested
-    color drive the GLB nodes/materials. Otherwise compounds are decomposed into
+    When `parts` is provided, each part's `topo_shape`, id/name, requested
+    color and material keys drive the GLB nodes/materials. Otherwise compounds are decomposed into
     individual solids and assigned fallback palette colors.
     """
     # Rotate Z-up (CadQuery/OCP) → Y-up (glTF standard).
@@ -125,6 +111,7 @@ def export_glb(shape, output_path, linear_deflection=0.1, parts=None):
                 "shape": transformed,
                 "name": part.get("id") or part.get("name") or f"part_{idx}",
                 "color": _parse_color(part.get("color")),
+                "material": _material_values(part),
             })
 
     if part_items:
@@ -132,8 +119,12 @@ def export_glb(shape, output_path, linear_deflection=0.1, parts=None):
             label = shape_tool.AddShape(item["shape"])
             _set_label_name(label, item["name"])
             r, g, b = item["color"] or _GLB_PALETTE[i % len(_GLB_PALETTE)]
-            color = Quantity_Color(r, g, b, Quantity_TOC_RGB)
-            color_tool.SetColor(label, color, XCAFDoc_ColorSurf)
+            # glTF wants linear light, but a color is written as a screen shows it (sRGB). A part without
+            # material keys keeps the paler look that it always had.
+            space = Quantity_TOC_sRGB if item["material"] else Quantity_TOC_RGB
+            color_tool.SetColor(label, Quantity_Color(r, g, b, space), XCAFDoc_ColorSurf)
+            if item["material"]:
+                _set_material(doc, label, item["material"])
     else:
         # Extract individual solids for fallback per-solid coloring.
         solids = []

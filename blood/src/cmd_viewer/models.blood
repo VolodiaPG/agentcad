@@ -25,7 +25,7 @@ priv fn export(shape: geom_base.Shape, glb: str, parts: [json.Json]) -> Result<(
             for i in 0..std.num.min(mapped.len(), parts.len()) {
                 let saved = parts[i]
                 let name = if saved.at("id").truthy() { geom_base.py_str(saved.at("id")) } else if saved.at("name").truthy() { geom_base.py_str(saved.at("name")) } else { "part_${i}" }
-                if mapped[i].shape is .Some(s) { named.push(geom_export.Part { shape: geom_base.Shape { at0: s }, name, color: saved.get("color").cloned() }) }
+                if mapped[i].shape is .Some(s) { named.push(geom_export.Part { shape: geom_base.Shape { at0: s }, name, color: saved.get("color").cloned(), material: geom_export.material(saved) }) }
             }
         }
     }

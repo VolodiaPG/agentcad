@@ -14,6 +14,8 @@ CASES = [
     run("second", one_version, "part.py", "--label", "v2", "--params", "width=44", "--no-view"),
     run("same", one_version, "part.py", "--label", "v2", "--no-view"),
     run("parts", scripted, "parts.py", "--label", "v1", "--no-view"),
+    run("materials", scripted, "materials.py", "--label", "v1", "--no-view"),
+    run("bad-material", scripted, "bad_material.py", "--label", "v1"),
     run("parts-again", two_parts, "parts.py", "--label", "v2", "--no-view"),
     run("unmet", expected, "unmet.py", "--label", "v1", "--no-view"),
     run("after-core-only", core_only, "changed.py", "--label", "v3", "--no-view"),

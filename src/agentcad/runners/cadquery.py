@@ -229,6 +229,7 @@ def execute(user_source: str, params: dict[str, Any] | None = None) -> Execution
                 wp = cq.Shape.cast(s)
             per_part_shapes.append(wp)
             opts = r.options or {}
+            from agentcad.appearance import material_options
             from agentcad.validation_guidance import structure_options
             parts.append({
                 "id": idx,
@@ -239,6 +240,7 @@ def execute(user_source: str, params: dict[str, Any] | None = None) -> Execution
                 "group_color": opts.get("group_color"),
                 "topo_shape": wp.wrapped,
                 "validation_options": structure_options(opts),
+                "material_options": material_options(opts),
             })
 
         if len(per_part_shapes) == 1:
