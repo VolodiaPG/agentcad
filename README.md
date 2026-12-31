@@ -213,7 +213,8 @@ File viewers and temporary part/diff viewers remain read-only.
 The bar on top chooses what you see: the 3D views of the current and previous
 version, or the part list, checks and agent images. The tools are below the
 model. Part list, comments and checks open beside the model. On a phone they
-open as sheets below it, one at a time. The arrow in the part list folds it. In a
+open as sheets below it, one at a time, and **More** holds the tools and views
+that have no room in the bars. The arrow in the part list folds it. In a
 part's row, the eye hides the part, and the crosshair shows only this part.
 
 To reposition the model, click **Pan** and drag, or hold **Shift** while dragging.

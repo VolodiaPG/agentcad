@@ -539,7 +539,7 @@ def test_phone_layout_keeps_the_model_in_view(engine, runner, isolated_dir, monk
 
             # The part list starts closed, so the model gets most of the screen.
             frame.tap("#btn-single-b")
-            frame.tap("#pause-btn")
+            _tap_more(frame, "pause-btn")
             settle()
             assert frame.locator("#part-control-rows").is_hidden()
             assert box("#canvas")["height"] > 707 * 0.6
@@ -599,6 +599,90 @@ def test_phone_layout_keeps_the_model_in_view(engine, runner, isolated_dir, monk
         finally:
             browser.close()
             live.stop_service()
+
+
+def _tap_more(frame, button):
+    frame.tap("#more-btn")
+    frame.tap(f'#more-menu [data-for="{button}"]')
+
+
+@pytest.mark.browser
+@pytest.mark.timeout(240)
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_phone_reaches_every_tool_and_view(engine, tmp_path):
+    """Nothing is cut off at the edge of a phone: each button is in a bar or in "More"."""
+    if os.environ.get("AGENTCAD_BROWSER_SMOKE") != "1":
+        pytest.skip("set AGENTCAD_BROWSER_SMOKE=1")
+    import trimesh
+    from playwright.sync_api import sync_playwright
+
+    from agentcad.commands.view import _render_unified
+
+    scene = trimesh.Scene()
+    for i, name in enumerate(("base", "lid")):
+        scene.add_geometry(trimesh.creation.box(extents=[20, 5, 10], transform=trimesh.transformations.translation_matrix([0, 5 * i, 0])),
+                           node_name=name, geom_name=name)
+    glb = tmp_path / "model.glb"
+    glb.write_bytes(scene.export(file_type="glb"))
+    html = tmp_path / "viewer.html"
+    _render_unified(html, glb, glb, parts=[{"id": "base"}, {"id": "lid"}], parts_model="b", default_mode="single-b")
+    with sync_playwright() as playwright:
+        browser = getattr(playwright, engine).launch(headless=True)
+        errors = []
+        try:
+            for width, height in ((320, 568), (390, 844)):
+                page = browser.new_context(viewport={"width": width, "height": height}, is_mobile=True, has_touch=True).new_page()
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                page.goto(html.as_uri())
+                page.wait_for_function("window.agentcadViewer?.debugState().ready", timeout=45_000)
+                bars = page.evaluate("""[...document.querySelectorAll('#modes button, #viewer-tools button')]
+                    .map(b => [b.id, b.getBoundingClientRect()]).filter(([, r]) => r.width)
+                    .map(([id, r]) => [id, r.left, r.right, r.width, r.height])""")
+                for name, left, right, *size in bars:
+                    assert left >= 0 and right <= width and min(size) >= 44, name
+                in_bars = {bar[0] for bar in bars}
+                assert {"section-btn", "explode-btn", "comment-toggle-btn", "more-btn"} <= in_bars
+
+                page.tap("#more-btn")
+                menu = page.locator("#more-menu")
+                assert menu.is_visible()
+                in_menu = set(menu.locator("[data-for]").evaluate_all("all => all.map(item => item.dataset.for)"))
+                every = set(page.evaluate("[...document.querySelectorAll('#modes button, #viewer-tools button:not([hidden])')].map(b => b.id)"))
+                assert in_bars | in_menu == every
+                # A view without data says why, and a tap on it does nothing.
+                spec = menu.locator('[data-for="btn-spec"]')
+                assert spec.get_attribute("aria-disabled") == "true" and "--spec" in spec.inner_text()
+                spec.tap(force=True)
+                assert menu.is_visible()
+                page.touchscreen.tap(width / 2, 20)
+                assert menu.is_hidden()
+
+                _tap_more(page, "pan-btn")
+                assert menu.is_hidden()
+                assert page.locator("#pan-btn").get_attribute("aria-pressed") == "true"
+                assert "active" in page.locator("#more-btn").get_attribute("class")
+                _tap_more(page, "pan-btn")
+                assert "active" not in page.locator("#more-btn").get_attribute("class")
+                _tap_more(page, "btn-parts")
+                assert page.locator("#parts-view").is_visible()
+                assert "active" in page.locator("#more-btn").get_attribute("class")
+                page.tap("#btn-single-b")
+                assert page.locator("#canvas").is_visible()
+
+            # A phone on its side: the panels are beside the model, not on top of it.
+            page.set_viewport_size({"width": 740, "height": 360})
+            page.wait_for_timeout(200)
+            assert page.locator("#more-btn").is_hidden() and page.locator("#pan-btn").is_visible()
+            for button, panel in (("#section-btn", "#section-controls"), ("#explode-btn", "#explode-controls")):
+                for _ in ("open list", "folded list"):
+                    page.tap(button)
+                    page.wait_for_timeout(200)
+                    assert not _boxes_overlap(page.locator("#canvas").bounding_box(), page.locator(panel).bounding_box())
+                    page.tap(f"{panel} [id$=close-btn]")
+                    page.tap("#part-sheet-toggle")
+            assert not errors
+        finally:
+            browser.close()
 
 
 @pytest.mark.browser

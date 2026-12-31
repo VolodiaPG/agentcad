@@ -347,6 +347,27 @@
   #drawing-sheet img { display: block; width: 100%; min-width: 860px; }
   #drawing-dialog.busy #drawing-sheet { opacity: .35; }
 
+  /* The other tools and views of a phone. Wider windows show them all in the bars. */
+  #more-btn { display: none !important; }
+  #more-menu {
+    width: 100%; max-width: none; max-height: calc(100dvh - 60px); margin: auto 0 0; padding: 0 0 10px; box-sizing: border-box; overflow: auto;
+    border: 0; border-radius: 12px 12px 0 0; color: var(--ink); box-shadow: 0 -2px 12px rgba(16,24,40,.2);
+  }
+  #more-menu::backdrop { background: rgba(23,43,61,.45); }
+  #more-menu .head { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between; padding: 6px 10px 6px 16px; background: var(--panel); }
+  #more-menu h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  #more-menu .head button { min-height: 40px; padding: 0 12px; border: 1px solid var(--line); border-radius: 6px; background: #fff; font-size: 12px; }
+  #more-menu h3 { margin: 6px 16px 2px; color: var(--muted); font-size: 11px; font-weight: 600; }
+  #more-items button {
+    display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 0 14px;
+    width: 100%; min-height: 52px; padding: 6px 16px; border: 0; background: none; text-align: left;
+  }
+  #more-items strong { display: block; font-size: 14px; font-weight: 600; }
+  #more-items small { display: block; color: var(--muted); font-size: 12px; line-height: 1.35; }
+  #more-items .state { color: #125987; font-size: 12px; font-weight: 600; }
+  #more-items button.current { background: var(--accent-soft); }
+  #more-items button[aria-disabled="true"] :is(.icon, strong) { opacity: .45; }
+
   @media (min-width: 600px) {
     /* The folded part list is a strip with only its button. */
     #part-controls:not(.expanded) { width: 44px; overflow: hidden; }
@@ -358,6 +379,18 @@
     #spec-panel { width: min(320px, 40vw); }
     #comments-panel { width: min(290px, 40vw); }
   }
+  /* A phone on its side: section and exploded view take the place of the part
+     list, because they would cover the model. shortLayout in the script uses the same sizes. */
+  @media (min-width: 600px) and (max-height: 499px) {
+    #viewer-banners { left: calc(var(--canvas-left) + 12px); transform: none; }
+    .tool-panel {
+      position: fixed; top: var(--topbar); bottom: 0; left: 0; width: var(--panel-width); overflow: auto;
+      border-right: 1px solid var(--line); border-radius: 0 !important; box-shadow: none !important;
+    }
+    .tool-panel :is(button, .sec-axes button) { min-height: 36px; }
+    .tool-panel input[type=range] { height: 32px; }
+    body:has(#explode-controls.open) #section-controls { display: none; }
+  }
   /* Phones: the same parts, but the panels are sheets above the tools, one at a
      time. phoneLayout in the script uses the same width. */
   @media (max-width: 599px) {
@@ -367,6 +400,10 @@
     #modes .group { gap: 0; }
     #modes .group + .group { padding-left: 6px; }
     #modes button { height: 44px; padding: 0 11px; border-radius: 0; }
+    /* With two models only the 3D views have room. "More" has the other views. */
+    body.two-models #modes { width: 100%; }
+    body.two-models #modes .group:first-child { flex: 1; justify-content: space-between; }
+    body.two-models #modes .group + .group { display: none; }
     #modes button.active { background: none; box-shadow: inset 0 -3px var(--accent); }
     #modes button.disabled { display: none; }
     #label-left, body.split-open #label-left { left: 8px; top: calc(var(--canvas-top) + 8px); max-width: calc(100% - 16px); }
@@ -377,7 +414,9 @@
     #viewer-tools {
       gap: 0; padding: 3px 4px 11px;
     }
-    #viewer-tools button { flex: 1 1 0; min-width: 0; height: 45px; padding: 0; font-size: 10px; }
+    #viewer-tools button { flex: 1 1 0; min-width: 0; height: 45px; padding: 0; font-size: 11px; }
+    #viewer-tools :is(#pan-btn, #pause-btn, #export-gif-btn) { display: none; }
+    #more-btn { display: flex !important; }
 
     #part-controls, #overlay-controls, #spec-panel, #comments-panel, .tool-panel {
       position: fixed; top: auto; left: 0; right: 0; bottom: var(--tools-height);
@@ -404,7 +443,12 @@
     #part-controls:not(.expanded) #part-sheet-toggle .icon { transform: rotate(90deg); }
     #part-controls:not(.expanded) :is(.rows, .foot, .handoff) { display: none !important; }
     #part-controls .part-row { min-height: 48px; }
-    #part-controls .row-actions button { width: 42px; min-height: 42px; }
+    #part-controls .row-actions button { width: 46px; min-height: 44px; font-size: 10px; line-height: 12px; }
+    /* A finger can't hover, so the icons say what they do. */
+    #part-controls [data-action="hide"]::after { content: 'Hide'; }
+    #part-controls .part-row.hidden [data-action="hide"]::after { content: 'Show'; }
+    #part-controls [data-action="isolate"]::after { content: 'Only'; }
+    #part-controls [data-action="draw"]::after { content: 'Drawing'; }
     #part-controls button.name { min-height: 26px; }
 
     #overlay-controls { padding: 8px 14px; gap: 0 12px; }
@@ -429,9 +473,16 @@
     /* The composer needs the space of the list. */
     #comments-panel:has(#comment-composer.open) :is(.head, #comment-tools, #comments-list, #submit-review-btn) { display: none !important; }
 
+    #drawing-dialog { width: 100vw; height: 100dvh; max-height: none; border-radius: 0; }
+    #drawing-dialog #close-drawing-btn { order: 1; }
+    #drawing-dialog #drawing-part { order: 2; flex: 1 0 100%; font-size: 16px; }
+    #drawing-dialog .links { order: 3; gap: 6px; }
+    #drawing-dialog .links a { line-height: 34px; }
+
     #agent-view, #parts-view { padding: 12px; }
     :is(#agent-view, #parts-view) .panel { padding: 14px; }
   }
+  @media (max-width: 339px) { #viewer-tools button { font-size: 10px; } #modes button { padding: 0 8px; } }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
@@ -448,6 +499,10 @@
   <symbol id="icon-show" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
   <symbol id="icon-hide" viewBox="0 0 24 24"><path d="M4 4l16 16M9.5 5.9A9.6 9.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16 16 0 0 1-3 3.7M6.2 7.7A16 16 0 0 0 2.5 12S6 18.5 12 18.5a9.5 9.5 0 0 0 4-.9"/></symbol>
   <symbol id="icon-isolate" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v3.5M12 17.5V21M3 12h3.5M17.5 12H21"/></symbol>
+  <symbol id="icon-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.4"/></symbol>
+  <symbol id="icon-parts" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></symbol>
+  <symbol id="icon-check" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 12.5l3 3 5-6.5"/></symbol>
+  <symbol id="icon-images" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3.5 16.5l5-5 4.5 4.5 2.5-2.5 5 4"/><path d="M15.5 9h.01" stroke-width="2.6"/></symbol>
   <symbol id="icon-fold" viewBox="0 0 24 24"><path d="M14.5 6l-6 6 6 6"/></symbol>
 </svg>
 <canvas id="canvas"></canvas>
@@ -594,7 +649,12 @@
   <button id="drawing-btn" aria-haspopup="dialog" title="Make a technical drawing of a part, with a PDF that prints in true size" hidden><svg class="icon" aria-hidden="true"><use href="#icon-drawing"/></svg>Drawing</button>
   <button id="export-gif-btn" aria-label="Export GIF" title="Save this view as an animated GIF"><svg class="icon" aria-hidden="true"><use href="#icon-gif"/></svg>GIF</button>
   <button id="comment-toggle-btn" aria-expanded="false" aria-controls="comments-panel" title="Open comments, then choose + New comment (or press C)"><svg class="icon" aria-hidden="true"><use href="#icon-comment"/></svg><span id="comment-count"></span>Comments</button>
+  <button id="more-btn" aria-haspopup="dialog" title="Other tools and views"><svg class="icon" aria-hidden="true"><use href="#icon-more"/></svg>More</button>
 </div>
+<dialog id="more-menu" aria-labelledby="more-heading">
+  <div class="head"><h2 id="more-heading">More</h2><button id="close-more-btn" type="button">Close</button></div>
+  <div id="more-items"></div>
+</dialog>
 <dialog id="drawing-dialog" aria-labelledby="drawing-heading">
   <div class="head">
     <h2 id="drawing-heading">Technical drawing</h2>
@@ -755,6 +815,7 @@ const hasB = MODEL_B_URL.length > 0;
 // Same width as the phone styles. Not matchMedia: while a window changes its
 // size, WebKit still gives the old answer, and Chromium can leave out the event.
 const phoneLayout = { get matches() { return window.innerWidth < 600; } };
+const shortLayout = { get matches() { return !phoneLayout.matches && window.innerHeight < 500; } };
 const touchInput = window.matchMedia('(pointer: coarse)');
 const liveProject = parent !== window && new URLSearchParams(location.search).get('live') === '1';
 const hasAgentImgs = PREVIEW_PNG_URL.length > 0 || DIFF_SIDE_PNG_URL.length > 0 || DIFF_OVERLAY_PNG_URL.length > 0 || DIFF_VOLUME_PNG_URL.length > 0;
@@ -1114,6 +1175,87 @@ function setupModeButtons() {
   });
 }
 setupModeButtons();
+
+// The items of "More" on a phone. Each one presses a button of the bars that
+// the phone styles leave out, so it does and refuses the same as that button.
+const MORE_ITEMS = [
+  ['Tools', [
+    ['pan-btn', 'pan', 'Pan', 'Drag with one finger to move the model instead of turning it'],
+    ['pause-btn', 'rotate', 'Rotate', 'Turn the model slowly'],
+    ['export-gif-btn', 'gif', 'Save GIF', 'Save this view as an animated picture'],
+  ]],
+  ['Other views', [
+    ['btn-parts', 'parts', 'Parts', 'All parts, and what changed since the previous version'],
+    ['btn-spec', 'check', null, 'Measured sizes compared with the design'],
+    ['btn-agent', 'images', 'Agent view', 'The pictures and notes that the agent sees'],
+  ]],
+];
+
+function openMoreMenu() {
+  const menu = document.getElementById('more-menu');
+  const items = document.getElementById('more-items');
+  items.replaceChildren();
+  for (const [title, entries] of MORE_ITEMS) {
+    const usable = entries.map(entry => [document.getElementById(entry[0]), ...entry])
+      .filter(([button]) => !button.hidden && button.style.display !== 'none');
+    if (!usable.length) continue;
+    const heading = document.createElement('h3');
+    heading.textContent = title;
+    items.appendChild(heading);
+    for (const [button, id, icon, label, note] of usable) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.dataset.for = id;
+      setIcon(item, icon);
+      const text = document.createElement('span');
+      const name = document.createElement('strong');
+      name.textContent = label || button.textContent;
+      const small = document.createElement('small');
+      small.textContent = button.dataset.disabledReason || note;
+      text.append(name, small);
+      item.appendChild(text);
+      const disabled = isModeButtonDisabled(button);
+      if (disabled) item.setAttribute('aria-disabled', 'true');
+      if (button.dataset.mode) {
+        if (button.dataset.mode === currentMode) {
+          item.classList.add('current');
+          item.setAttribute('aria-current', 'true');
+        }
+      } else if (button.hasAttribute('aria-pressed')) {
+        const state = document.createElement('span');
+        state.className = 'state';
+        state.textContent = button.getAttribute('aria-pressed') === 'true' ? 'On' : 'Off';
+        item.appendChild(state);
+      }
+      item.addEventListener('click', () => {
+        if (disabled) return;
+        menu.close();
+        if (button.dataset.mode !== currentMode) button.click();
+      });
+      items.appendChild(item);
+    }
+  }
+  menu.showModal();
+}
+
+function setupMoreMenu() {
+  const menu = document.getElementById('more-menu');
+  document.body.classList.toggle('two-models', hasB);
+  document.getElementById('more-btn').addEventListener('click', openMoreMenu);
+  document.getElementById('close-more-btn').addEventListener('click', () => menu.close());
+  menu.addEventListener('click', event => { if (event.target === menu) menu.close(); });
+  // The keys of the viewer don't work behind the menu, and a wider window has no "More".
+  window.addEventListener('keydown', event => { if (menu.open) event.stopImmediatePropagation(); }, true);
+  window.addEventListener('resize', () => { if (menu.open && !phoneLayout.matches) menu.close(); });
+}
+setupMoreMenu();
+
+// "More" is marked while one of its views or Pan is on, so that the person finds the way back.
+function syncMoreButton() {
+  document.getElementById('more-btn').classList.toggle('active',
+    ['parts', 'spec', 'agent-view'].includes(currentMode)
+    || document.getElementById('pan-btn').getAttribute('aria-pressed') === 'true');
+}
 
 function setIcon(button, name) {
   let icon = button.querySelector('.icon use');
@@ -3818,7 +3960,8 @@ function canvasArea() {
       if (rect(id).height > 0) bottom = Math.min(bottom, Math.floor(rect(id).top));
     }
   } else {
-    left = Math.round(rect('part-controls').right);
+    const columns = shortLayout.matches ? ['part-controls', 'section-controls', 'explode-controls'] : ['part-controls'];
+    left = Math.max(...columns.map(id => Math.round(rect(id).right)));
     for (const id of ['spec-panel', 'comments-panel']) {
       if (rect(id).width > 0) right = Math.min(right, Math.floor(rect(id).left));
     }
@@ -4422,6 +4565,7 @@ function setMode(mode) {
     cancelCommentPlacement();
     for (const pin of document.querySelectorAll('.comment-pin')) pin.style.display = 'none';
   }
+  syncMoreButton();
   document.body.classList.toggle('spec-open', mode === 'spec');
   document.body.classList.toggle('split-open', mode === 'side-by-side');
   const modesEl = document.getElementById('modes');
@@ -5252,6 +5396,7 @@ function setPanMode(enabled) {
   controls.touches.ONE = enabled ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
   canvas.classList.toggle('pan-mode', enabled);
   document.getElementById('pan-btn').setAttribute('aria-pressed', String(enabled));
+  syncMoreButton();
   document.getElementById('info').textContent = touchInput.matches
     ? (enabled ? 'drag to pan · two fingers to zoom' : 'drag to orbit · two fingers to zoom and pan')
     : enabled
