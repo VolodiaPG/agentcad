@@ -5,6 +5,7 @@
 //     fits      which bodies sit in the holes of other parts
 //     figure    one view with its dimensions around it
 //     sheet     the pages
+//     explode   where the parts go in an exploded view
 //     page      what a page consists of, and svg, pdf and picture write it
 namespace drawing
 
@@ -33,4 +34,35 @@ pub fn of(shape: i64, features: drawing.features.Features, title: drawing.sheet.
     let sheet = drawing.sheet.best(title, views, features)?
     let printed = drawing.sheet.printed(title, sheet, views, features)
     .Ok(Drawing { sheet, printed })
+}
+
+/// The parts of a model, pulled apart.
+pub struct Exploded {
+    page: drawing.page.Page,
+    axis: u64,
+    /// How far each part moved up the axis.
+    by: Vec<f64>,
+    /// Whether the picture shows each part.
+    visible: Vec<bool>,
+}
+
+/// `rows` names the `shapes`, `boxes` are the spaces that they take, and `wanted` is the axis if somebody chose one.
+pub fn exploded(shapes: [i64], boxes: [[[f64; 2]; 3]], rows: [drawing.sheet.Row], wanted: Option<u64>, title: drawing.sheet.Title) -> Result<Exploded, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let layout = drawing.explode.layout(boxes, drawing.explode.pairs_of(shapes, boxes)?, wanted)
+    let offsets: Vec<json.Json> = [json.arr([if a == layout.axis { by } else { 0.0 } for a in 0..3u64]) for by in layout.by]
+    let moved = render.ask("explode_moved", [("shapes", json.arr(shapes)), ("offsets", .Arr(offsets))])?
+    let whole: [[f64; 2]; 3] = [[std.f64.INFINITY, -std.f64.INFINITY]; 3]
+    let size: f64 = 0.0
+    for box in boxes { for a in 0..3u64 { whole[a] = [whole[a][0].min(box[a][0]), whole[a][1].max(box[a][1])] } }
+    for side in whole { size = size.max(side[1] - side[0]) }
+    let view = drawing.flat.look(render.handle(moved, "shape")?, drawing.sheet.PICTURE_TOWARD, drawing.sheet.PICTURE_RIGHT, size)?
+    if view.is_empty() { return .Err("This model has no edges to draw.") }
+    let answer = render.ask("explode_seen", [
+        ("shapes", moved.at("shapes").to_owned()),
+        ("toward", json.arr(drawing.sheet.PICTURE_TOWARD)),
+        ("right", json.arr(drawing.sheet.PICTURE_RIGHT)),
+        ("deflection", .Float(size / 1000.0)),
+    ])?
+    let seen: Vec<Option<[f64; 2]>> = [if one.is_null() { Option<[f64; 2]>.None } else { .Some([one.items()[0].num() ?? 0.0, one.items()[1].num() ?? 0.0]) } for one in answer.at("points").items()]
+    .Ok(Exploded { page: drawing.sheet.exploded(title, view, seen, rows, whole), axis: layout.axis, by: layout.by, visible: [one.is_some() for one in seen] })
 }

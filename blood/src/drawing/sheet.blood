@@ -96,24 +96,24 @@ pub fn cut_facts(title: Title, page_width: f64) -> Vec<str> {
     out
 }
 
-/// A page with its frame and title block.
-priv fn page(paper: [f64; 2], title: Title, features: drawing.features.Features, scale: str, shows: str) -> drawing.page.Page {
+/// A page with its frame and title block. `box` is the space that the part takes. Without a scale, nothing on the page can be measured.
+priv fn page(paper: [f64; 2], title: Title, box: [[f64; 2]; 3], scale: Option<str>, shows: str) -> drawing.page.Page {
     let out = drawing.page.Page { width: paper[0], height: paper[1], marks: [], shared: .None }
     let (left, bottom, right, top) = (MARGIN, MARGIN, paper[0] - MARGIN, paper[1] - MARGIN)
     let line = MARGIN + TITLE_HEIGHT
     out.marks.push(.Line { points: [[left, bottom], [right, bottom], [right, top], [left, top], [left, bottom]], pen: .Frame })
     out.marks.push(.Line { points: [[left, line], [right, line]], pen: .Frame })
-    let b = features.box
-    let size = text.join([drawing.page.number(b[i][1] - b[i][0], 2) for i in 0..3], " \u{d7} ")
-    let fields: [(str, str, f64); 3] = [
-        ("SIZE X \u{d7} Y \u{d7} Z, IN MM", size, 46.0),
-        ("SCALE", text.copy(scale), 17.0),
+    let size = text.join([drawing.page.number(box[i][1] - box[i][0], 2) for i in 0..3], " \u{d7} ")
+    let fields: Vec<(str, str, f64)> = [("SIZE X \u{d7} Y \u{d7} Z, IN MM", size, 46.0)]
+    let x = right
+    if scale is .Some(shown) {
+        fields.push(("SCALE", text.copy(shown), 17.0))
         // Whoever prints the page can measure this to see that the printer kept the scale.
-        ("PRINT AT 100 %", "frame is ${drawing.page.number(right - left, 0)} mm wide", 36.0),
-    ]
-    let x = right - 20.0
-    symbol(mut out, [x + 3.0, bottom + TITLE_HEIGHT / 2.0])
-    out.marks.push(.Line { points: [[x, bottom], [x, line]], pen: .Thin })
+        fields.push(("PRINT AT 100 %", "frame is ${drawing.page.number(right - left, 0)} mm wide", 36.0))
+        x -= 20.0
+        symbol(mut out, [x + 3.0, bottom + TITLE_HEIGHT / 2.0])
+        out.marks.push(.Line { points: [[x, bottom], [x, line]], pen: .Thin })
+    } else { fields.push(("SCALE", "not to scale", 24.0)) }
     for (caption, value, width) in fields {
         x -= width
         out.marks.push(.Line { points: [[x, bottom], [x, line]], pen: .Thin })
@@ -176,7 +176,7 @@ priv fn arranged(title: Title, views: Views, features: drawing.features.Features
     let top_at = [front_at[0], front_at[1] - below - gap_y - top.around[3] - y]
     let shows = "All views, first-angle projection. Positions are measured from the lines at 0."
     if features.tilted_planes + features.tilted_cylinders + features.other_faces > 0 { shows.push(" Some tilted or curved faces have no dimensions.") }
-    let page = page(paper, title, features, scale.1, shows)
+    let page = page(paper, title, features.box, .Some(scale.1.clone()), shows)
     place(mut page, front.marks, front_at)
     place(mut page, top.marks, top_at)
     place(mut page, left.marks, left_at)
@@ -252,7 +252,7 @@ priv fn enlarged(mut out: Printed, title: Title, view: drawing.flat.View, side: 
         let area = area(paper, title)
         let (wide, tall) = (figure.around[0] + figure.width + figure.around[2], figure.around[1] + figure.height + figure.around[3])
         if wide > area[2] || tall > area[3] { continue }
-        let page = page(paper, title, features, "1:1", "View from the ${side.name}, in true size")
+        let page = page(paper, title, features.box, .Some("1:1"), "View from the ${side.name}, in true size")
         place(mut page, figure.marks, [area[0] + (area[2] - wide) / 2.0 + figure.around[0], area[1] + (area[3] - tall) / 2.0 + figure.around[1]])
         out.document.pages.push(page)
         out.pages.push(row(out.document.pages.len(), side.name, "1:1"))
@@ -288,7 +288,7 @@ priv fn enlarged(mut out: Printed, title: Title, view: drawing.flat.View, side: 
             let piece = "${letter(i)}${j + 1}"
             let all = columns * rows
             let shows = if all == 1 { "View from the ${side.name}, in true size" } else { "View from the ${side.name}, true size, piece $piece of $all. Cut a piece at the line with the diamonds, and lay it on the next so that they meet." }
-            let page = page(paper, title, features, "1:1", shows)
+            let page = page(paper, title, features.box, .Some("1:1"), shows)
             page.shared = .Some(drawing.page.Shared {
                 index,
                 at: [area[0] - start[0] - i.to_f64() * step_x, area[1] + area[3] - start[1] + j.to_f64() * step_y],
@@ -336,4 +336,97 @@ pub fn printed(title: Title, sheet: Sheet, views: Views, features: drawing.featu
         out.document.pages[i].marks.push(.Text { at, size: 2.4, shown: "page ${i + 1} of $count", anchor: .End, turned: false })
     }
     .Some(out)
+}
+
+/// One line of the parts list.
+pub struct Row {
+    name: str,
+    /// Empty if nobody stated it.
+    material: str,
+}
+
+/// More parts than this have no room on one page.
+pub const MOST_ROWS: u64 = 60
+
+priv const LIST_WIDTH: f64 = 66.0
+priv const ROW_HEIGHT: f64 = 5.4
+/// The room at each side of the picture for the numbers of the parts.
+priv const NUMBERS_WIDTH: f64 = 13.0
+priv const NUMBER_RADIUS: f64 = 3.2
+
+/// The rows of the parts list below its heading, as many columns as it needs. The answer is where the list starts.
+priv fn parts_list(mut page: drawing.page.Page, area: [f64; 4], rows: [Row]) -> f64 {
+    let most = (area[3] / ROW_HEIGHT).floor().to_u64() - 1
+    let columns = (rows.len() + most - 1) / most
+    let (left, top) = (area[0] + area[2] - columns.to_f64() * LIST_WIDTH, area[1] + area[3])
+    let materials = seq.any(rows, { row => !row.material.is_empty() })
+    for c in 0..columns {
+        let x = left + c.to_f64() * LIST_WIDTH
+        let own = rows[c * most..std.num.min((c + 1) * most, rows.len())]
+        let bottom = top - (own.len() + 1).to_f64() * ROW_HEIGHT
+        let name_width = if materials { 34.0 } else { LIST_WIDTH - 9.0 }
+        page.marks.push(text_mark([x + 1.8, top - 3.7], 2.0, "NO."))
+        page.marks.push(text_mark([x + 10.5, top - 3.7], 2.0, "PART"))
+        if materials { page.marks.push(text_mark([x + 10.5 + name_width, top - 3.7], 2.0, "MATERIAL")) }
+        for i in 0..own.len() {
+            let y = top - (i + 1).to_f64() * ROW_HEIGHT
+            page.marks.push(.Line { points: [[x, y], [x + LIST_WIDTH, y]], pen: .Thin })
+            page.marks.push(.Text { at: [x + 4.5, y - 3.7], size: 2.8, shown: "${c * most + i + 1}", anchor: .Middle, turned: false })
+            page.marks.push(text_mark([x + 10.5, y - 3.7], 2.8, drawing.page.fitted(own[i].name, 2.8, name_width - 3.0)))
+            if materials { page.marks.push(text_mark([x + 10.5 + name_width, y - 3.7], 2.8, drawing.page.fitted(own[i].material, 2.8, LIST_WIDTH - name_width - 12.0))) }
+        }
+        page.marks.push(.Line { points: [[x, bottom], [x + LIST_WIDTH, bottom]], pen: .Thin })
+        for at in [x, x + 9.0] { page.marks.push(.Line { points: [[at, bottom], [at, top]], pen: .Thin }) }
+        if materials { page.marks.push(.Line { points: [[x + 9.0 + name_width, bottom], [x + 9.0 + name_width, top]], pen: .Thin }) }
+    }
+    left
+}
+
+/// The numbers at one side of the picture, each with an arrow to its part. `targets` has the places of the parts on the page.
+priv fn numbers(mut page: drawing.page.Page, x: f64, range: [f64; 2], move targets: Vec<(u64, [f64; 2])>) {
+    if targets.is_empty() { return }
+    targets.sort_by { a, b => seq.order(a.1[1], b.1[1]) }
+    let gap = (NUMBER_RADIUS * 2.0 + 1.2).min((range[1] - range[0]) / targets.len().to_f64())
+    let radius = NUMBER_RADIUS.min(gap * 0.45)
+    let at = drawing.figure.spread([one.1[1] for one in targets], [gap for _ in 1..targets.len()])
+    let count = targets.len()
+    for i in 0..count { at[i] = at[i].max(range[0] + radius + i.to_f64() * gap) }
+    for i in 0..count { at[i] = at[i].min(range[1] - radius - (count - 1 - i).to_f64() * gap) }
+    for i in 0..count {
+        let (part, target) = targets[i]
+        let (dx, dy) = (target[0] - x, target[1] - at[i])
+        let size = dx.hypot(dy).max(1.0e-9)
+        let along = [dx / size, dy / size]
+        page.marks.push(.Arc { center: [x, at[i]], radius, from: 0.0, to: 2.0 * std.f64.PI, pen: .Thin })
+        page.marks.push(.Text { at: [x, at[i] - radius * 0.33], size: radius * 0.94, shown: "${part + 1}", anchor: .Middle, turned: false })
+        page.marks.push(.Line { points: [[x + along[0] * radius, at[i] + along[1] * radius], [target[0] - along[0], target[1] - along[1]]], pen: .Thin })
+        page.marks.push(.Arrow { tip: target, along })
+    }
+}
+
+/// The picture of the parts at their places in the exploded view, with a number for each and a list of them. `seen` has a visible
+/// point of each part, in the same order as `rows`.
+pub fn exploded(title: Title, view: drawing.flat.View, seen: [Option<[f64; 2]>], rows: [Row], box: [[f64; 2]; 3]) -> drawing.page.Page {
+    let bounds = view.bounds()
+    let (wide, tall) = (bounds[2] - bounds[0], bounds[3] - bounds[1])
+    let best: Option<(f64, drawing.page.Page)> = .None
+    for paper in PAPERS {
+        let page = page(paper, title, box, .None, "Exploded view: the parts are pulled apart to show each of them.")
+        let area = area(paper, title)
+        let right = parts_list(mut page, area, rows)
+        let (left, bottom) = (area[0] + NUMBERS_WIDTH, area[1] + 5.0)
+        let (room_wide, room_tall) = (right - NUMBERS_WIDTH - left, area[3] - 10.0)
+        let scale = (room_wide / wide.max(1.0e-9)).min(room_tall / tall.max(1.0e-9))
+        if best is .Some(found) && found.0 >= scale { continue }
+        let at = [left + (room_wide - wide * scale) / 2.0 - bounds[0] * scale, bottom + (room_tall - tall * scale) / 2.0 - bounds[1] * scale]
+        view.draw(mut page.marks, scale, at, false)
+        let targets: Vec<(u64, [f64; 2])> = [(i, drawing.flat.moved(one, scale, at)) for i in 0..seen.len() if seen[i] is .Some(one)]
+        targets.sort_by { a, b => seq.order(a.1[0], b.1[0]) }
+        let half = targets.len() / 2
+        let range = [area[1] + 2.0, area[1] + area[3] - 2.0]
+        numbers(mut page, area[0] + NUMBERS_WIDTH / 2.0, range, [one for one in targets[..half]])
+        numbers(mut page, right - NUMBERS_WIDTH / 2.0, range, [one for one in targets[half..]])
+        best = .Some((scale, page))
+    }
+    seq.sure(best).1
 }

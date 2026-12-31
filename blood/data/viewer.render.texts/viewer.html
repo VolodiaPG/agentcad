@@ -30,11 +30,11 @@
   #canvas.pan-mode:active { cursor: grabbing; }
 
   /* Buttons inside panels */
-  :where(#part-controls, #spec-panel, #comments-panel, #section-controls, #drawing-dialog, #agent-handoff-banner) :is(button, select, .links a) {
+  :where(#part-controls, #spec-panel, #comments-panel, .tool-panel, #drawing-dialog, #agent-handoff-banner) :is(button, select, .links a) {
     min-height: 30px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px;
     background: #fff; color: inherit; font-size: 12px; white-space: nowrap; cursor: pointer;
   }
-  :where(#part-controls, #spec-panel, #comments-panel, #section-controls, #drawing-dialog, #agent-handoff-banner) :is(button, .links a):hover { background: var(--hover); }
+  :where(#part-controls, #spec-panel, #comments-panel, .tool-panel, #drawing-dialog, #agent-handoff-banner) :is(button, .links a):hover { background: var(--hover); }
   :is(#comments-panel button.primary, #drawing-dialog .links a.primary) { background: var(--accent) !important; border-color: var(--accent) !important; color: #fff !important; }
   :is(#comments-panel button.primary, #drawing-dialog .links a.primary):hover { background: #155c93 !important; }
 
@@ -114,7 +114,7 @@
     width: max-content; max-width: calc(var(--canvas-width) - 16px); text-align: center; font-size: 12px; user-select: none; pointer-events: none;
   }
   #info { color: var(--muted); }
-  #info.seen, body.placing-comment #info, body:has(:is(#section-controls.open, #agent-handoff-banner.visible, #offline-snapshot-banner.visible)) #info { visibility: hidden; }
+  #info.seen, body.placing-comment #info, body:has(:is(.tool-panel.open, #agent-handoff-banner.visible, #offline-snapshot-banner.visible)) #info { visibility: hidden; }
   #export-progress { z-index: 37; padding: 6px 12px; box-sizing: border-box; border-radius: 6px; background: #1f2933; color: #fff; }
 
   /* Notes, section and placement: a stack above the tools */
@@ -132,16 +132,16 @@
   #offline-snapshot-banner { display: none; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; border: 1px solid #e3c36b; background: #fffaeb; color: #5c4308; }
   #offline-snapshot-banner.visible { display: flex; }
   #offline-snapshot-banner a { padding: 5px 10px; border-radius: 6px; background: var(--accent); color: #fff; text-decoration: none; font-weight: 600; white-space: nowrap; }
-  #section-controls { display: none; flex-direction: column; gap: 8px; width: 320px; padding: 10px 12px; background: var(--panel); user-select: none; }
-  #section-controls.open { display: flex; }
-  #section-controls .sec-head, #section-controls .sec-row { display: flex; align-items: center; gap: 8px; }
-  #section-controls .sec-head strong { font-size: 13px; }
-  #section-controls #section-kept-label { margin-right: auto; color: var(--muted); white-space: nowrap; }
-  #section-controls .sec-axes { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-  #section-controls .sec-axes button { min-height: 28px; border: 0; border-radius: 0; padding: 0 14px; }
-  #section-controls :is(.sec-axes button.active, #section-flip-btn[aria-pressed="true"]) { background: #fdf0e1; color: var(--cut); font-weight: 600; }
-  #section-controls input[type=range] { flex: 1 1 auto; min-width: 0; accent-color: #d97706; }
-  #section-controls #section-offset-value { min-width: 64px; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .tool-panel { display: none; flex-direction: column; gap: 8px; width: 320px; padding: 10px 12px; background: var(--panel); user-select: none; }
+  .tool-panel.open { display: flex; }
+  .tool-panel .sec-head, .tool-panel .sec-row { display: flex; align-items: center; gap: 8px; }
+  .tool-panel .sec-head strong { font-size: 13px; }
+  .tool-panel .sec-note { margin-right: auto; color: var(--muted); white-space: nowrap; }
+  .tool-panel .sec-axes { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .tool-panel .sec-axes button { min-height: 28px; border: 0; border-radius: 0; padding: 0 14px; }
+  .tool-panel :is(.sec-axes button.active, #section-flip-btn[aria-pressed="true"]) { background: #fdf0e1; color: var(--cut); font-weight: 600; }
+  .tool-panel input[type=range] { flex: 1 1 auto; min-width: 0; accent-color: #d97706; }
+  .tool-panel .sec-value { min-width: 64px; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
   #comment-placement-hud {
     display: none; align-items: center; flex-wrap: wrap; justify-content: center; gap: 8px 10px; padding: 8px 12px; background: #172b3d; color: #fff;
   }
@@ -379,7 +379,7 @@
     }
     #viewer-tools button { flex: 1 1 0; min-width: 0; height: 45px; padding: 0; font-size: 10px; }
 
-    #part-controls, #overlay-controls, #spec-panel, #comments-panel, #section-controls {
+    #part-controls, #overlay-controls, #spec-panel, #comments-panel, .tool-panel {
       position: fixed; top: auto; left: 0; right: 0; bottom: var(--tools-height);
       width: auto; max-width: none; box-sizing: border-box; background: var(--panel);
       border: 0; border-top: 1px solid var(--line); border-radius: 12px 12px 0 0;
@@ -387,11 +387,12 @@
     }
     /* #viewer-banners is transformed, so its fixed child would stay inside it. */
     #viewer-banners { left: 12px; transform: none; }
-    body:has(#section-controls.open) :is(#part-controls, #overlay-controls, #spec-panel),
-    body:has(#comments-panel.open) :is(#part-controls, #overlay-controls, #spec-panel, #section-controls),
+    body:has(.tool-panel.open) :is(#part-controls, #overlay-controls, #spec-panel),
+    body:has(#comments-panel.open) :is(#part-controls, #overlay-controls, #spec-panel, .tool-panel),
+    body:has(#explode-controls.open) #section-controls,
     body.spec-open #part-controls, #part-controls.readonly { display: none !important; }
     /* Fingers need larger targets than a mouse. */
-    :where(#part-controls, #spec-panel, #comments-panel, #section-controls, #drawing-dialog, #comment-placement-hud) :is(button, select, .links a) { min-height: 36px; }
+    :where(#part-controls, #spec-panel, #comments-panel, .tool-panel, #drawing-dialog, #comment-placement-hud) :is(button, select, .links a) { min-height: 36px; }
 
     #part-controls { max-height: 45vh; }
     #part-controls .head { padding: 6px 10px 6px 14px; }
@@ -408,9 +409,9 @@
 
     #overlay-controls { padding: 8px 14px; gap: 0 12px; }
     #overlay-controls .row { min-height: 36px; }
-    #section-controls { padding: 12px 14px; }
-    #section-controls .sec-axes button { min-height: 36px; padding: 0 18px; }
-    #section-controls input[type=range] { height: 32px; }
+    .tool-panel { padding: 12px 14px; }
+    .tool-panel .sec-axes button { min-height: 36px; padding: 0 18px; }
+    .tool-panel input[type=range] { height: 32px; }
     #spec-panel { height: 50vh; overflow: hidden; }
     #spec-panel .head { padding: 10px 14px; }
     #spec-panel .verdict { margin-bottom: 8px; }
@@ -439,6 +440,7 @@
   <symbol id="icon-pan" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/></symbol>
   <symbol id="icon-fit" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
   <symbol id="icon-section" viewBox="0 0 24 24"><path d="M12 2v20M9 5H5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h4"/><path d="M15 5h4a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-4" stroke-dasharray="2.5 3"/></symbol>
+  <symbol id="icon-explode" viewBox="0 0 24 24"><path d="M12 2.5l6 3-6 3-6-3zM6 12l6 3 6-3M6 18l6 3 6-3"/><path d="M12 8.5V15M12 17v4" stroke-dasharray="1.5 2"/></symbol>
   <symbol id="icon-rotate" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9L20 8.5"/><path d="M20 3.5v5h-5"/></symbol>
   <symbol id="icon-drawing" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M8.5 13h7M8.5 11v4M15.5 11v4"/></symbol>
   <symbol id="icon-gif" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5v5l4.5-2.5z"/></symbol>
@@ -588,6 +590,7 @@
   <button id="fit-view-btn" title="Center and fit the visible model"><svg class="icon" aria-hidden="true"><use href="#icon-fit"/></svg>Fit view</button>
   <button id="pause-btn" aria-pressed="true" title="Start or stop the slow rotation"><svg class="icon" aria-hidden="true"><use href="#icon-rotate"/></svg>Rotate</button>
   <button id="section-btn" aria-pressed="false" aria-expanded="false" aria-controls="section-controls" title="Cut the model open along X, Y or Z"><svg class="icon" aria-hidden="true"><use href="#icon-section"/></svg>Section</button>
+  <button id="explode-btn" aria-pressed="false" aria-expanded="false" aria-controls="explode-controls" title="Pull the parts apart to see each of them" hidden><svg class="icon" aria-hidden="true"><use href="#icon-explode"/></svg>Explode</button>
   <button id="drawing-btn" aria-haspopup="dialog" title="Make a technical drawing of a part, with a PDF that prints in true size" hidden><svg class="icon" aria-hidden="true"><use href="#icon-drawing"/></svg>Drawing</button>
   <button id="export-gif-btn" aria-label="Export GIF" title="Save this view as an animated GIF"><svg class="icon" aria-hidden="true"><use href="#icon-gif"/></svg>GIF</button>
   <button id="comment-toggle-btn" aria-expanded="false" aria-controls="comments-panel" title="Open comments, then choose + New comment (or press C)"><svg class="icon" aria-hidden="true"><use href="#icon-comment"/></svg><span id="comment-count"></span>Comments</button>
@@ -621,10 +624,10 @@
     <span id="offline-snapshot-text">Read-only file preview. Open the live viewer to leave persistent comments.</span>
     <a id="offline-live-link" target="_blank" rel="noopener" style="display:none;">Open live viewer ↗</a>
   </div>
-  <div id="section-controls" role="region" aria-label="Section cutaway controls">
+  <div id="section-controls" class="tool-panel" role="region" aria-label="Section cutaway controls">
     <div class="sec-head">
       <strong>Section</strong>
-      <span id="section-kept-label"></span>
+      <span id="section-kept-label" class="sec-note"></span>
       <button id="section-reset-btn" type="button" title="Reset section plane to center">Reset</button>
       <button id="section-close-btn" type="button" title="Turn off section cutaway" aria-label="Turn off section cutaway">Close</button>
     </div>
@@ -638,7 +641,26 @@
     </div>
     <div class="sec-row">
       <input type="range" id="section-offset" min="-50" max="50" step="0.1" value="0" aria-label="Section plane offset in mm">
-      <span id="section-offset-value">0.0 mm</span>
+      <span id="section-offset-value" class="sec-value">0.0 mm</span>
+    </div>
+  </div>
+  <div id="explode-controls" class="tool-panel" role="region" aria-label="Exploded view controls">
+    <div class="sec-head">
+      <strong>Exploded view</strong>
+      <span id="explode-axis-label" class="sec-note"></span>
+      <button id="explode-close-btn" type="button" title="Put the parts together" aria-label="Turn off exploded view">Close</button>
+    </div>
+    <div class="sec-row">
+      <div class="sec-axes" role="group" aria-label="Exploded view axis">
+        <button type="button" data-explode-axis="auto" title="Choose the axis along which the parts come apart best">Auto</button>
+        <button type="button" data-explode-axis="x">X</button>
+        <button type="button" data-explode-axis="y">Y</button>
+        <button type="button" data-explode-axis="z">Z</button>
+      </div>
+    </div>
+    <div class="sec-row">
+      <input type="range" id="explode-amount" min="0" max="100" step="1" value="100" aria-label="How far the parts are apart, in percent">
+      <span id="explode-amount-value" class="sec-value"></span>
     </div>
   </div>
   <div id="comment-placement-hud">
@@ -773,6 +795,8 @@ const sectionState = {
   flip: false,
   offsetInitialized: false,
 };
+// Exploded view: `amount` is the share of the full distance, from 0 to 100.
+const explodeState = { enabled: false, axis: 'auto', amount: 100 };
 window.agentcadViewer = {
   debugState: viewerDebugState,
   captureState: captureLiveState,
@@ -812,6 +836,7 @@ function captureLiveState() {
       offset_mm: sectionState.offset_mm,
       flip: sectionState.flip,
     },
+    explode: { ...explodeState },
   };
 }
 function restoreLiveState(state, { handoff = false } = {}) {
@@ -845,6 +870,7 @@ function restoreLiveState(state, { handoff = false } = {}) {
   if (state.commentsOpen && !['parts', 'agent-view'].includes(currentMode)) setCommentPanel(true, { preserveCamera: true });
   setAutoRotate(false);
   setPanMode(Boolean(state.panEnabled));
+  if (state.explode) setExplodeState(state.explode, { fit: false });
   const vector = v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
   if (vector(state.position) && vector(state.target)) {
     controls.enableDamping = false;
@@ -1671,6 +1697,7 @@ function viewerDebugState() {
       flip: sectionState.flip,
       bounds: viewerReady ? activeCadBounds() : null,
     },
+    explode: { ...explodeState, active: explodeIsActive(), layout: viewerReady ? explodedLayout(activeSceneModelForCamera()) : null },
     viewer_config: activeViewerConfig,
     comments_open: document.getElementById('comments-panel').classList.contains('open'),
   };
@@ -1760,6 +1787,9 @@ function sourceForRole(role) {
 // ---- Technical drawings ------------------------------------------------
 // The live service makes a drawing when somebody asks for it. The files stay
 // in the folder of the version, where `agentcad drawing` puts them too.
+// The choice of the exploded view in the list of parts. No part can have this id.
+const EXPLODED = ':exploded';
+
 function drawingVersion(role) {
   return reviewEnabled ? sourceForRole(role).version : null;
 }
@@ -1769,7 +1799,8 @@ function openDrawing(role, partId) {
   const select = document.getElementById('drawing-part');
   select.replaceChildren(...parts.map(p => new Option(partLabel(p), p.id)));
   if (parts.length !== 1) select.add(new Option('Whole model', ''));
-  select.value = parts.some(p => p.id === partId) ? partId : (parts[0]?.id ?? '');
+  if (explodeUnits(modelForRole(role)).length > 1) select.add(new Option('Exploded view, not to scale', EXPLODED));
+  select.value = partId === EXPLODED || parts.some(p => p.id === partId) ? partId : (parts[0]?.id ?? '');
   select.onchange = () => makeDrawing(role);
   document.getElementById('drawing-heading').textContent = `Technical drawing · v${drawingVersion(role)}`;
   document.getElementById('drawing-dialog').showModal();
@@ -1779,6 +1810,7 @@ function openDrawing(role, partId) {
 function drawingNote({ drawing, warnings }) {
   const scale = drawing.sheet.scale;
   const pages = drawing.pdf_pages;
+  if (drawing.exploded_along) return ['The parts are pulled apart, and the drawing is not to scale. The PDF has one A4 page.', ...warnings].join(' ');
   if (!pages.length) return warnings.join(' ');
   const pdf = pages.length === 1
     ? 'The PDF shows it in true size on one A4 page.'
@@ -1802,18 +1834,25 @@ async function makeDrawing(role) {
   try {
     const made = await reviewFetch('', {
       method: 'POST',
-      body: JSON.stringify({ version: drawingVersion(role), part: select.value || null }),
+      body: JSON.stringify(select.value === EXPLODED
+        ? { version: drawingVersion(role), exploded: true, along: explodeState.axis === 'auto' ? null : explodeState.axis }
+        : { version: drawingVersion(role), part: select.value || null }),
     }, `/projects/${reviewToken}/drawing`);
     // The person chose another part in the meantime.
     if (request !== drawingRequests) return;
     // A drawing keeps its address, so the number makes the browser read it again.
     image.src = `${made.links.svg}?at=${Date.now()}`;
-    image.alt = `Technical drawing of ${made.drawing.name} with its dimensions`;
+    image.alt = made.drawing.exploded_along
+      ? `Exploded view of ${made.drawing.name} with a list of its parts`
+      : `Technical drawing of ${made.drawing.name} with its dimensions`;
     image.hidden = false;
     for (const [format, link] of links) {
       link.hidden = !made.links[format];
       if (made.links[format]) link.href = made.links[format];
     }
+    const pdf = document.getElementById('drawing-pdf');
+    pdf.textContent = made.drawing.exploded_along ? 'PDF (A4)' : 'PDF 1:1 (A4)';
+    pdf.title = made.drawing.exploded_along ? 'One A4 page, not to scale.' : 'A4 pages in true size. Print them at 100 %.';
     status.textContent = drawingNote(made);
   } catch (error) {
     if (request !== drawingRequests) return;
@@ -1842,7 +1881,7 @@ function setupDrawings() {
     draw.addEventListener('click', () => openDrawing(PARTS_MODEL, id));
     row.querySelector('.row-actions').appendChild(draw);
   }
-  button.addEventListener('click', () => openDrawing(shown(), [...partState.isolated][0] || partState.selected));
+  button.addEventListener('click', () => openDrawing(shown(), explodeIsActive() ? EXPLODED : [...partState.isolated][0] || partState.selected));
   document.getElementById('close-drawing-btn').addEventListener('click', () => dialog.close());
   dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
   // The keys of the viewer don't work behind the dialog.
@@ -2032,6 +2071,7 @@ function cameraSnapshot() {
     mode: currentMode,
     position: camera.position.toArray(),
     target: controls.target.toArray(),
+    ...(explodeIsActive() ? { explode: { axis: explodeState.axis, amount: explodeState.amount } } : {}),
   };
 }
 
@@ -2289,7 +2329,8 @@ function onSurfaceCommentClick(event) {
     setCommentStatus('No surface found there. Click directly on the model.');
     return;
   }
-  const local = active.model.worldToLocal(hit.point.clone());
+  // A comment stays at its place on the part, wherever the exploded view shows it.
+  const local = active.model.worldToLocal(hit.point.clone().sub(explodedBy(hit.object)));
   const worldNormal = hit.worldNormal
     ? hit.worldNormal.clone()
     : (hit.face
@@ -2579,7 +2620,8 @@ function commentWorldPoint(comment, requestedRole=null) {
   }
   const model = modelForRole(role);
   if (!model) return null;
-  return model.localToWorld(cadToYUp(anchor.point_mm));
+  const world = model.localToWorld(cadToYUp(anchor.point_mm));
+  return partId ? world.add(explodedBy(commentPartMeshes(partId, role)[0])) : world;
 }
 
 function restoreCommentView(comment) {
@@ -2611,6 +2653,7 @@ function restoreCommentView(comment) {
     }
     syncOverlayPinTargetUI();
   }
+  setExplodeState({ enabled: Boolean(view.explode), ...view.explode }, { fit: false });
   if (Array.isArray(view.position) && Array.isArray(view.target)) {
     camera.position.fromArray(view.position);
     controls.target.fromArray(view.target);
@@ -3734,7 +3777,7 @@ function refreshActiveReviewMarkers() {
 
 // ---- Renderer + camera (shared across 3D modes) ----
 const canvas = document.getElementById('canvas');
-const PANELS = ['part-controls', 'overlay-controls', 'section-controls', 'spec-panel', 'comments-panel'];
+const PANELS = ['part-controls', 'overlay-controls', 'section-controls', 'explode-controls', 'spec-panel', 'comments-panel'];
 // preserveDrawingBuffer keeps the canvas readable for GIF export between
 // renders (without it, toDataURL / drawImage returns a blank frame).
 const renderer = new THREE.WebGLRenderer({ antialias: true, canvas, preserveDrawingBuffer: true, stencil: true });
@@ -3893,7 +3936,10 @@ const loader = new GLTFLoader();
 function mergeFaces({ scene: model, parser }) {
   const groups = new Map();
   model.traverse(mesh => {
-    if (!mesh.isMesh || parser.associations.get(mesh)?.nodes !== undefined) return;
+    if (!mesh.isMesh) return;
+    const own = parser.associations.get(mesh)?.nodes !== undefined;
+    mesh.userData.solid = own ? mesh.uuid : mesh.parent.uuid;
+    if (own) return;
     const key = `${mesh.parent.uuid} ${mesh.material.uuid}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(mesh);
@@ -4080,6 +4126,7 @@ function applyViewerConfig(config, { reset = false } = {}) {
     resetBaselinePartState();
     applyPartState();
     setSectionState({ enabled: false }, { replace: true });
+    setExplodeState({ enabled: false, axis: 'auto', amount: 100 }, { fit: false });
     setCommentPanel(false, { preserveCamera: true });
     renderAgentHandoffBanner(null);
     fitCamera();
@@ -4305,6 +4352,7 @@ Promise.all([
     onMesh: m => overlayModelB = m,
   }) : null,
 ].filter(Boolean)).then(() => {
+  applyExplosion();
   fitCamera();
   applyPartState();
   refreshActiveReviewMarkers();
@@ -4418,6 +4466,7 @@ function setMode(mode) {
   exportBtnEl.style.display = '';
 
   splitMode = false;
+  updateExplodeControlsUI();
   resize();
 
   if (mode === 'agent-view') {
@@ -4482,6 +4531,7 @@ function setMode(mode) {
   resize();
   syncOverlayPinTargetUI();
   updateSectionControlsUI();
+  applyExplosion();
   if (viewerReady) {
     syncSectionToScenes();
     renderReviewComments();
@@ -4863,6 +4913,278 @@ for (const axBtn of document.querySelectorAll('#section-controls [data-section-a
   axBtn.addEventListener('click', () => {
     setSectionState({ enabled: true, axis: axBtn.dataset.sectionAxis });
   });
+}
+
+// ---- Exploded view -----------------------------------------------------
+// The parts move along one axis until none hides in another. The model itself
+// does not change. `agentcad drawing --exploded` has the same rules in
+// blood/src/drawing/explode.blood, because these pages also work without a
+// service. A change here needs the same change there.
+const EXPLODE_AXES = ['x', 'y', 'z'];
+const EXPLODE_GAP = 0.06;      // space between parts, as a share of the longest side
+const EXPLODE_TOUCH = 0.001;   // parts closer than this share touch each other
+const EXPLODE_CHANCE = 0.05;   // a smaller share of the rays decides nothing
+const EXPLODE_CELLS = 24;      // rays along each side of the space that two parts share
+const explodedLayouts = new WeakMap();
+
+// Overlay compares places and Spec check marks them, so both keep the parts together.
+function explodeIsActive() {
+  return explodeState.enabled && ['single-a', 'single-b', 'side-by-side'].includes(currentMode);
+}
+
+function explodedBy(mesh) {
+  return mesh?.userData.explodedBy || new THREE.Vector3();
+}
+
+// The parts of a model with their meshes. A solid without a name is a part too.
+function explodeUnits(model) {
+  const units = new Map();
+  model?.traverse(mesh => {
+    if (!mesh.isMesh || mesh.userData.isSectionHelper) return;
+    const id = mesh.userData.partId || mesh.userData.solid || mesh.uuid;
+    if (!units.has(id)) units.set(id, []);
+    units.get(id).push(mesh);
+  });
+  return [...units].map(([id, meshes]) => ({ id, meshes }));
+}
+
+// Adds the box and the triangles of a part, in the axes of the CAD model.
+function measureUnit(unit) {
+  const box = [[Infinity, -Infinity], [Infinity, -Infinity], [Infinity, -Infinity]];
+  const triangles = [];
+  const point = new THREE.Vector3();
+  for (const mesh of unit.meshes) {
+    mesh.updateWorldMatrix(true, false);
+    const { index, attributes: { position } } = mesh.geometry;
+    const by = explodedBy(mesh);
+    const count = index ? index.count : position.count;
+    for (let i = 0; i < count; i++) {
+      point.fromBufferAttribute(position, index ? index.getX(i) : i).applyMatrix4(mesh.matrixWorld).sub(by);
+      const cad = yUpToCad(point);
+      for (let a = 0; a < 3; a++) {
+        box[a][0] = Math.min(box[a][0], cad[a]);
+        box[a][1] = Math.max(box[a][1], cad[a]);
+        triangles.push(cad[a]);
+      }
+    }
+  }
+  unit.box = box;
+  unit.triangles = new Float64Array(triangles);
+}
+
+// For each ray of a grid along axis w, where a part starts and ends.
+function reachOf({ triangles: t }, u, v, w, low, cell) {
+  const N = EXPLODE_CELLS;
+  const reach = new Float64Array(2 * N * N);
+  for (let c = 0; c < reach.length; c += 2) { reach[c] = Infinity; reach[c + 1] = -Infinity; }
+  for (let i = 0; i < t.length; i += 9) {
+    const ax = t[i + u], bx = t[i + 3 + u], cx = t[i + 6 + u];
+    const x0 = Math.max(0, Math.ceil((Math.min(ax, bx, cx) - low[0]) / cell[0] - 0.5));
+    const x1 = Math.min(N - 1, Math.floor((Math.max(ax, bx, cx) - low[0]) / cell[0] - 0.5));
+    if (x0 > x1) continue;
+    const ay = t[i + v], by = t[i + 3 + v], cy = t[i + 6 + v];
+    const y0 = Math.max(0, Math.ceil((Math.min(ay, by, cy) - low[1]) / cell[1] - 0.5));
+    const y1 = Math.min(N - 1, Math.floor((Math.max(ay, by, cy) - low[1]) / cell[1] - 0.5));
+    const area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    if (y0 > y1 || area === 0) continue;
+    const az = t[i + w], bz = t[i + 3 + w], cz = t[i + 6 + w];
+    for (let column = x0; column <= x1; column++) {
+      const x = low[0] + (column + 0.5) * cell[0] - ax;
+      for (let row = y0; row <= y1; row++) {
+        const y = low[1] + (row + 0.5) * cell[1] - ay;
+        const b = (x * (cy - ay) - (cx - ax) * y) / area;
+        const c = ((bx - ax) * y - x * (by - ay)) / area;
+        if (b < 0 || c < 0 || b + c > 1) continue;
+        const depth = az + b * (bz - az) + c * (cz - az);
+        const at = 2 * (column * N + row);
+        reach[at] = Math.min(reach[at], depth);
+        reach[at + 1] = Math.max(reach[at + 1], depth);
+      }
+    }
+  }
+  return reach;
+}
+
+// Every two parts that are in line with each other along axis w, and on how many rays one is above the other.
+function pairsAlong(units, w, touch) {
+  const u = (w + 1) % 3, v = (w + 2) % 3;
+  const pairs = [];
+  for (let first = 0; first < units.length; first++) {
+    for (let second = first + 1; second < units.length; second++) {
+      const [a, b] = [units[first].box, units[second].box];
+      const low = [u, v].map(k => Math.max(a[k][0], b[k][0]));
+      const size = [u, v].map((k, n) => Math.min(a[k][1], b[k][1]) - low[n]);
+      if (size.some(one => one <= touch)) continue;
+      const cell = size.map(one => one / EXPLODE_CELLS);
+      const [p, q] = [units[first], units[second]].map(unit => reachOf(unit, u, v, w, low, cell));
+      const pair = { first, second, above: 0, below: 0, blocked: 0, shared: 0 };
+      for (let c = 0; c < p.length; c += 2) {
+        if (p[c] > p[c + 1] || q[c] > q[c + 1]) continue;
+        pair.shared++;
+        const over = p[c] >= q[c + 1] - touch, under = p[c + 1] <= q[c] + touch;
+        if (over && !under) pair.above++;
+        if (under && !over) pair.below++;
+        if (!over && !under) pair.blocked++;
+      }
+      pairs.push(pair);
+    }
+  }
+  return pairs;
+}
+
+function firstIsLower(units, pair, w, touch) {
+  const [a, b] = [units[pair.first].box, units[pair.second].box];
+  if (a[w][1] <= b[w][0] + touch && a[w][0] < b[w][0]) return true;
+  if (b[w][1] <= a[w][0] + touch && b[w][0] < a[w][0]) return false;
+  // A board in an open housing is above its floor, although the middle of the housing is higher.
+  if (Math.abs(pair.above - pair.below) > pair.shared * EXPLODE_CHANCE) return pair.below > pair.above;
+  const low = a[w][0] + a[w][1], high = b[w][0] + b[w][1];
+  if (Math.abs(low - high) > touch) return low < high;
+  // The smaller part comes out of the larger one.
+  const volume = box => box.reduce((product, [from, to]) => product * (to - from), 1);
+  return volume(a) >= volume(b);
+}
+
+// The parts from the lowest to the highest. If parts hold each other in a ring, it breaks where the fewest are in the way.
+function lowestFirst(units, over, w) {
+  const below = units.map(() => 0);
+  for (const upper of over) for (const j of upper) below[j]++;
+  const middle = i => units[i].box[w][0] + units[i].box[w][1];
+  const left = units.map((_, i) => i);
+  const order = [];
+  while (left.length) {
+    let best = 0;
+    for (let k = 1; k < left.length; k++) {
+      const [a, b] = [left[k], left[best]];
+      if (below[a] < below[b] || (below[a] === below[b] && middle(a) < middle(b))) best = k;
+    }
+    const [next] = left.splice(best, 1);
+    for (const j of over[next]) below[j]--;
+    order.push(next);
+  }
+  return order;
+}
+
+// How far each part moves up axis w. Parts that touch get a gap, and a part takes those above it along.
+function moveAlong(units, pairs, w, touch, gap) {
+  const over = units.map(() => []), lined = units.map(() => []);
+  for (const pair of pairs) {
+    const [lower, upper] = firstIsLower(units, pair, w, touch) ? [pair.first, pair.second] : [pair.second, pair.first];
+    over[lower].push(upper);
+    lined[lower].push(upper);
+    lined[upper].push(lower);
+  }
+  const by = units.map(() => 0);
+  const done = new Set();
+  for (const j of lowestFirst(units, over, w)) {
+    for (const i of lined[j]) {
+      if (!done.has(i)) continue;
+      const space = units[j].box[w][0] - units[i].box[w][1];
+      by[j] = Math.max(by[j], by[i] + (space <= touch ? gap - space : 0));
+    }
+    done.add(j);
+  }
+  return by;
+}
+
+// {axis, moved_mm: {part: distance}} for the axis of explodeState. The triangles
+// are read once for each axis that somebody asks for.
+function explodedLayout(model) {
+  if (!model || !explodeIsActive()) return null;
+  if (!explodedLayouts.has(model)) explodedLayouts.set(model, new Map());
+  const known = explodedLayouts.get(model);
+  if (known.has(explodeState.axis)) return known.get(explodeState.axis);
+  const units = explodeUnits(model);
+  units.forEach(measureUnit);
+  const longest = Math.max(0, ...[0, 1, 2].map(a => Math.max(...units.map(m => m.box[a][1])) - Math.min(...units.map(m => m.box[a][0]))));
+  const touch = longest * EXPLODE_TOUCH;
+  let w = EXPLODE_AXES.indexOf(explodeState.axis);
+  let pairs;
+  if (w >= 0) pairs = pairsAlong(units, w, touch);
+  else {
+    // The axis along which the fewest parts get stuck, and the fewest stay together. Z wins a tie.
+    const touching = (a, b) => [0, 1, 2].every(k => Math.max(a[k][0] - b[k][1], b[k][0] - a[k][1]) <= touch);
+    let together = 0;
+    units.forEach((a, i) => { for (const b of units.slice(i + 1)) if (touching(a.box, b.box)) together++; });
+    const found = [0, 1, 2].map(axis => {
+      const own = pairsAlong(units, axis, touch);
+      const trouble = own.reduce((sum, one) => sum + (one.shared ? one.blocked / one.shared : 0)
+        - (touching(units[one.first].box, units[one.second].box) ? 1 : 0), together);
+      return { own, trouble };
+    });
+    w = 2;
+    for (const axis of [0, 1]) if (found[axis].trouble < found[w].trouble - 0.25) w = axis;
+    pairs = found[w].own;
+  }
+  const by = moveAlong(units, pairs, w, touch, longest * EXPLODE_GAP);
+  const layout = { axis: EXPLODE_AXES[w], moved_mm: Object.fromEntries(units.map((unit, i) => [unit.id, by[i]])) };
+  known.set(explodeState.axis, layout);
+  return layout;
+}
+
+function applyExplosion() {
+  for (const model of [reviewModelA, reviewModelB, reviewSplitModelA, reviewSplitModelB]) {
+    if (!model) continue;
+    const layout = explodedLayout(model);
+    const direction = new THREE.Vector3();
+    if (layout) direction.copy(cadToYUp(EXPLODE_AXES.map(axis => Number(axis === layout.axis)))).multiplyScalar(explodeState.amount / 100);
+    for (const { id, meshes } of explodeUnits(model)) {
+      for (const mesh of meshes) {
+        if (!layout && !mesh.userData.explodedBy) continue;
+        if (!mesh.userData.restPosition) mesh.userData.restPosition = mesh.position.clone();
+        const by = direction.clone().multiplyScalar(layout ? layout.moved_mm[id] : 0);
+        mesh.userData.explodedBy = by;
+        mesh.parent.updateWorldMatrix(true, false);
+        const origin = mesh.parent.worldToLocal(new THREE.Vector3());
+        mesh.position.copy(mesh.userData.restPosition).add(mesh.parent.worldToLocal(by.clone()).sub(origin));
+        mesh.updateMatrixWorld(true);
+      }
+    }
+  }
+  for (const entry of sectionScenes) {
+    for (const { sourceMesh, backMesh, frontMesh } of entry.stencilPairs) {
+      backMesh.matrix.copy(sourceMesh.matrixWorld);
+      frontMesh.matrix.copy(sourceMesh.matrixWorld);
+    }
+  }
+  updateExplodeControlsUI();
+  requestFrame();
+}
+
+function updateExplodeControlsUI() {
+  const button = document.getElementById('explode-btn');
+  const possible = ['single-a', 'single-b', 'side-by-side'].includes(currentMode)
+    && [reviewModelA, reviewModelB].some(model => explodeUnits(model).length > 1);
+  button.hidden = !possible;
+  const open = possible && explodeState.enabled;
+  button.setAttribute('aria-pressed', String(open));
+  button.setAttribute('aria-expanded', String(open));
+  document.getElementById('explode-controls').classList.toggle('open', open);
+  for (const axis of document.querySelectorAll('[data-explode-axis]')) syncToggle(axis, axis.dataset.explodeAxis === explodeState.axis);
+  document.getElementById('explode-amount').value = String(explodeState.amount);
+  document.getElementById('explode-amount-value').textContent = `${Math.round(explodeState.amount)} %`;
+  const layout = open ? explodedLayout(activeSceneModelForCamera()) : null;
+  document.getElementById('explode-axis-label').textContent = layout ? `along ${layout.axis.toUpperCase()}` : '';
+}
+
+function setExplodeState(next, { fit = true } = {}) {
+  if (typeof next.enabled === 'boolean') explodeState.enabled = next.enabled;
+  if (['auto', ...EXPLODE_AXES].includes(next.axis)) explodeState.axis = next.axis;
+  if (Number.isFinite(next.amount)) explodeState.amount = THREE.MathUtils.clamp(next.amount, 0, 100);
+  applyExplosion();
+  if (fit) fitCamera(visibleModelBox(), true);
+  publishViewerDebugState();
+}
+
+document.getElementById('explode-btn').addEventListener('click', () => {
+  setExplodeState({ enabled: !explodeState.enabled, amount: 100 });
+});
+document.getElementById('explode-close-btn').addEventListener('click', () => setExplodeState({ enabled: false }));
+document.getElementById('explode-amount').addEventListener('input', event => {
+  setExplodeState({ amount: Number(event.target.value) }, { fit: false });
+});
+for (const button of document.querySelectorAll('[data-explode-axis]')) {
+  button.addEventListener('click', () => setExplodeState({ axis: button.dataset.explodeAxis }));
 }
 
 // Overlay mode UI wiring

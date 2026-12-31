@@ -163,7 +163,7 @@ COMMAND REFERENCE: RENDER, EXPORT, AND REVIEW
     azimuth:elevation, or a mix. Camera options: --zoom N, --size WxH,
     --msaa N, --focus x,y,z, --no-fit, and --name LABEL (single view only).
 
-  agentcad drawing [SOURCE] [--part ID] [--whole]
+  agentcad drawing [SOURCE] [--part ID] [--whole] [--exploded]
     Draw each part on A4: front, top and left view with dimensions, and a
     picture. Returns the dimensions, material, tolerances and fits as JSON, and
     writes them to a file beside a PNG, an SVG, and a PDF whose views print in true size (1:1). If a part is larger than A4, page 1 is an

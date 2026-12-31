@@ -275,7 +275,7 @@ priv fn saved_drawing(record: json.Json, wanted: str) -> Answer needs { std.sys.
     Answer { status: 200, kind: kind.1.clone(), body: kept(try files.read(file))? }
 }
 
-/// Draws one part of a version, or the whole model if `part` is null. A process of its own does the work, because a failure
+/// Draws one part of a version, or the whole model if `part` is null, or all parts pulled apart if `exploded` is true. A process of its own does the work, because a failure
 /// inside the CAD library must not end this service.
 priv fn drawing_post(service: Service, mut connection: viewer_server.http.Connection, request: viewer_server.http.Request, token: str) -> Answer needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { Stop } {
     let record = read_record(service, token)? ?? json.Json.Null
@@ -287,10 +287,15 @@ priv fn drawing_post(service: Service, mut connection: viewer_server.http.Connec
     }
     let _ = version_page(record, number, message)?
     let words: Vec<str> = [kept(try std.sys.Process.self_path())?, "drawing", "v$number", "--build-dir", root.clone()]
-    match payload.at("part") {
-        .Null => words.push("--whole")
-        .Str(id) => seq.append(mut words, ["--part", id.clone()])
-        _ => return message(400, "Drawing request must name a part")
+    if payload.bool_at("exploded") ?? false {
+        words.push("--exploded")
+        if payload.str_at("along") is .Some(axis) { seq.append(mut words, ["--along", axis.to_owned()]) }
+    } else {
+        match payload.at("part") {
+            .Null => words.push("--whole")
+            .Str(id) => seq.append(mut words, ["--part", id.clone()])
+            _ => return message(400, "Drawing request must name a part")
+        }
     }
     let ran = match host.run(words, root, []) { .Ok(ran) => ran, .Err(_) => return message(503, "Could not start the drawing command") }
     let .Ok(made) = json.parse(text.lossy(ran.out)) else { return message(503, "The drawing command stopped without an answer") }

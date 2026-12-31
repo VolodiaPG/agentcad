@@ -57,6 +57,7 @@ export_step(p.part, f"{out}/blind.step")
 sleeve = Cylinder(10, 30, align=(Align.CENTER, Align.CENTER, Align.MIN)) - Cylinder(4, 22, align=(Align.CENTER, Align.CENTER, Align.MIN))
 export_step(Compound(children=[Box(60, 40, 14, align=(Align.CENTER, Align.CENTER, Align.MIN)) - Cylinder(10, 99), sleeve]), f"{out}/sleeve.step")
 export_step(Torus(20, 5), f"{out}/ring.step")
+export_step(Compound(children=[Pos(10 * i, 0, 0) * Box(10, 10, 10) for i in range(3)]), f"{out}/row.step")
 for count in (3, 30):
     export_step(Compound(children=[Pos(12 * i, 0, 0) * Box(10, 10, 1 + i) for i in range(count)]), f"{out}/boxes{count}.step")
 """
@@ -137,6 +138,7 @@ def main():
             mcp(project, env)
             measured(project, agentcad, drawn)
             production(project, agentcad, drawn)
+            exploded(project, agentcad, drawn, run["project_viewer"]["url"])
         finally:
             making.wait()
             agentcad("viewer", "stop"); agentcad("daemon", "stop")
@@ -294,6 +296,50 @@ show_object(Pos(0, 0, 4) * Cylinder(9.9, 30, align=(Align.CENTER, Align.CENTER, 
     config.unlink()
 
 
+def exploded(project, agentcad, drawn, url):
+    """All parts in one picture. `tests/test_viewer_explode_browser.py` expects the same distances from the button in the viewer."""
+    (project / "housing.py").write_text("""
+from build123d import *
+low = (Align.CENTER, Align.CENTER, Align.MIN)
+show_object(Box(80, 60, 30, align=low) - Pos(0, 0, 3) * Box(74, 54, 30, align=low), id="housing", name="Housing")
+show_object(Pos(0, 0, 8) * Box(60, 40, 2, align=low), id="board", name="Board")
+show_object(Pos(0, 0, 30) * Box(80, 60, 3, align=low), id="lid", name="Lid")
+for i, x in enumerate((-30, 30), 1):
+    show_object(Pos(x, 20, 33) * Cylinder(3, 2, align=low) + Pos(x, 20, 25) * Cylinder(1.5, 8, align=low), id=f"screw_{i}", name=f"Screw {i}")
+""")
+    agentcad("run", "housing.py", "--label", "housing")
+    (project / "agentcad.toml").write_text("[production]\nmaterial = 'PLA'\n[production.parts.board]\nmaterial = 'FR4'\n")
+    answer = drawn("housing", "--exploded")
+    view = answer["drawings"][0]
+    version = answer["version"]
+    check("exploded", (view["part_id"], view["sheet"]["scale"], view["exploded_along"], answer["warnings"]), ("exploded", "not to scale", "z", []))
+    check("exploded: distances", {p["part_id"]: p["moved_mm"] for p in view["parts"]}, {"housing": 0.0, "board": 26.8, "lid": 26.8, "screw_1": 39.6, "screw_2": 39.6})
+    check("exploded: numbers and materials", [(p["number"], p["production"]["material"]) for p in view["parts"]], [(1, "PLA"), (2, "FR4"), (3, "PLA"), (4, "PLA"), (5, "PLA")])
+    svg = (project / view["outputs"]["svg"]).read_text()
+    check("exploded: parts list", [svg.count(f">{words}<") for words in ("Housing", "Screw 2", "FR4", "not to scale")], [1] * 4)
+    # Each number is in the list and beside the picture.
+    check("exploded: numbers", [svg.count(f">{i}<") for i in range(1, 6)], [2] * 5)
+    check("exploded: one page", len(Pdf(project / view["outputs"]["pdf"]).pages), 1)
+    saved = json.loads((project / view["outputs"]["json"]).read_text())
+    check("exploded: saved data", (saved["parts"], "moved_mm" in saved["how_to_read"], saved["outputs"]["pdf"]), (view["parts"], True, "exploded.pdf"))
+    check("exploded: chosen axis", drawn("housing", "--exploded", "--along", "x")["drawings"][0]["exploded_along"], "x")
+    # Boxes that touch in a row are not above each other, so they come apart to the side.
+    row = drawn("row.step", "--exploded")["drawings"][0]
+    check("exploded: a row of boxes", (row["exploded_along"], [p["moved_mm"] for p in row["parts"]], row["outputs"]["svg"]), ("x", [0.0, 1.8, 3.6], "drawings/row_exploded.svg"))
+    for words, message in ((("housing", "--exploded", "--whole"), "--exploded shows every part, so it can't be used together with --whole or --part."), (("housing", "--along", "x"), "--along needs --exploded."),
+                           (("plate.step", "--exploded"), "An exploded view needs at least two parts, and 'plate.step' has one.")):
+        status, answer = agentcad("drawing", *words)
+        check(" ".join(words), (status, answer.get("message")), (1, message))
+    base, token = url[:url.index("/projects")], url.rstrip("/").split("/")[-1]
+    for along, wanted in (("y", (200, "y")), (None, (200, "z")), ("up", (400, None))):
+        request = urllib.request.Request(url + "drawing", json.dumps({"version": version, "exploded": True, "along": along}).encode(), {"X-AgentCAD-Review-Token": token})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as reply: found = reply.status, json.loads(reply.read())["drawing"]["exploded_along"]
+        except urllib.error.HTTPError as error: found = error.code, None
+        check(f"viewer: exploded along {along}", found, wanted)
+    (project / "agentcad.toml").unlink()
+
+
 def loose(project, agentcad, drawn):
     plate = drawn("plate.step")["drawings"][0]
     check("files beside a STEP file", plate["outputs"]["pdf"], "drawings/plate_whole.pdf")
@@ -369,7 +415,8 @@ def viewer(url, project):
 
 
 def mcp(project, env):
-    calls = [{"cwd": str(project)}, {"cwd": str(project), "source": "v1", "parts": "pin", "images": False}, {"cwd": str(project), "source": "boxes30.step", "whole": True}, {"cwd": str(project), "part": "pin"}]
+    calls = [{"cwd": str(project)}, {"cwd": str(project), "source": "v1", "parts": "pin", "images": False}, {"cwd": str(project), "source": "boxes30.step", "whole": True}, {"cwd": str(project), "part": "pin"},
+             {"cwd": str(project), "source": "v1", "exploded": True, "along": "z"}]
     messages = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "1"}}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
                 *[{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": "drawing", "arguments": a}} for i, a in enumerate(calls)]]
@@ -380,10 +427,11 @@ def mcp(project, env):
         message = json.loads(server.stdout.readline())
         if "id" in message: answers[message["id"]] = message["result"]
     server.stdin.close(); server.wait(timeout=30)
-    both, one, whole, wrong = (answers[i + 1] for i in range(4))
+    both, one, whole, wrong, apart = (answers[i + 1] for i in range(5))
     check("MCP: pictures", ([c["type"] for c in both["content"]], json.loads(both["content"][0]["text"])["images_attached"]), (["text", "image", "image"], ["bracket", "pin"]))
     check("MCP: one part", ([c["type"] for c in one["content"]], [d["part_id"] for d in json.loads(one["content"][0]["text"])["drawings"]]), (["text"], ["pin"]))
     check("MCP: whole", json.loads(whole["content"][0]["text"])["images_attached"], ["whole"])
+    check("MCP: exploded", json.loads(apart["content"][0]["text"])["images_attached"], ["exploded"])
     check("MCP: unknown argument", (wrong["isError"], "Invalid drawing arguments" in wrong["content"][0]["text"]), (True, True))
 
 

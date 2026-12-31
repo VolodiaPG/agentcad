@@ -124,7 +124,9 @@ and edits:
   isolate one versioned part
 - **`agentcad drawing REF --part ID`** — technical drawing of a part with its dimensions, as
   numbers for an agent and as PNG, SVG and an A4 PDF that prints in true size. Only the
-  [native program](blood/README.md) has it. Its live viewer makes the same drawings with the Drawing button
+  [native program](blood/README.md) has it. Its live viewer makes the same drawings with the Drawing button.
+  `--exploded` draws all parts in one picture, pulled apart and numbered, and the
+  Explode button does the same with the 3D model
 
 ### Specify
 

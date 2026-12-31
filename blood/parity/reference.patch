@@ -23,7 +23,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
      azimuth:elevation, or a mix. Camera options: --zoom N, --size WxH,
      --msaa N, --focus x,y,z, --no-fit, and --name LABEL (single view only).
  
-+  agentcad drawing [SOURCE] [--part ID] [--whole]
++  agentcad drawing [SOURCE] [--part ID] [--whole] [--exploded]
 +    Draw each part on A4: front, top and left view with dimensions, and a
 +    picture. Returns the dimensions, material, tolerances and fits as JSON, and
 +    writes them to a file beside a PNG, an SVG, and a PDF whose views print in true size (1:1). If a part is larger than A4, page 1 is an
@@ -141,16 +141,18 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  Explicit input filenames still resolve from the invocation directory.\n"
          "  Each build root has independent history; initialize it explicitly.\n"
          "  If an explicit --build-dir is uninitialized but the default project\n"
-@@ -283,6 +284,8 @@
+@@ -283,6 +284,10 @@
          "  state. viewer remains the immutable per-version HTML snapshot.\n"
          "  The live page keeps the last successful model after a failed build.\n"
          "  New models load fully before replacing the displayed model.\n"
 +        "  The Drawing button makes a technical drawing of a part on request, with\n"
 +        "  a PDF that prints in true size. See `agentcad docs drawing`.\n"
++        "  The Explode button pulls the parts apart to show each of them. It changes\n"
++        "  only the picture, and comments keep their places on the parts.\n"
          "\n"
          "  agentcad viewer          # open or reuse the current project\n"
          "  agentcad viewer configure --camera bottom --comments-open --note \"Check underside\"\n"
-@@ -378,19 +381,13 @@
+@@ -378,19 +383,13 @@
          "\n"
          "  pip install agentcad\n"
          "\n"
@@ -172,7 +174,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  After installing, the 'agentcad' command is available in your shell.\n"
          "  Run 'agentcad docs' to see full documentation.\n"
      ),
-@@ -455,6 +452,8 @@
+@@ -455,6 +454,8 @@
          "  measure — Measure overall dimensions and feature sizes in STEP/BREP files.\n"
          "            Full feature output is capped by default; use --no-limit explicitly.\n"
          "  render  — Render PNG views of an existing STEP file.\n"
@@ -181,7 +183,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  parts   — List/show parts captured for a version snapshot, or generate\n"
          "            part review viewers with hide/isolate/ghost/focus state.\n"
          "\n"
-@@ -463,15 +462,14 @@
+@@ -463,15 +464,14 @@
          "  JSON geometry contract during Validate.\n"
          "\n"
          "  Build\n"
@@ -200,13 +202,14 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "            STEP is always produced by a successful build; use outputs.step\n"
          "            without --export step. Input errors include next_actions.\n"
          "            Normally produces: STEP, GLB, viewer.html, and (from v2) diff PNGs.\n"
-@@ -632,6 +630,151 @@
+@@ -632,6 +632,165 @@
          "  requirement are checked before missing-path recovery, daemon routing,\n"
          "  or CAD/renderer imports. Input errors return next_actions for help.\n"
      ),
 +    "drawing": (
 +        "Technical drawings:\n"
 +        "  agentcad drawing [SOURCE] [--part ID]... [--whole]\n"
++        "  agentcad drawing [SOURCE] --exploded [--along x|y|z]\n"
 +        "\n"
 +        "  SOURCE is a version (current, latest, 3, v3, a label, or a version\n"
 +        "  directory) or a STEP file. It is the current version if you omit it.\n"
@@ -298,6 +301,19 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        "  To edit the model, use the coordinates of the model. To mark a real part, use\n"
 +        "  those of the sheet. depth_mm of a stepped hole is the length of that step.\n"
 +        "  The JSON file explains its own keys, for somebody who has only the file.\n"
++        "\n"
++        "  Exploded view: --exploded draws all parts in one picture, pulled apart along\n"
++        "  one axis, so that a person sees what the model consists of. Each part has a\n"
++        "  number, and a list beside the picture has their names and materials. The\n"
++        "  files are exploded.png, .svg, .pdf (one A4 page) and .json. The picture is\n"
++        "  not to scale and has no dimensions. The command chooses the axis along which\n"
++        "  the parts come apart best, and --along sets another one. The entry has:\n"
++        "    exploded_along  the axis\n"
++        "    parts[]         number, part_id, name, production, and moved_mm: how far\n"
++        "                    the picture moves the part up that axis\n"
++        "  The model has to have 2 to 60 parts. The picture is no evidence that the\n"
++        "  parts can be assembled this way: a part can pass through another one.\n"
++        "  The model itself does not change.\n"
 +    ),
 +    "production": (
 +        "How the parts are made: material, process and tolerances\n"
@@ -352,7 +368,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
      "schema": (
          "Response schema:\n"
          "  All commands return JSON with 'command' and 'status' fields.\n"
-@@ -696,8 +839,8 @@
+@@ -696,8 +855,8 @@
          "              command per Python script in the directory.\n"
          "              Missing paths, non-file inputs, and non-Python scripts (such\n"
          "              as .sh) are rejected before daemon routing. CAD file inputs\n"
@@ -363,7 +379,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "              --export accepts mesh formats stl, glb, obj. STEP is always\n"
          "              produced by a successful build: read outputs.step, without\n"
          "              --export step. Invalid formats return a corrected command.\n"
-@@ -845,7 +988,8 @@
+@@ -845,7 +1004,8 @@
          "             projection_comparison?, comparison_3d?, comparison_phases?,\n"
          "             volume_png?, volume_glb?\n"
          "    parts   version, label, viewer?, viewer_glb?, parts[] / part\n"
@@ -373,7 +389,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "    recover  recovered, version, label, source, path, outputs, metrics,\n"
          "             current_advanced\n"
          "    diff     v1, v2, changes (with 'outputs', 'renders', 'metrics', 'parts'?\n"
-@@ -2103,7 +2247,7 @@
+@@ -2103,7 +2263,7 @@
      "daemon": (
          "Daemon (auto-managed background worker):\n"
          "  The first 'agentcad run' in a venv spawns a background daemon\n"
@@ -382,7 +398,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  route through it without paying that parent-process import cost\n"
          "  again; optional comparison workers still have their own cost.\n"
          "  Each venv gets its own daemon (per-venv socket path). After a pip\n"
-@@ -2261,6 +2405,8 @@
+@@ -2261,6 +2421,8 @@
          "     Keep this acceptance checklist in working notes or requirements.md;\n"
          "     give each item a planned measurement, comparison, or visual review.\n"
          "     Put supported measurable requirements in spec.json before modeling.\n"
@@ -391,7 +407,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "\n"
          "  3. Build — create the simplest geometry that can meet the contract.\n"
          "     For edits, use the smallest bounded operation. Dry-run first, then:\n"
-@@ -2347,13 +2493,13 @@
+@@ -2347,13 +2509,13 @@
          "  Available tools:\n"
          "    feedback  Record local observations; human-controlled sharing and diagnostic previews\n"
          "    import_cad Import local STEP/STP/BREP with a default inspection bundle\n"
@@ -407,7 +423,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "    deliver_image Copy an existing PNG and hash to this chat's workspace; no CAD work\n"
          "    export    Export STEP to mesh formats (stl, glb, obj)\n"
          "    measure   Dimensional report (overall metrics and feature sizes)\n"
-@@ -2373,6 +2519,7 @@
+@@ -2373,6 +2535,7 @@
          "  Local CAD tools accept a 'cwd' parameter pointing to the project directory.\n"
          "  MCP Apps image viewer: supported clients automatically display saved\n"
          "  images from inspect(image=True), image-bearing reports, and render.\n"
@@ -415,7 +431,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  The viewer supports switching views and fit/actual size. It uses the\n"
          "  same PNG bytes; report image budgets still apply. Use the attached\n"
          "  viewer rather than inventing Markdown image links. Tool-only clients\n"
-@@ -2647,102 +2794,48 @@
+@@ -2647,102 +2810,48 @@
          "  API separately; local staging/promotion parity is not implied.\n"
      ),
      "runtimes": (
@@ -538,7 +554,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
      "editing": (
          "Editing existing CAD files (build123d runtime):\n"
          "\n"
-@@ -3469,6 +3562,7 @@
+@@ -3469,6 +3578,7 @@
          "  Reading parts from existing versions:\n"
          "    agentcad parts list v3\n"
          "    agentcad parts show v3 main_deck\n"
@@ -546,7 +562,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "    agentcad parts view v3 --isolate main_deck --ghost-rest --focus main_deck\n"
          "    agentcad parts view v3 --isolate-group frame --ghost-rest --focus-group frame\n"
          "    agentcad parts view v3 --label \"Frame check\" --note \"Inspect the gussets\" \\\n"
-@@ -3603,8 +3697,8 @@
+@@ -3603,8 +3713,8 @@
  # request `agentcad docs SECTION` directly.
  WORKFLOW_SECTION_GROUPS = (
      ("Start here", ("workflow",)),
@@ -557,7 +573,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
      (
          "Build",
          (
-@@ -3669,10 +3763,10 @@
+@@ -3669,10 +3779,10 @@
  @click.option(
      "--runtime",
      default=None,
@@ -573,7 +589,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  @project_options
 --- a/src/agentcad/commands/drawing.py
 +++ b/src/agentcad/commands/drawing.py
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,37 @@
 +import click
 +
 +from agentcad.project import project_options
@@ -584,8 +600,12 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +@click.option("--part", "part_ids", multiple=True, metavar="ID",
 +              help="Draw only this part. Repeat for more parts. `agentcad parts list REF` shows the ids.")
 +@click.option("--whole", is_flag=True, default=False, help="Draw the whole model as one part.")
++@click.option("--exploded", is_flag=True, default=False,
++              help="Draw all parts in one picture, pulled apart and numbered. It is not to scale.")
++@click.option("--along", type=click.Choice(["x", "y", "z"]), default=None,
++              help="Axis along which --exploded pulls the parts apart. Without it, the command chooses one.")
 +@project_options
-+def drawing(source, part_ids, whole):
++def drawing(source, part_ids, whole, exploded, along):
 +    """Draw each part on A4 paper: front, top and left view with dimensions.
 +
 +    SOURCE is a version (current, latest, 3, v3, a label, or a version
@@ -596,6 +616,9 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +    it at 100 %, without "fit to page". If a part is larger than the paper,
 +    the first page shows all views at a smaller scale, and the next pages show
 +    each view in true size, on several sheets that you put together.
++
++    --exploded makes one page instead: a picture of all parts, pulled apart and
++    numbered, with a list of the parts. It is not to scale.
 +
 +    The answer also has the dimensions as numbers in the coordinates of the
 +    model: size, flat faces, holes with their centers and depths, round bodies,
@@ -748,7 +771,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          )
 --- a/src/agentcad/guide.py
 +++ b/src/agentcad/guide.py
-@@ -85,6 +85,11 @@
+@@ -85,6 +85,13 @@
  - Use `agentcad render FILE --view top,front,right,iso` when orientation or a
    feature location is unclear. In a project, `agentcad context` reports the
    runtime, build root, current version, and recovery state.
@@ -757,10 +780,12 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +  diameter and depth, all in one answer. It also has the material, the
 +  tolerances, and which parts sit in each other with how much play. Look at the
 +  PNG that it returns too: it has the same names for the holes (H1, H2).
++  `agentcad drawing [SOURCE] --exploded` shows all parts pulled apart, with a
++  number and a name for each.
  - **Hollow / internal cavity questions ("it doesn't look empty"):** Never
    reassure from source-script intent alone, and never modify a valid design just
    to make a preview look hollow. Inspect the exact displayed project/revision's
-@@ -111,6 +116,11 @@
+@@ -111,6 +118,11 @@
  - Write the acceptance checklist in working notes or `requirements.md` so it
    remains visible while building. Give every item a planned measurement,
    structural check, comparison, or visual review; do not rely on memory alone.
@@ -772,7 +797,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  - If the prompt names measurable holes, bores, or cylindrical bosses, write
    them into `spec.json` before building:
    ```json
-@@ -551,8 +561,7 @@
+@@ -551,8 +563,7 @@
    show_object(result)   # Part holding two solids: base + land, not fused
    ```
  - For OCP internals (`gp_Pnt`, `BRepPrimAPI`, etc.), import manually.
@@ -782,7 +807,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  
  ## Key commands
  
-@@ -561,7 +570,7 @@
+@@ -561,7 +572,7 @@
  | Command | Purpose |
  |---------|---------|
  | `agentcad init --name NAME` | Initialize project |
@@ -791,15 +816,16 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  | `agentcad recover VERSION_DIR` | Validate and reconcile interrupted history without deleting files |
  | `agentcad docs [SECTION]` | Read runtime-aware built-in documentation |
  | `agentcad instructions install` | Refresh this guide in AGENTS.md/CLAUDE.md |
-@@ -573,6 +582,7 @@
+@@ -573,6 +584,8 @@
  | `agentcad inspect STEP [--cavity]` | Bounded topology, orientation, IDs, cavity/hollowness evidence, risk, and validation |
  | `agentcad measure STEP` | Overall dimensions and feature sizes |
  | `agentcad render STEP --view SPEC [--section AXIS[=MM]]` | Render orientation, underside (`bottom,lower_iso`), and B-rep cutaway evidence |
 +| `agentcad drawing [SOURCE] [--part ID]` | Dimensions of each part as numbers (JSON) and as an A4 drawing (PNG, SVG, 1:1 PDF), with material and fits |
++| `agentcad drawing [SOURCE] --exploded` | One picture of all parts, pulled apart and numbered, with a parts list. Not to scale |
  | `agentcad parts list REF` | List captured parts and stable part identities |
  | `agentcad parts show REF ID` | Isolate one versioned part |
  
-@@ -775,8 +785,6 @@
+@@ -775,8 +788,6 @@
  
  def guide_body(runtime: str) -> str:
      """The canonical operating guide, without any surface-specific wrapper."""
@@ -847,7 +873,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
      Saved STEP versions issue typed geometry IDs by default.
      Use inspect with report=True or entity_id to inspect the result without re-importing.
      Reports/images are prepared on request; dry runs do not issue IDs.
-@@ -1019,6 +1018,47 @@
+@@ -1019,6 +1018,56 @@
  
  
  @mcp.tool(annotations=_WRITE_IDEMPOTENT)
@@ -856,6 +882,8 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +    source: str = "current",
 +    parts: str | None = None,
 +    whole: bool = False,
++    exploded: bool = False,
++    along: Literal["x", "y", "z"] | None = None,
 +    images: bool = True,
 +    build_dir: str | None = None,
 +) -> dict:
@@ -878,6 +906,9 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        parts: Comma-separated ids of the parts to draw. Without it, each part
 +            gets a drawing, up to 24. parts[] of a run has the ids.
 +        whole: Draw the whole model as one part.
++        exploded: Draw one picture of all parts instead, pulled apart along an axis and
++            numbered, with a parts list. It is not to scale and has no dimensions.
++        along: Axis for exploded: x, y or z. Without it, the command chooses one.
 +        images: Attach the drawings as pictures, four at most.
 +        build_dir: Optional artifact/history root, relative to the project root.
 +            Overrides agentcad.toml for this call only. Use returned artifact paths.
@@ -888,6 +919,10 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +            args.extend(["--part", part_id.strip()])
 +    if whole:
 +        args.append("--whole")
++    if exploded:
++        args.append("--exploded")
++    if along:
++        args.extend(["--along", along])
 +    return _invoke(_build_args(args, build_dir), cwd=cwd)
 +
 +
@@ -895,7 +930,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  def export(step_file: str, formats: str, cwd: str, build_dir: str | None = None) -> dict:
      """Export a STEP file to mesh formats (stl, glb, obj).
  
-@@ -1473,12 +1513,11 @@
+@@ -1473,12 +1522,11 @@
      cwd: str | None = None,
      build_dir: str | None = None,
  ) -> dict:
@@ -910,7 +945,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          cwd: Optional source project directory for runtime-aware documentation.
          build_dir: Optional artifact/history root, relative to the project root.
              Overrides agentcad.toml for this call only.
-@@ -1494,6 +1533,9 @@
+@@ -1494,6 +1542,9 @@
  @mcp.tool(annotations=_READ_ONLY)
  def context(cwd: str, build_dir: str | None = None, experimental_changes: bool = False) -> dict:
      """Show project state, including interrupted-version recovery candidates.

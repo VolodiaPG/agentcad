@@ -80,6 +80,8 @@ IDs to retrieve specific surfaces and edges before editing the saved baseline.
   diameter and depth, all in one answer. It also has the material, the
   tolerances, and which parts sit in each other with how much play. Look at the
   PNG that it returns too: it has the same names for the holes (H1, H2).
+  `agentcad drawing [SOURCE] --exploded` shows all parts pulled apart, with a
+  number and a name for each.
 - **Hollow / internal cavity questions ("it doesn't look empty"):** Never
   reassure from source-script intent alone, and never modify a valid design just
   to make a preview look hollow. Inspect the exact displayed project/revision's
@@ -573,6 +575,7 @@ sharing choice after restarting.
 | `agentcad measure STEP` | Overall dimensions and feature sizes |
 | `agentcad render STEP --view SPEC [--section AXIS[=MM]]` | Render orientation, underside (`bottom,lower_iso`), and B-rep cutaway evidence |
 | `agentcad drawing [SOURCE] [--part ID]` | Dimensions of each part as numbers (JSON) and as an A4 drawing (PNG, SVG, 1:1 PDF), with material and fits |
+| `agentcad drawing [SOURCE] --exploded` | One picture of all parts, pulled apart and numbered, with a parts list. Not to scale |
 | `agentcad parts list REF` | List captured parts and stable part identities |
 | `agentcad parts show REF ID` | Isolate one versioned part |
 

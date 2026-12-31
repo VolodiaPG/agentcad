@@ -1,0 +1,145 @@
+// Where the parts of a model go in an exploded view: along one axis, far enough that no part hides in another.
+//
+// The viewer has the same rules in `data/viewer.render.texts/viewer.html`, because its pages also work without this program.
+// A change here needs the same change there. `parity/technical_drawings.py` and `tests/test_viewer_explode_browser.py` compare both with the same model.
+namespace drawing.explode
+
+/// Two parts that are in line with each other along an axis, and on how many rays along it which one is above.
+@derive(Copy)
+pub struct Pair {
+    axis: u64,
+    first: u64,
+    second: u64,
+    above: i64,
+    below: i64,
+    /// Rays on which neither part can leave without meeting the other.
+    blocked: i64,
+    shared: i64,
+}
+
+pub struct Layout {
+    axis: u64,
+    /// How far each part moves up the axis.
+    by: Vec<f64>,
+}
+
+/// The space between two parts, as a share of the longest side of the model.
+priv const GAP: f64 = 0.06
+/// Parts that are closer than this share touch each other.
+priv const TOUCH: f64 = 0.001
+/// Fewer rays than this share are chance: the meshes of round parts are not exact.
+priv const CHANCE: f64 = 0.05
+
+/// The longest side of the box around all boxes.
+priv fn longest(boxes: [[[f64; 2]; 3]]) -> f64 {
+    let out: f64 = 0.0
+    for a in 0..3u64 {
+        let (low, high): (f64, f64) = (std.f64.INFINITY, -std.f64.INFINITY)
+        for box in boxes {
+            low = low.min(box[a][0])
+            high = high.max(box[a][1])
+        }
+        out = out.max(high - low)
+    }
+    out
+}
+
+pub fn tolerance(boxes: [[[f64; 2]; 3]]) -> f64 { longest(boxes) * TOUCH }
+
+/// How much space is between two boxes along an axis. Below 0, they overlap.
+priv fn space(a: [[f64; 2]; 3], b: [[f64; 2]; 3], axis: u64) -> f64 { (a[axis][0] - b[axis][1]).max(b[axis][0] - a[axis][1]) }
+
+priv fn volume(b: [[f64; 2]; 3]) -> f64 { (b[0][1] - b[0][0]) * (b[1][1] - b[1][0]) * (b[2][1] - b[2][0]) }
+
+/// Whether the first part of a pair is the lower one.
+priv fn first_is_lower(boxes: [[[f64; 2]; 3]], pair: Pair, touch: f64) -> bool {
+    let (a, b) = (boxes[pair.first], boxes[pair.second])
+    let axis = pair.axis
+    if a[axis][1] <= b[axis][0] + touch && a[axis][0] < b[axis][0] { return true }
+    if b[axis][1] <= a[axis][0] + touch && b[axis][0] < a[axis][0] { return false }
+    // A board in an open housing is above its floor, although the middle of the housing is higher.
+    if (pair.above - pair.below).abs().to_f64() > pair.shared.to_f64() * CHANCE { return pair.below > pair.above }
+    let (low, high) = (a[axis][0] + a[axis][1], b[axis][0] + b[axis][1])
+    if (low - high).abs() > touch { return low < high }
+    // The smaller part comes out of the larger one.
+    volume(a) >= volume(b)
+}
+
+/// The parts from the lowest to the highest. If parts hold each other in a ring, it breaks where the fewest are in the way.
+priv fn order(boxes: [[[f64; 2]; 3]], over: [Vec<u64>], axis: u64) -> Vec<u64> {
+    let below: Vec<i64> = [0i64 for _ in boxes]
+    for upper in over { for j in upper { below[j] += 1 } }
+    let left: Vec<u64> = [i for i in 0..boxes.len()]
+    let out: Vec<u64> = []
+    while !left.is_empty() {
+        let best: u64 = 0
+        for k in 1..left.len() {
+            let (a, b) = (left[k], left[best])
+            let (high, low) = (boxes[a][axis][0] + boxes[a][axis][1], boxes[b][axis][0] + boxes[b][axis][1])
+            if below[a] < below[b] || (below[a] == below[b] && high < low) { best = k }
+        }
+        let next = seq.remove(mut left, best)
+        for j in over[next] { below[j] -= 1 }
+        out.push(next)
+    }
+    out
+}
+
+/// How far each part moves up one axis. Parts that touch get a gap, and a part takes those above it along.
+pub fn along(boxes: [[[f64; 2]; 3]], pairs: [Pair], axis: u64) -> Vec<f64> {
+    let (touch, gap) = (tolerance(boxes), longest(boxes) * GAP)
+    let over: Vec<Vec<u64>> = [Vec<u64>.new() for _ in boxes]
+    let lined: Vec<Vec<u64>> = [Vec<u64>.new() for _ in boxes]
+    for pair in pairs {
+        if pair.axis != axis { continue }
+        if first_is_lower(boxes, pair, touch) { over[pair.first].push(pair.second) } else { over[pair.second].push(pair.first) }
+        lined[pair.first].push(pair.second)
+        lined[pair.second].push(pair.first)
+    }
+    let by: Vec<f64> = [0.0f64 for _ in boxes]
+    let done: Vec<bool> = [false for _ in boxes]
+    for j in order(boxes, over, axis) {
+        for i in lined[j] {
+            if !done[i] { continue }
+            let space = boxes[j][axis][0] - boxes[i][axis][1]
+            by[j] = by[j].max(by[i] + (if space <= touch { gap - space } else { 0.0 }))
+        }
+        done[j] = true
+    }
+    by
+}
+
+/// The axis along which the parts come apart best: the fewest get stuck, and the fewest stay together. The vertical one wins a tie.
+priv fn best_axis(boxes: [[[f64; 2]; 3]], pairs: [Pair]) -> u64 {
+    let touch = tolerance(boxes)
+    let trouble: [f64; 3] = [0.0; 3]
+    let lined: [i64; 3] = [0; 3]
+    for pair in pairs {
+        if pair.shared > 0 { trouble[pair.axis] += pair.blocked.to_f64() / pair.shared.to_f64() }
+        if (seq.all([0u64, 1, 2], { a => space(boxes[pair.first], boxes[pair.second], a) <= touch })) { lined[pair.axis] += 1 }
+    }
+    let together: i64 = 0
+    for i in 0..boxes.len() { for j in i + 1..boxes.len() { if (seq.all([0u64, 1, 2], { a => space(boxes[i], boxes[j], a) <= touch })) { together += 1 } } }
+    let best: u64 = 2
+    for axis in [0u64, 1] {
+        if trouble[axis] + (together - lined[axis]).to_f64() < trouble[best] + (together - lined[best]).to_f64() - 0.25 { best = axis }
+    }
+    best
+}
+
+pub fn layout(boxes: [[[f64; 2]; 3]], pairs: [Pair], wanted: Option<u64>) -> Layout {
+    let axis = wanted ?? best_axis(boxes, pairs)
+    Layout { axis, by: along(boxes, pairs, axis) }
+}
+
+/// Asks the geometry library which part is above which.
+pub fn pairs_of(shapes: [i64], boxes: [[[f64; 2]; 3]]) -> Result<Vec<Pair>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sides: Vec<json.Json> = [json.Json.Arr([json.arr([box[a][0], box[a][1]]) for a in 0..3u64]) for box in boxes]
+    let answer = render.ask("explode_pairs", [("shapes", json.arr(shapes)), ("boxes", .Arr(sides)), ("tolerance", .Float(tolerance(boxes)))])?
+    let out: Vec<Pair> = []
+    for row in answer.at("pairs").items() {
+        let n: Vec<i64> = [v.int() ?? 0 for v in row.items()]
+        out.push(Pair { axis: n[0].to_u64(), first: n[1].to_u64(), second: n[2].to_u64(), above: n[3], below: n[4], blocked: n[5], shared: n[6] })
+    }
+    .Ok(out)
+}

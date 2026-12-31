@@ -85,6 +85,7 @@ To draw more input, run `blood test --seeds 1000`.
 agentcad drawing                          # every part of the current version
 agentcad drawing v3 --part bracket        # one part of version 3
 agentcad drawing housing.step --whole     # a STEP file, drawn as one part
+agentcad drawing --exploded               # all parts in one picture, pulled apart
 ```
 
 The files go to the `drawings` folder of the version. The SVG and the PNG show the front, top and left view with their dimensions, and a picture. The PDF is for a printer. It has A4 pages, and its views are in true size (1:1) if you print it at 100 %. The title block says how wide the frame is, so you can measure whether your printer kept the scale. If a part does not fit on one page in true size, the first page shows all views at a smaller scale, and the next pages show each view in true size, cut into pieces if needed. Neighboring pieces have the same line with two diamonds on it. Cut one piece at this line, and lay it on the other so that the diamonds meet. The lines stay away from the centers of holes where the paper has room for that. A part that needs more than 60 pages gets no PDF.
@@ -115,6 +116,10 @@ tolerance_mm = 0.02
 A part takes the values of `[production]` that it does not state itself. But if it states another process, it takes none of them, because tolerances, settings and notes belong to a process.
 
 The drawing shows these values above its title block, and its data has them too. `agentcad context`, which an agent reads first, has them as `production`. With the tolerances of both parts, the data also has the least and the most play of a fit, and a warning if the parts may not go together. `agentcad docs production` has all keys.
+
+`--exploded` makes one A4 page with a picture of all parts, pulled apart along one axis. Each part has a number, and a list has the names and materials. The picture is not to scale. The program chooses the axis along which the parts come apart best, and `--along x`, `y` or `z` sets another one. A part can pass through another one on its way, so the picture is no proof that the parts can be assembled.
+
+The `Explode` button in the viewer does the same with the 3D model, with a slider for the distance. It also works in a page that you open as a file. Comments stay at their places on the parts. The button is not in Overlay and Spec check, because these need the parts at their real places. The rules for the distances are in `src/drawing/explode.blood` and again in `viewer.html`, so change both together.
 
 In the live viewer, click `Drawing` below the model, or the sheet of paper in the row of a part. The service makes the drawing at that moment, and shows it with links to the four files. A version that was built before this feature has a page without these buttons, so use the command for it.
 

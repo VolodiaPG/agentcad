@@ -2492,6 +2492,45 @@
      "flag_value": null
     },
     {
+     "name": "exploded",
+     "option": true,
+     "type": "bool",
+     "required": false,
+     "nargs": 1,
+     "multiple": false,
+     "default": false,
+     "opts": [
+      "--exploded"
+     ],
+     "off": [],
+     "flag": true,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null
+    },
+    {
+     "name": "along",
+     "option": true,
+     "type": "choice",
+     "required": false,
+     "nargs": 1,
+     "multiple": false,
+     "default": null,
+     "opts": [
+      "--along"
+     ],
+     "off": [],
+     "flag": false,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null,
+     "choices": [
+      "x",
+      "y",
+      "z"
+     ]
+    },
+    {
      "name": "build_dir",
      "option": true,
      "type": "text",
@@ -2510,7 +2549,7 @@
      "metavar": "PATH"
     }
    ],
-   "help": "Usage: agentcad drawing [OPTIONS] [SOURCE]\n\n  Draw each part on A4 paper: front, top and left view with dimensions.\n\n  SOURCE is a version (current, latest, 3, v3, a label, or a version\n  directory) or a STEP file. It is the current version if you omit it.\n\n  Each part gets a PDF for a printer, an SVG, a PNG and a JSON file with the\n  data in the drawings/ folder of the version. The views in the PDF are in\n  true size (1:1). Print it at 100 %, without \"fit to page\". If a part is\n  larger than the paper, the first page shows all views at a smaller scale,\n  and the next pages show each view in true size, on several sheets that you\n  put together.\n\n  The answer also has the dimensions as numbers in the coordinates of the\n  model: size, flat faces, holes with their centers and depths, round bodies,\n  rounded edges, and which bodies sit in the holes of other parts. It has the\n  material, the process and the tolerances that agentcad.toml states. See\n  `agentcad docs drawing` and `agentcad docs production`.\n\nOptions:\n  --part ID         Draw only this part. Repeat for more parts. `agentcad\n                    parts list REF` shows the ids.\n  --whole           Draw the whole model as one part.\n  --build-dir PATH  Artifact/history root. Relative to the project root;\n                    overrides agentcad.toml build_dir, then defaults to the\n                    project root. See docs artifacts.\n  --help            Show this message and exit.",
+   "help": "Usage: agentcad drawing [OPTIONS] [SOURCE]\n\n  Draw each part on A4 paper: front, top and left view with dimensions.\n\n  SOURCE is a version (current, latest, 3, v3, a label, or a version\n  directory) or a STEP file. It is the current version if you omit it.\n\n  Each part gets a PDF for a printer, an SVG, a PNG and a JSON file with the\n  data in the drawings/ folder of the version. The views in the PDF are in\n  true size (1:1). Print it at 100 %, without \"fit to page\". If a part is\n  larger than the paper, the first page shows all views at a smaller scale,\n  and the next pages show each view in true size, on several sheets that you\n  put together.\n\n  --exploded makes one page instead: a picture of all parts, pulled apart and\n  numbered, with a list of the parts. It is not to scale.\n\n  The answer also has the dimensions as numbers in the coordinates of the\n  model: size, flat faces, holes with their centers and depths, round bodies,\n  rounded edges, and which bodies sit in the holes of other parts. It has the\n  material, the process and the tolerances that agentcad.toml states. See\n  `agentcad docs drawing` and `agentcad docs production`.\n\nOptions:\n  --part ID         Draw only this part. Repeat for more parts. `agentcad\n                    parts list REF` shows the ids.\n  --whole           Draw the whole model as one part.\n  --exploded        Draw all parts in one picture, pulled apart and numbered.\n                    It is not to scale.\n  --along [x|y|z]   Axis along which --exploded pulls the parts apart. Without\n                    it, the command chooses one.\n  --build-dir PATH  Artifact/history root. Relative to the project root;\n                    overrides agentcad.toml build_dir, then defaults to the\n                    project root. See docs artifacts.\n  --help            Show this message and exit.",
    "callback": true
   },
   {

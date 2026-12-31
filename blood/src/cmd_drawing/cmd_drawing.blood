@@ -124,8 +124,8 @@ priv fn whole(shape: i64, name: str) -> Part { Part { id: "whole", name: text.co
 priv fn not_found(ids: [str]) -> str { "The STEP file has no shape where the version's saved data has ${text.join(["'$id'" for id in ids], ", ")}." }
 
 /// Every part of the model that the file has, and a warning if these aren't all its saved parts. `as_one` asks for parts
-/// that make up the whole model.
-priv fn parts_of(source: Source, shape: i64, as_one: bool) -> Result<(Vec<Part>, Option<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// that make up the whole model, and `exploded` is for the words of the warning.
+priv fn parts_of(source: Source, shape: i64, as_one: bool, exploded: bool) -> Result<(Vec<Part>, Option<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if source.parts.is_empty() {
         let found = solids(shape, source.title)?
         let warning: Option<str> = if found.len() > 1 { .Some(UNNAMED.clone()) } else { .None }
@@ -143,7 +143,7 @@ priv fn parts_of(source: Source, shape: i64, as_one: bool) -> Result<(Vec<Part>,
     }
     if lost.is_empty() { return .Ok((out, .None)) }
     if as_one || out.is_empty() { return .Ok(([whole(shape, source.title)], .Some(NOT_MATCHED.clone()))) }
-    .Ok((out, .Some("${not_found(lost)} The other parts have drawings, but they don't show fits with a part that is missing.")))
+    .Ok((out, .Some("${not_found(lost)} ${if exploded { "The exploded view doesn't show a part that is missing." } else { "The other parts have drawings, but they don't show fits with a part that is missing." }}")))
 }
 
 /// A path as the answer shows it: from the current folder if the file is below it.
@@ -230,33 +230,48 @@ priv const HOW_TO_READ: [(str, str); 6] = [
     ("null", "Nobody stated this value. Ask, and do not guess."),
 ]
 
+/// Writes the pages of a drawing. The answer has the path of each file, and of the JSON file, which isn't there yet.
+priv fn write_pages(source: Source, id: str, name: str, sheet: drawing.page.Page, document: Option<drawing.page.Document>) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let base = paths.join(source.folder, "${source.prefix}${cmd_viewer.parts_view.slug([id.clone()])}")
+    let outputs = json.obj([])
+    if document is .Some(pages) {
+        written("$base.pdf", drawing.pdf.write(pages))?
+        outputs.set("pdf", .Str(shown("$base.pdf")))
+    }
+    written("$base.svg", text.bytes(drawing.svg.write(name, sheet)))?
+    outputs.set("svg", .Str(shown("$base.svg")))
+    drawing.picture.write(sheet, "$base.png")?
+    outputs.set("png", .Str(shown("$base.png")))
+    outputs.set("json", .Str(shown("$base.json")))
+    .Ok(outputs)
+}
+
+/// Writes the JSON file of a drawing. It goes with the others, so it names them without a folder.
+priv fn write_data(source: Source, entry: json.Json, how_to_read: [(str, str)]) -> Result<(), str> needs { std.sys.Fs } {
+    let file = json.obj([("made_by", .Str("agentcad drawing")), ("units", .Str("mm")), ("model", .Str(source.shown.clone())), ("how_to_read", json.obj([(key.clone(), .Str(said.clone())) for (key, said) in how_to_read]))])
+    file.update(entry.clone())
+    let outputs = entry.at("outputs")
+    file.set("outputs", json.obj([(kind.clone(), .Str((paths.name(path.str() ?? "") ?? "").to_owned())) for (kind, path) in outputs.entries()]))
+    written(outputs.str_at("json") ?? "", text.bytes("${file.dumps_indent(2)}\n"))
+}
+
 /// Draws one part and writes its files. The answer is the part's entry and its warnings.
 priv fn draw(source: Source, part: Part, features: drawing.features.Features, move about: About) -> Result<(json.Json, Vec<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let title = drawing.sheet.Title { name: part.name.clone(), source: source.shown.clone(), facts: about.captions }
     let made = drawing.of(part.shape, features, title)?
-    let base = paths.join(source.folder, "${source.prefix}${cmd_viewer.parts_view.slug([part.id.clone()])}")
-    let outputs = json.obj([])
-    let pages: Vec<json.Json> = []
     let warnings: Vec<str> = [found for fit in about.fits if fit.warning() is .Some(found)]
     let cut = drawing.sheet.cut_facts(title, made.sheet.page.width)
     if !cut.is_empty() { warnings.push("The sheet of part '${part.id}' has no room for all of this: ${text.join(cut, ", ")}. Shorten it in agentcad.toml, or read it in the JSON file.") }
-    match made.printed {
-        .Some(printed) => {
-            written("$base.pdf", drawing.pdf.write(printed.document))?
-            outputs.set("pdf", .Str(shown("$base.pdf")))
-            pages = printed.pages.clone()
-        }
-        .None => warnings.push("Part '${part.id}' has no PDF, because its views in true size need more than ${drawing.sheet.MOST_PAGES} A4 pages. The SVG and the PNG show it at ${made.sheet.scale}.")
+    let (pages, document): (Vec<json.Json>, Option<drawing.page.Document>) = match move made.printed {
+        .Some(printed) => (printed.pages, .Some(printed.document))
+        .None => ([], .None)
     }
-    written("$base.svg", text.bytes(drawing.svg.write(part.name, made.sheet.page)))?
-    outputs.set("svg", .Str(shown("$base.svg")))
-    drawing.picture.write(made.sheet.page, "$base.png")?
-    outputs.set("png", .Str(shown("$base.png")))
-    outputs.set("json", .Str(shown("$base.json")))
+    if document.is_none() { warnings.push("Part '${part.id}' has no PDF, because its views in true size need more than ${drawing.sheet.MOST_PAGES} A4 pages. The SVG and the PNG show it at ${made.sheet.scale}.") }
+    let outputs = write_pages(source, part.id, part.name, made.sheet.page, document)?
     let out = json.obj([("part_id", .Str(part.id.clone())), ("name", .Str(part.name.clone()))])
     out.update(about.entry)
     out.update(json.obj([
-        ("outputs", outputs.clone()),
+        ("outputs", outputs),
         ("sheet", json.obj([
             ("scale", .Str(made.sheet.scale.clone())),
             ("views", json.arr(made.sheet.views.clone())),
@@ -266,11 +281,7 @@ priv fn draw(source: Source, part: Part, features: drawing.features.Features, mo
     ]))
     out.update(features.json())
     out.set("fits", .Arr([fit.json() for fit in about.fits]))
-    // The file goes with the others, so it names them without a folder.
-    let file = json.obj([("made_by", .Str("agentcad drawing")), ("units", .Str("mm")), ("model", .Str(source.shown.clone())), ("how_to_read", json.obj([(key.clone(), .Str(said.clone())) for (key, said) in HOW_TO_READ]))])
-    file.update(out.clone())
-    file.set("outputs", json.obj([(kind.clone(), .Str((paths.name(path.str() ?? "") ?? "").to_owned())) for (kind, path) in outputs.entries()]))
-    written("$base.json", text.bytes("${file.dumps_indent(2)}\n"))?
+    write_data(source, out, HOW_TO_READ)?
     .Ok((out, warnings))
 }
 
@@ -288,6 +299,45 @@ priv fn draw_whole(source: Source, model: Model, shape: i64) -> Result<(json.Jso
     let about = about_whole(source, model, features)
     for fit in about.fits { for part in [fit.hole.part.clone(), fit.body.part.clone()] { features.remarks.push(fit.remark(part)) } }
     draw(source, whole(shape, source.title), features, about)
+}
+
+/// What the file of an exploded view explains.
+priv const HOW_TO_READ_EXPLODED: [(str, str); 3] = [
+    ("exploded_view", "The parts are pulled apart along one axis, so that each of them is visible. The picture is not to scale, and the parts are not where they belong. parts[] has the numbers in the picture."),
+    ("moved_mm", "How far the picture moves the part up the axis in exploded_along. To put the parts together, move each part back by this distance. It is not a real direction of assembly: nothing makes sure that a real part can move that way."),
+    ("null", "Nobody stated this value. Ask, and do not guess."),
+]
+
+/// Draws every part of the model beside its place. The answer is the entry and its warnings.
+priv fn draw_exploded(source: Source, model: Model, wanted: Option<u64>) -> Result<(json.Json, Vec<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let facts: Vec<json.Json> = [model.facts(part.id) for part in model.parts]
+    let rows: Vec<drawing.sheet.Row> = [drawing.sheet.Row { name: model.parts[i].name.clone(), material: (facts[i].str_at("material") ?? "").to_owned() } for i in 0..facts.len()]
+    let title = drawing.sheet.Title { name: source.title.clone(), source: source.shown.clone(), facts: project.production.captions(facts) }
+    let shapes: Vec<i64> = [part.shape for part in model.parts]
+    let made = drawing.exploded(shapes, model.boxes, rows, wanted, title)?
+    let document = drawing.page.Document { title: source.title.clone(), pages: [made.page.clone()], shared: [] }
+    let outputs = write_pages(source, "exploded", source.title, made.page, .Some(document))?
+    let out = json.obj([
+        ("part_id", .Str("exploded")),
+        ("name", .Str(source.title.clone())),
+        ("production", if model.production.is_some() { project.production.shared(facts) } else { json.Json.Null }),
+        ("outputs", outputs),
+        ("sheet", json.obj([("scale", .Str("not to scale")), ("views", json.arr(["exploded"]))])),
+        ("pdf_pages", .Arr([json.obj([("page", .Int(1)), ("view", .Str("exploded")), ("scale", .Str("not to scale"))])])),
+        ("exploded_along", .Str(drawing.features.AXES[made.axis].clone())),
+        ("parts", .Arr([json.obj([
+            ("number", .Int(i.to_i64() + 1)),
+            ("part_id", .Str(model.parts[i].id.clone())),
+            ("name", .Str(model.parts[i].name.clone())),
+            ("production", facts[i].clone()),
+            ("moved_mm", .Float(pyfmt.round(made.by[i], 3))),
+        ]) for i in 0..facts.len()])),
+    ])
+    write_data(source, out, HOW_TO_READ_EXPLODED)?
+    let warnings: Vec<str> = []
+    let hidden: Vec<str> = ["'${model.parts[i].id}'" for i in 0..facts.len() if !made.visible[i]]
+    if !hidden.is_empty() { warnings.push("Other parts cover ${text.join(hidden, ", ")} in the exploded view. Try another axis with --along.") }
+    .Ok((out, warnings))
 }
 
 priv fn written(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
@@ -316,6 +366,11 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     if as_one && !wanted.is_empty() {
         fail stopped(mut ctx, "--whole and --part can't be used together.", [("next_actions", json.arr(["agentcad drawing --help"]))])
     }
+    let exploded = args.flag("exploded")
+    if exploded && (as_one || !wanted.is_empty()) {
+        fail stopped(mut ctx, "--exploded shows every part, so it can't be used together with --whole or --part.", [("next_actions", json.arr(["agentcad drawing --help"]))])
+    }
+    if args.given("along") && !exploded { fail stopped(mut ctx, "--along needs --exploded.", [("next_actions", json.arr(["agentcad drawing --help"]))]) }
     let source = find(mut ctx, args.str("source") ?? "current")?
     let shape = match render.load_cad_shape(source.step) {
         .Ok(found) => found
@@ -327,7 +382,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
         ]))
     }
     let warnings: Vec<str> = []
-    let (parts, warning) = match parts_of(source, shape, as_one) { .Ok(v) => v, .Err(message) => fail stopped(mut ctx, message) }
+    let (parts, warning) = match parts_of(source, shape, as_one, exploded) { .Ok(v) => v, .Err(message) => fail stopped(mut ctx, message) }
     if warning is .Some(message) && !as_one { warnings.push(message) }
     let ids: Vec<str> = [part.id.clone() for part in parts]
     let missing: Vec<str> = [id.clone() for id in wanted if !seq.contains(ids, id)]
@@ -342,7 +397,11 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
             [("available_ids", json.arr(ids)), ("warnings", json.arr(warnings))],
         )
     }
-    if wanted.is_empty() && !as_one && parts.len() > MOST_PARTS {
+    if exploded && parts.len() < 2 { fail stopped(mut ctx, "An exploded view needs at least two parts, and '${source.shown}' has one.", [("warnings", json.arr(warnings))]) }
+    if exploded && parts.len() > drawing.sheet.MOST_ROWS {
+        fail stopped(mut ctx, "The model has ${parts.len()} parts. An exploded view has room for ${drawing.sheet.MOST_ROWS}.")
+    }
+    if wanted.is_empty() && !as_one && !exploded && parts.len() > MOST_PARTS {
         fail stopped(
             mut ctx,
             "The model has ${parts.len()} parts. A call without --part draws at most $MOST_PARTS. Name the parts with --part, or draw the model as one with --whole.",
@@ -360,7 +419,17 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     }
     if (try std.sys.Fs.make_dir_all(source.folder)) is .Err(e) { fail stopped(mut ctx, "cannot make ${source.folder}: ${files.reason(e)}") }
     let drawings: Vec<json.Json> = []
-    if as_one {
+    if exploded {
+        let axis: Option<u64> = if args.str("along") is .Some(name) { seq.position(drawing.features.AXES, { one => one == name }) } else { .None }
+        let model = match move Model.new(parts, production) { .Ok(found) => found, .Err(message) => fail stopped(mut ctx, message) }
+        match move draw_exploded(source, model, axis) {
+            .Ok((entry, more)) => {
+                drawings.push(entry)
+                warnings.append_move(more)
+            }
+            .Err(message) => fail stopped(mut ctx, message)
+        }
+    } else if as_one {
         match move draw_whole(source, Model { boxes: [], features: [], production, parts }, shape) {
             .Ok((entry, more)) => {
                 drawings.push(entry)
