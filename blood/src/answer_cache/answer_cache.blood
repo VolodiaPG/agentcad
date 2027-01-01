@@ -1,0 +1,43 @@
+// Keeps the answers to slow questions about shapes, such as how far two parts are from each other. So a model that is built
+// again without a change, or with a change of a few parts only, doesn't compute the others again.
+//
+// The cache is `~/.cache/agentcad/answers`. A file's name is the SHA-256 of the question and of the shapes' whole content,
+// so a shape that differs in one digit never finds an old answer, and all projects share the cache. Any failure here only
+// means that the answer is computed.
+namespace answer_cache
+
+/// Change this number when the kernel answers one of the questions in another way.
+priv const EDITION: str = "1"
+
+/// An answer that came faster is computed each time. It is hardly slower than reading a file.
+priv const SLOW_NS: u64 = 100_000_000
+
+/// A question about shapes, asked at the time `started`, in ns.
+pub struct Question {
+    file: Option<str>,
+    started: u64,
+}
+
+pub fn ask(name: str, shapes: [geom_base.Shape]) -> Question needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let answer = kernel.call("shape_digest", json.obj([("shapes", json.arr([shape.at0 for shape in shapes]))]))
+    let digest = if answer.ok() is .Some(found) { found.str_at("digest").cloned() } else { Option<str>.None }
+    let file: Option<str> = match (step_cache.folder("answers"), digest) {
+        (.Some(folder), .Some(digest)) => .Some(paths.join(folder, sha256.hex(text.bytes("$EDITION $name $digest"))))
+        _ => .None
+    }
+    Question { file, started: std.sys.Clock.now() }
+}
+
+/// The answer from an earlier time.
+pub fn Question.known(question: Question) -> Option<json.Json> needs { std.sys.Fs } {
+    let said = (try files.read_text(question.file?)).ok()?
+    let found = json.parse(said).ok()?
+    if found.is_obj() { .Some(found) } else { .None }
+}
+
+/// Keeps the answer, if it took long.
+pub fn Question.keep(question: Question, answer: json.Json) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let .Some(file) = question.file else { return }
+    if std.sys.Clock.now() - question.started < SLOW_NS { return }
+    step_cache.put(file, { temporary => (try files.write(temporary, answer.dumps())).is_ok() })
+}

@@ -189,6 +189,16 @@ A shape is kept only if it loads exactly as it was, to the last digit. Shapes wi
 
 `parity/step_cache.py` makes sure that the answers, pictures and meshes are the same with and without the cache.
 
+## Kept answers about shapes
+
+Two questions can take many minutes for a large model: how much space all parts fill together, and how far the parts are from each other. So `run` and the other commands keep each answer that took more than 0.1 seconds in `~/.cache/agentcad/answers`. If you build a model again without a change, they read the answers from there. If you change one part, they compute the distances of that part and the volume of the whole model again, and read the other distances.
+
+The script itself runs each time. The name of a cache file is the SHA-256 of the question and of the exact shapes, so a part that differs in any digit never gets an old answer. You can delete the folder at any time. It has the same limits as the folder for STEP files.
+
+If you change how the kernel answers one of these questions, change `EDITION` in `src/answer_cache` too. Otherwise, old answers stay in use.
+
+`parity/answer_cache.py` makes sure that the results are the same with and without these answers, and that a part that moved gets new ones.
+
 ## Differences from the Python package
 
 The comparisons keep the answers equal to Python's. The native program differs on purpose in these points:

@@ -148,7 +148,7 @@ priv struct Compared {
     comparison: Option<compare.Comparison>,
 }
 
-priv fn load(path: str) -> Result<(geom_base.Shape, json.Json), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn load(path: str) -> Result<(geom_base.Shape, json.Json), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let shape = geom_step.load(text.copy(path), .None)?
     let metrics = geom_metrics.compute(shape, true)?
     .Ok((shape, metrics))
@@ -209,7 +209,7 @@ priv fn compare_files(mut ctx: project.Ctx, ref1: str, ref2: str, file_a: str, f
     ctx.emit(response)
 }
 
-priv fn with_second(file_b: str, move a: (geom_base.Shape, json.Json)) -> Result<((geom_base.Shape, json.Json), (geom_base.Shape, json.Json)), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok((a, load(file_b)?)) }
+priv fn with_second(file_b: str, move a: (geom_base.Shape, json.Json)) -> Result<((geom_base.Shape, json.Json), (geom_base.Shape, json.Json)), str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } { .Ok((a, load(file_b)?)) }
 
 /// `_find_step_path`
 priv fn step_of(ctx: project.Ctx, entry: json.Json, meta: json.Json) -> Option<str> needs { std.sys.Fs } fails { project.Stop } {

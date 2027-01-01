@@ -163,7 +163,7 @@ pub struct Part {
 }
 
 /// `part_connections`: sets `connection` on each public part and returns the warnings.
-pub fn part_connections(raw: [Part], mut public: [json.Json], tolerance_mm: f64, overlaps: ([geom_base.Shape], [(u64, u64)]) -> Vec<json.Json>) -> Result<Vec<str>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn part_connections(raw: [Part], mut public: [json.Json], tolerance_mm: f64, overlaps: ([geom_base.Shape], [(u64, u64)]) -> Vec<json.Json>) -> Result<Vec<str>, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let shapes: Vec<geom_base.Shape> = [p.shape for p in raw]
     let ids: Vec<json.Json> = [json.Json.Int(s.at0) for s in shapes]
     let gaps = kernel.call("geom_box_gaps", json.obj([("shapes", .Arr(ids))]))?
@@ -189,8 +189,13 @@ pub fn part_connections(raw: [Part], mut public: [json.Json], tolerance_mm: f64,
             if nearest is .Some((d, n)) { if bound > d || (bound == d && j >= n) { break } }
             let key = if i < j { (i, j) } else { (j, i) }
             if !distances.contains(key) {
-                let answer = kernel.call("geom_distance", json.obj([("a", .Int(raw[key.0].shape.at0)), ("b", .Int(raw[key.1].shape.at0))]))
-                distances.insert(key, if answer.ok() is .Some(a) { a.num_at("distance") } else { .None })
+                let question = answer_cache.ask("distance", [raw[key.0].shape, raw[key.1].shape])
+                let answer = question.known()
+                if answer.is_none() {
+                    answer = kernel.call("geom_distance", json.obj([("a", .Int(raw[key.0].shape.at0)), ("b", .Int(raw[key.1].shape.at0))])).ok()
+                    if answer is .Some(found) && found.has("distance") { question.keep(found) }
+                }
+                distances.insert(key, if answer is .Some(a) { a.num_at("distance") } else { .None })
             }
             match seq.flat(distances.get_cloned(key)) {
                 .None => { unavailable = true }

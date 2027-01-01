@@ -32,7 +32,7 @@ pub fn kernel_check(shape: geom_base.Shape) -> Result<(bool, Vec<json.Json>), st
 }
 
 /// `compute_metrics`.
-pub fn compute(shape: geom_base.Shape, check_validity: bool) -> Result<json.Json, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn compute(shape: geom_base.Shape, check_validity: bool) -> Result<json.Json, str> needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let bbox = geom_base.ask("geom_tight_box", shape, [])?
     let bb = json.obj([("x", compute_pair(bbox, 0)), ("y", compute_pair(bbox, 1)), ("z", compute_pair(bbox, 2))])
     let dims = json.obj([
@@ -40,13 +40,26 @@ pub fn compute(shape: geom_base.Shape, check_validity: bool) -> Result<json.Json
         ("y", .Float(compute_size(bbox, 1))),
         ("z", .Float(compute_size(bbox, 2))),
     ])
-    let volume_shape = shape
+    let props: Option<json.Json> = .None
     let measurement: Option<json.Json> = .None
     let warnings: Vec<json.Json> = []
     if (geom_base.ask("geom_solid_count", shape, [])?.int_at("solids") ?? 0) >= 2 {
-        match occupied_shape(shape, "metrics") {
-            .Ok(s) => {
-                volume_shape = s
+        // To count overlapping solids once takes minutes for a large assembly.
+        let question = answer_cache.ask("occupied volume", [shape])
+        props = question.known()
+        let occupied: Result<(), str> = if props.is_some() { .Ok(()) } else {
+            match occupied_shape(shape, "metrics") {
+                .Ok(s) => {
+                    let found = geom_base.ask("geom_volume", s, [])?
+                    question.keep(found)
+                    props = .Some(found)
+                    .Ok(())
+                }
+                .Err(why) => .Err(why)
+            }
+        }
+        match occupied {
+            .Ok(_) => {
                 measurement = .Some(json.obj([("status", .Str("success")), ("basis", .Str("occupied_space"))]))
             }
             .Err(why) => {
@@ -55,7 +68,7 @@ pub fn compute(shape: geom_base.Shape, check_validity: bool) -> Result<json.Json
             }
         }
     }
-    let props = geom_base.ask("geom_volume", volume_shape, [])?
+    let props = match props { .Some(found) => found, .None => geom_base.ask("geom_volume", shape, [])? }
     let volume = geom_base.round4(geom_base.num(props, "volume"))
     if volume == 0.0 { volume = 0.0 }
     let com = geom_base.xyz4(geom_base.point(props.get("center")))

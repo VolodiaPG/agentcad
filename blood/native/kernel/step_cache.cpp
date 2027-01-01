@@ -10,6 +10,7 @@
 #include <BRep_TEdge.hxx>
 #include <BRep_TFace.hxx>
 #include <BRep_TVertex.hxx>
+#include <BinTools.hxx>
 #include <BinTools_ShapeSet.hxx>
 #include <Geom2d_BSplineCurve.hxx>
 #include <Geom2d_BezierCurve.hxx>
@@ -231,6 +232,21 @@ static Json step_cache_write(const Json& q) {
   catch (const std::exception&) { return no; }
 }
 static Register r1("step_cache_write", step_cache_write);
+
+// {shapes} -> {digest}: the SHA-256 of everything that the shapes consist of, with their meshes and the version of
+// OpenCascade (src/answer_cache)
+static Json shape_digest(const Json& q) {
+  std::string all = HEAD;
+  for (auto& id : q.at("shapes").items) {
+    std::ostringstream out;
+    BinTools::Write(kept(Json::object().set("shape", id.integer())), out, true, false, BinTools_FormatVersion_CURRENT);
+    all += digest(out.str());
+  }
+  std::string hex;
+  for (unsigned char c : digest(all)) { hex += "0123456789abcdef"[c >> 4]; hex += "0123456789abcdef"[c & 15]; }
+  return Json::object().set("digest", hex);
+}
+static Register r3("shape_digest", shape_digest);
 
 // {path} -> {shape}, or {} if there is no such file or it isn't whole
 static Json step_cache_read(const Json& q) {

@@ -68,7 +68,7 @@ priv fn identity(raw: [json.Json]) -> Vec<(str, str)> {
 }
 
 /// The part entries and groups of the response, from what the script showed.
-priv fn describe_parts(raw: [json.Json], shapes: [geom_base.Shape], whole: geom_base.Shape, metrics: json.Json, mut warnings: Vec<json.Json>) -> (Vec<Shown>, Vec<json.Json>) needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { cmd_run.Fail } {
+priv fn describe_parts(raw: [json.Json], shapes: [geom_base.Shape], whole: geom_base.Shape, metrics: json.Json, mut warnings: Vec<json.Json>) -> (Vec<Shown>, Vec<json.Json>) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { cmd_run.Fail } {
     let ids = identity(raw)
     let groups: Vec<json.Json> = []
     let memberships: Vec<Option<str>> = []
