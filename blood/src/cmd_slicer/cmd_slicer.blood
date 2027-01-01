@@ -1,0 +1,252 @@
+// `agentcad slicer`: files of a model for a 3D printer's slicer, with the settings that agentcad.toml recommends for each
+// part. It opens an installed slicer too. The Python package has no such command.
+namespace cmd_slicer
+
+priv const COMMAND: str = "slicer"
+priv const FORMATS: [str; 4] = ["3mf", "stl", "step", "obj"]
+
+/// How far a mesh may be from the real surface, in mm, and the largest angle between neighboring pieces, in radians.
+/// Finer than for the viewer: 0.02 mm is less than a printer can show.
+priv const DEFLECTION: f64 = 0.02
+priv const ANGLE: f64 = 0.2
+
+/// The space between parts on the plate, and how wide a row of them gets before the next one starts. Both in mm.
+priv const GAP: f64 = 5.0
+priv const ROW: f64 = 200.0
+
+/// A slicer that can open the files.
+priv struct App {
+    /// For `--open`.
+    id: str,
+    name: str,
+    /// The application on a Mac, and the command on Linux.
+    mac: str,
+    linux: str,
+}
+
+priv fn known() -> Vec<App> {
+    [
+        App { id: "pancakeslicer", name: "PancakeSlicer", mac: "PancakeSlicer", linux: "pancakeslicer" },
+        App { id: "orcaslicer", name: "OrcaSlicer", mac: "OrcaSlicer", linux: "orca-slicer" },
+        App { id: "bambustudio", name: "Bambu Studio", mac: "BambuStudio", linux: "bambu-studio" },
+        App { id: "prusaslicer", name: "PrusaSlicer", mac: "PrusaSlicer", linux: "prusa-slicer" },
+        App { id: "cura", name: "UltiMaker Cura", mac: "UltiMaker Cura", linux: "cura" },
+    ]
+}
+
+/// Where this computer has the slicer.
+priv fn App.path(app: App) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !std.os.macos() { return std.sys.which(app.linux, .AllowScripts) }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    for folder in ["/Applications", "/Applications/Original Prusa Drivers", "/Applications/Nix Apps", paths.join(home, "Applications"), paths.join(home, "Applications/Home Manager Apps")] {
+        let path = paths.join(folder, "${app.mac}.app")
+        if files.is_dir(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// Starts the slicer with a file. It goes on when this program ends.
+priv fn App.start(app: App, path: str, file: str) -> bool needs { host.C } {
+    if std.os.macos() { return (match host.capture(["/usr/bin/open", "-a", text.copy(path), text.copy(file)], []) { .Ok((status, _)) => status == 0, .Err(_) => false }) }
+    host.spawn_detached([text.copy(path), text.copy(file)], "/", "/dev/null").is_ok()
+}
+
+priv fn stopped(mut ctx: project.Ctx, move message: str, move extra: Vec<(str, json.Json)> = []) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } { cmd_drawing.source.stopped(mut ctx, COMMAND, message, extra) }
+
+/// A value of `--set` as agentcad.toml has it.
+priv fn value_of(said: str) -> json.Json {
+    if said == "true" || said == "false" { return .Bool(said == "true") }
+    if text.any_char(said, { c => !(text.is_digit(c) || c == '.' || c == '-') }) { return .Str(text.copy(said)) }
+    if text.int(said) is .Some(number) { return .Int(number) }
+    if text.float(said) is .Some(number) && number.is_finite() { return .Float(number) }
+    .Str(text.copy(said))
+}
+
+/// The settings to write, with null for those to take away.
+priv fn changes_of(args: cmdline.Args) -> Result<json.Json, str> {
+    let out = json.obj([])
+    for pair in args.list("settings") {
+        let (key, said) = text.split_once(pair, "=") ?? (pair.clone(), "")
+        let value = value_of(pyfmt.strip(said))
+        let key = pyfmt.strip(key).to_owned()
+        if project.production.slicer_problem(key, value) is .Some(why) { return .Err("The setting '$pair' $why. Write a setting as KEY=VALUE, such as wall_loops=4.") }
+        out.set(key, value)
+    }
+    for key in args.list("unset") {
+        if out.has(key) { return .Err("--set and --unset both name '$key'.") }
+        out.set(key, .Null)
+    }
+    .Ok(out)
+}
+
+/// How far each part moves, so that it lies on the plate and no two of them touch.
+priv fn placed(boxes: [[[f64; 2]; 3]]) -> Vec<json.Json> {
+    let out: Vec<json.Json> = []
+    let (x, y, deepest): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for box in boxes {
+        let (width, depth) = (box[0][1] - box[0][0], box[1][1] - box[1][0])
+        if x > 0.0 && x + width > ROW {
+            x = 0.0
+            y += deepest + GAP
+            deepest = 0.0
+        }
+        out.push(json.arr([x - box[0][0], y - box[1][0], -box[2][0]]))
+        x += width + GAP
+        deepest = deepest.max(depth)
+    }
+    out
+}
+
+/// Writes one file with these parts. The answer is the ids of parts whose mesh has gaps, which only the 3MF tells.
+priv fn write(format: str, file: str, title: str, shape: i64, parts: [cmd_drawing.source.Part], settings: [json.Json]) -> Result<Vec<str>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if format != "3mf" {
+        let chosen = geom_base.Shape { at0: shape }
+        match format {
+            "step" => geom_step.write_step(chosen, file)?
+            "stl" => geom_export.stl(chosen, file, DEFLECTION)?
+            _ => geom_export.obj(chosen, file, DEFLECTION)?
+        }
+        return .Ok([])
+    }
+    let boxes: Vec<[[f64; 2]; 3]> = []
+    for part in parts { boxes.push(render.sheet.tight_box(part.shape)?) }
+    let places = placed(boxes)
+    let objects: Vec<json.Json> = [json.obj([
+        ("shape", .Int(parts[i].shape)),
+        ("name", .Str(parts[i].name.clone())),
+        ("move", places[i].clone()),
+        ("settings", json.obj([(key.clone(), .Str(project.production.slicer_text(value))) for (key, value) in settings[i].entries()])),
+    ]) for i in 0..parts.len()]
+    let answer = render.ask("geom_3mf", [("path", .Str(text.copy(file))), ("title", .Str(text.copy(title))), ("deflection", .Float(DEFLECTION)), ("angle", .Float(ANGLE)), ("objects", .Arr(objects))])?
+    let closed = answer.at("closed").items()
+    .Ok([parts[i].id.clone() for i in 0..parts.len() if !(seq.get(closed, i) is .Some(.Bool(true)))])
+}
+
+/// One part of the answer: what is known about printing it. `slicer` has every setting that applies, and `own` those
+/// that agentcad.toml states for this part itself.
+priv fn about(id: str, name: str, production: Option<json.Json>, move own: json.Json) -> json.Json {
+    let facts = if production is .Some(all) { project.production.of_part(all, id) } else { json.Json.Null }
+    let slicer = facts.at("slicer")
+    json.obj([
+        ("part_id", .Str(text.copy(id))),
+        ("name", .Str(text.copy(name))),
+        ("material", facts.at("material").to_owned()),
+        ("process", facts.at("process").to_owned()),
+        ("notes", facts.at("notes").to_owned()),
+        ("slicer", if slicer.is_obj() { slicer.to_owned() } else { json.obj([]) }),
+        ("own", own),
+    ])
+}
+
+pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { project.Stop } {
+    let help = ("next_actions", json.arr(["agentcad slicer --help"]))
+    let only_settings = args.flag("settings_only")
+    if only_settings && (args.given("formats") || args.given("open_with")) { fail stopped(mut ctx, "--settings-only makes no file, so it can't be used together with --format or --open.", [help]) }
+    let formats: Vec<str> = []
+    for one in cmd_export.parse_formats((args.str("formats") ?? "3mf").lower()) { if !seq.contains(formats, one) { formats.push(one.clone()) } }
+    if formats.is_empty() || seq.any(formats, { one => !text.among(one, FORMATS) }) {
+        fail stopped(mut ctx, "--format must name one or more of ${text.join(FORMATS, ", ")}.", [help])
+    }
+    let changes = match changes_of(args) { .Ok(found) => found, .Err(why) => fail stopped(mut ctx, why, [help]) }
+    let source = cmd_drawing.source.find(mut ctx, COMMAND, "print", args.str("source") ?? "current")?
+    let of_version = !source.version.entries().is_empty()
+    if !changes.entries().is_empty() && !of_version {
+        fail stopped(mut ctx, "agentcad.toml has settings only for the parts of a version, and '${source.shown}' is a STEP file of its own.", [("next_actions", json.arr(["agentcad context"]))])
+    }
+
+    // Everything that can be wrong is looked at before something is written.
+    let wanted = args.list("part_ids")
+    let saved: Vec<str> = [versioning.py_str(part.at("id")) for part in source.parts]
+    let unknown: Vec<str> = [id.clone() for id in wanted if !seq.contains(saved, id)]
+    if of_version && !unknown.is_empty() { fail stopped(mut ctx, "No part has the id ${text.join(["'$id'" for id in unknown], ", ")}.", [("available_ids", json.arr(saved))]) }
+    let installed: Vec<(App, str)> = [(app.clone(), path) for app in known() if app.path() is .Some(path)]
+    let slicer: Option<(App, str)> = match args.str("open_with") {
+        .None => .None
+        .Some(asked) => {
+            let found = seq.find(installed, { one => asked == "auto" || one.0.id == asked }).cloned()
+            if found.is_none() {
+                let named = seq.find(known(), { app => app.id == asked }).map({ move app => app.name.clone() }) ?? "A slicer that agentcad knows"
+                fail stopped(mut ctx, "$named is not installed on this computer.", [("slicers", json.arr([one.0.id.clone() for one in installed])), ("next_actions", json.arr(["agentcad slicer ${text.copy(args.str("source") ?? "current")} --format 3mf"]))])
+            }
+            found
+        }
+    }
+    let root = ctx.layout.project_root.clone()
+    if !changes.entries().is_empty() {
+        if project.production.change_slicer(root, wanted, changes) is .Err(why) { fail stopped(mut ctx, why, [("next_actions", json.arr(["agentcad docs production"]))]) }
+    }
+    let nothing = json.obj([])
+    let production: Option<json.Json> = .None
+    let every_part = nothing.clone()
+    if of_version {
+        match project.production.read(root) {
+            .Ok(found) => { production = found }
+            .Err(why) => fail stopped(mut ctx, why, [("next_actions", json.arr(["agentcad docs production"]))])
+        }
+        every_part = project.production.own_slicer(root, .None).ok() ?? nothing.clone()
+    }
+
+    let out = json.obj([("command", .Str(COMMAND.clone())), ("status", .Str("success")), ("source", .Str(cmd_drawing.source.shown(source.step)))])
+    out.update(source.version.clone())
+    out.set("every_part", every_part)
+    let slicers: Vec<json.Json> = [json.obj([("id", .Str(app.id.clone())), ("name", .Str(app.name.clone()))]) for (app, _) in installed]
+    if only_settings {
+        let rows: Vec<json.Json> = []
+        for part in source.parts {
+            let id = versioning.py_str(part.at("id"))
+            if wanted.is_empty() || seq.contains(wanted, id) { rows.push(about(id, part.str_at("name") ?? id, production, project.production.own_slicer(root, .Some(id.clone())).ok() ?? nothing.clone())) }
+        }
+        out.update(json.obj([("parts", .Arr(rows)), ("slicers", .Arr(slicers)), ("warnings", .Arr([]))]))
+        ctx.emit(out)
+        return
+    }
+
+    let shape = match render.load_cad_shape(source.step) {
+        .Ok(found) => found
+        .Err(why) => fail stopped(mut ctx, why, [("suggestion", .Str("Re-export from your CAD tool. The file is possibly incomplete or corrupted."))])
+    }
+    let (found, lost) = match cmd_drawing.source.parts_of(source, shape) { .Ok(both) => both, .Err(why) => fail stopped(mut ctx, why) }
+    let ids: Vec<str> = [part.id.clone() for part in found]
+    let missing: Vec<str> = [id.clone() for id in if wanted.is_empty() { lost } else { wanted } if !seq.contains(ids, id)]
+    // A file that lacks a part without a word would be printed like that.
+    if !missing.is_empty() {
+        if of_version { fail stopped(mut ctx, cmd_drawing.source.not_found(missing), [("available_ids", json.arr(ids))]) }
+        fail stopped(mut ctx, "No part has the id ${text.join(["'$id'" for id in missing], ", ")}.", [("available_ids", json.arr(ids))])
+    }
+    let all = wanted.is_empty() || seq.all(ids, { id => seq.contains(wanted, id) })
+    let parts: Vec<cmd_drawing.source.Part> = [part for part in move found if all || seq.contains(wanted, part.id)]
+    let rows: Vec<json.Json> = []
+    for part in parts {
+        let own = if of_version { project.production.own_slicer(root, .Some(part.id.clone())).ok() ?? nothing.clone() } else { nothing.clone() }
+        rows.push(about(part.id, part.name, production, own))
+    }
+    // The other formats hold the parts where the model has them.
+    let chosen = if all { shape } else {
+        match render.ask("geom_gather", [("shapes", json.arr([part.shape for part in parts]))]) { .Ok(made) => made.int_at("shape") ?? shape, .Err(why) => fail stopped(mut ctx, why) }
+    }
+    if (try std.sys.Fs.make_dir_all(source.folder)) is .Err(e) { fail stopped(mut ctx, "cannot make ${source.folder}: ${files.reason(e)}") }
+    let named = if all && parts.len() > 1 { "model" } else { cmd_viewer.parts_view.slug([part.id.clone() for part in parts]) }
+    let base = paths.join(source.folder, "${source.prefix}$named")
+    let outputs = json.obj([])
+    let warnings: Vec<str> = []
+    let settings: Vec<json.Json> = [row.at("slicer").to_owned() for row in rows]
+    // A slicer opens the 3MF if there is one, because only that has the settings.
+    let opened = ""
+    for format in formats {
+        let file = "$base.$format"
+        match write(format, file, source.shown, chosen, parts, settings) {
+            .Ok(open) => if !open.is_empty() { warnings.push("The surface of ${text.join(["'$id'" for id in open], ", ")} has gaps or parts of it overlap, so a slicer can fill it wrongly. Look at the layers before you print it.") }
+            .Err(why) => fail stopped(mut ctx, "Could not write ${format.upper()}: $why", [("outputs", outputs)])
+        }
+        outputs.set(format, .Str(cmd_drawing.source.shown(file)))
+        if opened.is_empty() || format == "3mf" { opened = file }
+    }
+    if !text.among("3mf", formats) && seq.any(settings, { one => one.truthy() }) { warnings.push("Only a 3MF file has the slicer settings. ${text.join([format.upper() for format in formats], " and ")} has the shape alone.") }
+    out.update(json.obj([("parts", .Arr(rows)), ("outputs", outputs), ("slicers", .Arr(slicers))]))
+    if slicer is .Some((app, path)) {
+        if !app.start(path, paths.absolute(opened)) { fail stopped(mut ctx, "Could not start ${app.name}. Open the file yourself.", [("outputs", out.at("outputs").to_owned())]) }
+        out.set("opened_with", .Str(app.name.clone()))
+    }
+    out.set("warnings", json.arr(warnings))
+    ctx.emit(out)
+}

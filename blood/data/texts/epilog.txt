@@ -170,6 +170,11 @@ COMMAND REFERENCE: RENDER, EXPORT, AND REVIEW
     overview at a smaller scale. SOURCE is a version or a STEP file (default:
     current). Repeat --part for more parts, or use --whole for the whole model.
 
+  agentcad slicer [SOURCE] [--part ID] [--format LIST] [--open APP]
+    Make a 3MF for a 3D printer's slicer, with the slicer settings that
+    agentcad.toml has for each part, and open it there. --set KEY=VALUE writes
+    a setting. --format 3mf,stl,step,obj chooses the files.
+
   agentcad export STEP --format stl,glb,obj
     Export one or more mesh formats. GLB auto-colors individual solids.
 
@@ -284,7 +289,7 @@ COMMAND REFERENCE: PROJECT AND INTEGRATIONS
   agentcad docs [SECTION] [--runtime ENGINE]
     Read the full built-in documentation or one section. Useful sections include
     quickstart, preamble, commands, workflow, recovery, render, drawing,
-    production, measure, check-spec, inspect, parts, editing, helpers, patterns, runtimes,
+    production, slicer, measure, check-spec, inspect, parts, editing, helpers, patterns, runtimes,
     feedback, and mcp.
 
   agentcad instructions install

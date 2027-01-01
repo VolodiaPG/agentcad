@@ -243,7 +243,8 @@ priv fn project_get(service: Service, tabs: std.sync.Mutex<Tabs>, request: viewe
     if record.at("revision_artifacts").get(rest) is .Some(item) {
         return page(kept(change_geometry.working.artifact(root_of(record)?, item))?)
     }
-    if text.strip_prefix(rest, "drawings/") is .Some(drawing) { return saved_drawing(record, drawing)? }
+    if text.strip_prefix(rest, "drawings/") is .Some(drawing) { return saved_file(record, drawing, "drawings", DRAWINGS, "Drawing")? }
+    if text.strip_prefix(rest, "print/") is .Some(file) { return saved_file(record, file, "print", PRINTS, "File")? }
     if between(rest, "views/", "/viewer.html") is .Some(id) && is_name(id, 80, true) { return saved_view(record, id)? }
     // Only this exact registered snapshot: never a source, a listing or a redirected link.
     page(kept(try files.read(version_page(record, between(rest, "artifacts/", "/viewer.html") ?? "", error)?))?)
@@ -263,15 +264,19 @@ priv fn version_page(record: json.Json, number: str, say: (i64, str) -> Answer) 
 /// The formats of a drawing.
 priv const DRAWINGS: [(str, str); 4] = [("json", "application/json"), ("png", "image/png"), ("svg", "image/svg+xml"), ("pdf", "application/pdf")]
 
-/// `<version>/<file>`: a drawing that `drawing_post` made.
-priv fn saved_drawing(record: json.Json, wanted: str) -> Answer needs { std.sys.Fs } fails { Stop } {
+/// The files for a slicer and other programs.
+priv const PRINTS: [(str, str); 4] = [("3mf", "model/3mf"), ("stl", "model/stl"), ("step", "model/step"), ("obj", "model/obj")]
+
+/// `<version>/<file>`: a file of one of these kinds that `drawing_post` or `slicer_post` made in the version's `folder`.
+priv fn saved_file(record: json.Json, wanted: str, folder: str, kinds: [(str, str)], what: str) -> Answer needs { std.sys.Fs } fails { Stop } {
     let (number, name) = text.split_once(wanted, "/") ?? ("", "")
-    let kind = seq.find(DRAWINGS, { one => name.ends_with(".${one.0}") })
-    if name.starts_with(".") || text.any_char(name, { c => !(text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.') }) { return error(404, "Unknown drawing") }
-    let .Some(kind) = kind else { return error(404, "Unknown drawing") }
-    let file = paths.join(paths.beside(version_page(record, number, error)?, "drawings"), name)
-    if paths.resolve(file) != file { return error(403, "Drawing path changed") }
-    if !files.is_file(file) { return error(404, "Unknown drawing") }
+    let unknown = "Unknown ${what.lower()}"
+    let kind = seq.find(kinds, { one => name.ends_with(".${one.0}") })
+    if name.starts_with(".") || text.any_char(name, { c => !(text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.') }) { return error(404, unknown) }
+    let .Some(kind) = kind else { return error(404, unknown) }
+    let file = paths.join(paths.beside(version_page(record, number, error)?, folder), name)
+    if paths.resolve(file) != file { return error(403, "$what path changed") }
+    if !files.is_file(file) { return error(404, unknown) }
     Answer { status: 200, kind: kind.1.clone(), body: kept(try files.read(file))? }
 }
 
@@ -297,13 +302,53 @@ priv fn drawing_post(service: Service, mut connection: viewer_server.http.Connec
             _ => return message(400, "Drawing request must name a part")
         }
     }
-    let ran = match host.run(words, root, []) { .Ok(ran) => ran, .Err(_) => return message(503, "Could not start the drawing command") }
-    let .Ok(made) = json.parse(text.lossy(ran.out)) else { return message(503, "The drawing command stopped without an answer") }
-    if !text.is(made.str_at("status"), "success") { return message(400, made.str_at("message") ?? "The drawing command failed") }
+    let made = command_answer(words, root, "drawing")?
     let drawing = made.at("drawings").items()[0].clone()
     let links = json.obj([])
     for (format, path) in drawing.at("outputs").entries() { links.set(format, .Str("/projects/$token/drawings/$number/${text.last_part(path.str() ?? "", "/") ?? ""}")) }
     answer(200, json.obj([("drawing", drawing), ("links", links), ("warnings", made.at("warnings").to_owned())]))
+}
+
+/// The answer of an agentcad command that succeeded.
+priv fn command_answer(words: [str], root: str, name: str) -> json.Json needs { host.C } fails { Stop } {
+    let ran = match host.run(words, root, []) { .Ok(ran) => ran, .Err(_) => fail Stop.Say(message(503, "Could not start the $name command")) }
+    let .Ok(made) = json.parse(text.lossy(ran.out)) else { fail Stop.Say(message(503, "The $name command stopped without an answer")) }
+    if !text.is(made.str_at("status"), "success") { fail Stop.Say(message(400, (made.str_at("message").cloned()) ?? "The $name command failed")) }
+    made
+}
+
+/// Shows or changes the slicer settings of a version, or makes a file of its parts and opens it in a slicer. `parts` has
+/// the ids, or is null for all of them. `settings` changes agentcad.toml, and null takes a setting away. Without a
+/// `format`, no file is made.
+priv fn slicer_post(service: Service, mut connection: viewer_server.http.Connection, request: viewer_server.http.Request, token: str) -> Answer needs { host.C, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { Stop } {
+    let record = read_record(service, token)? ?? json.Json.Null
+    let root = silent(try guarded(request, token, record, "X-AgentCAD-Review-Token", "Slicer", [], message))?
+    let payload = large_body(mut connection, request, "Slicer request is too large or empty", message)?
+    let number = if payload.int_at("version") is .Some(number) { "$number" } else { "" }
+    if record.at("versions").str_at(number).is_none() { return message(404, "This version isn't in the live viewer. Use `agentcad slicer` for it.") }
+    let _ = version_page(record, number, message)?
+    let words: Vec<str> = [kept(try std.sys.Process.self_path())?, "slicer", "v$number", "--build-dir", root.clone()]
+    if !payload.at("parts").is_null() {
+        if payload.at("parts").items().is_empty() { return message(400, "Choose at least one part") }
+        for part in payload.at("parts").items() {
+            let .Some(id) = part.str() else { return message(400, "Slicer request must name its parts") }
+            seq.append(mut words, ["--part", id.to_owned()])
+        }
+    }
+    for (key, value) in payload.at("settings").entries() {
+        match value {
+            .Null => seq.append(mut words, ["--unset", key.clone()])
+            .Str(said) => seq.append(mut words, ["--set", "$key=$said"])
+            _ => return message(400, "A setting must be text")
+        }
+    }
+    if payload.str_at("format") is .Some(format) { seq.append(mut words, ["--format", format.to_owned()]) } else { words.push("--settings-only") }
+    if payload.str_at("open") is .Some(app) { seq.append(mut words, ["--open", app.to_owned()]) }
+    let made = command_answer(words, root, "slicer")?
+    let links = json.obj([])
+    for (format, path) in made.at("outputs").entries() { links.set(format, .Str("/projects/$token/print/$number/${text.last_part(path.str() ?? "", "/") ?? ""}")) }
+    made.set("links", links)
+    answer(200, made)
 }
 
 priv fn saved_view(record: json.Json, id: str) -> Answer needs { std.sys.Fs } fails { Stop } {
@@ -453,6 +498,7 @@ priv fn answer_post(service: Service, tabs: std.sync.Mutex<Tabs>, mut connection
     if project_ is .Some((token, rest)) {
         if rest == "feedback/policy" || rest == "feedback/diagnostics" { return feedback_post(service, mut connection, request, token, rest)? }
         if rest == "drawing" { return drawing_post(service, mut connection, request, token)? }
+        if rest == "slicer" { return slicer_post(service, mut connection, request, token)? }
         if text.strip_prefix(rest, "review/") is .Some(operation) { return review_post(service, mut connection, request, token, operation)? }
     }
     let invalid = error(400, "Invalid request")

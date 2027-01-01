@@ -70,6 +70,7 @@ priv fn run_command(name: str, mut ctx: project.Ctx, args: cmdline.Args) needs {
         "review show" => cmd_review.show(mut ctx, args)?
         "review submit" => cmd_review.submit(mut ctx, args)?
         "run" => cmd_run.run(mut ctx, args)?
+        "slicer" => cmd_slicer.run(mut ctx, args)?
         "skill install" => cmd_setup.skill_install(mut ctx, args)?
         "skill show" => cmd_setup.skill_show(mut ctx, args)?
         "subscribe" => cmd_feedback.subscribe(mut ctx, args)?

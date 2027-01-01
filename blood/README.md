@@ -26,6 +26,7 @@ Run these commands in the folder above. Without the variable, the program uses t
 | `native/*.c` | System calls that Blood's library does not have |
 | `data` | The texts that the programs contain. `embed.sh` turns them into Blood source files in `texts`. The viewer's `viewer.html`, `page.html` and `favicon.svg` are originals: edit them here, and the Python package reads them too. The scripts in `tools` write most other texts from the Python package, without its passages about CadQuery |
 | `src/drawing`, `src/cmd_drawing` | Technical drawings and their command |
+| `src/cmd_slicer` | Files for the slicer of a 3D printer |
 | `parity` | The comparison with the Python CLI, and the checks of the technical drawings |
 | `tools` | Scripts that extract texts and options from the Python package |
 
@@ -127,6 +128,33 @@ The views follow ISO 128 in first-angle projection. Only faces and holes along t
 
 `parity/technical_drawings.py` makes parts of known size, and compares the numbers, the lines in the PDF and the answers of the viewer with that size.
 
+## Files for a slicer
+
+In the live viewer, click `Print` below the model. The window lets you choose parts, change their slicer settings, and open them in a slicer on your computer. It can also save them as 3MF, STL, STEP or OBJ. The command does the same:
+
+```sh
+agentcad slicer                                      # every part of the current version, as a 3MF
+agentcad slicer v3 --part hub --open pancakeslicer   # one part, opened in PancakeSlicer
+agentcad slicer --part hub --set wall_loops=5        # write a setting for it to agentcad.toml
+```
+
+The settings are in `agentcad.toml`, beside the material. An agent can recommend them there, and you change the same ones in the viewer:
+
+```toml
+[production.slicer]              # for every part
+wall_loops = 3
+sparse_infill_density = "20%"
+
+[production.parts.hub.slicer]    # what is different for the part `hub`
+wall_loops = 5                   # the screws pull on it
+```
+
+The names are those of PancakeSlicer and OrcaSlicer. The 3MF has one object for each part, with the settings of that part. The parts lie next to each other on the plate, turned as the model has them. PancakeSlicer reads these settings. Other slicers open the shapes, but they can ignore the settings. The printer, the filament and the temperatures are not in the file, so choose them in the slicer. `agentcad docs slicer` has all keys.
+
+agentcad finds PancakeSlicer, OrcaSlicer, Bambu Studio, PrusaSlicer and UltiMaker Cura. If your PancakeSlicer runs on a server, save the 3MF and drop it on its page.
+
+`parity/slicer.py` makes sure that the meshes are closed and have the right volume, that the settings get into the file, and that a change to `agentcad.toml` keeps its other lines.
+
 ## Images
 
 The native program draws on the GPU. Its images differ from Python's in a few edge pixels, because Python draws in software. The `projection_comparison` values of `run` and `diff` are counted from such images, so their last digit can differ too. If there is no GPU, as on most virtual machines, the program also draws in software. Set `AGENTCAD_SOFTWARE_RENDERING=1` to ask for that, for example to get exactly Python's pixels.
@@ -159,6 +187,7 @@ The comparisons keep the answers equal to Python's. The native program differs o
 | `run` with a retry key | The key stays unused if the folder has no project |
 | `promote` | If a project has no accepted version, the answer says "This project has no accepted version." |
 | Uploads of `feedback` | Every status from 200 to 299 counts as sent, and redirects are not followed. The error gives the status without the service's own reason |
+| `slicer` | Only the native program has this command and the `Print` button in the viewer. The copy of the Python package has it only as options and texts |
 | `drawing` | Only the native program has this command, its MCP tool and the buttons in the viewer. The copy of the Python package has them only as options and texts |
 | Labels in images | Letters are placed as Pillow does without HarfBuzz |
 | Image viewer of the MCP server | It also shows an `inspect` image that belongs to no single entity. Python's viewer fails there |

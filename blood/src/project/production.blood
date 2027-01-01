@@ -6,14 +6,20 @@
 //     tolerance_mm = 0.2              # plus or minus
 //     hole_tolerance_mm = [-0.2, 0]   # lowest and highest difference
 //
+//     [production.slicer]             # settings for the slicer, by the names that it gives them
+//     wall_loops = 3
+//
 //     [production.parts.hub]          # what is different for one part
 //     material = "PETG"
+//
+//     [production.parts.hub.slicer]   # these settings differ, and the part takes the others from above
+//     wall_loops = 5
 //
 // Tolerances, settings and notes belong to a process. So a part that states another process takes nothing from the table of
 // every part: a turned shaft doesn't have the holes of a 3D printer.
 namespace project.production
 
-priv const FACTS: [str; 6] = ["material", "process", "tolerance_mm", "hole_tolerance_mm", "process_settings", "notes"]
+priv const FACTS: [str; 7] = ["material", "process", "tolerance_mm", "hole_tolerance_mm", "process_settings", "slicer", "notes"]
 
 /// A difference in mm, or its limits.
 priv fn limits(value: json.Json) -> Option<json.Json> {
@@ -41,6 +47,10 @@ priv fn facts(table: json.Json, name: str) -> Result<json.Json, str> {
         } else if key == "process_settings" {
             if !value.is_obj() { return .Err("process_settings in [$name] must be a table, such as { layer_height_mm = 0.2 }") }
             out.set(key, value.clone())
+        } else if key == "slicer" {
+            if !value.is_obj() { return .Err("slicer in [$name] must be a table, such as [$name.slicer] with wall_loops = 3 in it") }
+            for (setting, wanted) in value.entries() { if slicer_problem(setting, wanted) is .Some(why) { return .Err("[$name.slicer] $why") } }
+            out.set(key, value.clone())
         } else {
             let stated = pyfmt.strip(value.str() ?? "")
             if stated.is_empty() { return .Err("$key in [$name] must be text") }
@@ -48,6 +58,28 @@ priv fn facts(table: json.Json, name: str) -> Result<json.Json, str> {
         }
     }
     .Ok(out)
+}
+
+priv fn one_line(said: str) -> bool { !said.is_empty() && !text.any_char(said, { c => text.is_control(c) }) }
+
+/// What is wrong with a setting for the slicer. The names themselves belong to the slicer, so nobody checks them here.
+pub fn slicer_problem(key: str, value: json.Json) -> Option<str> {
+    if key.is_empty() || text.any_char(key, { c => !(text.is_ascii_alnum(c) || c == '_') }) { return .Some("has the key '$key'. A key has only letters, digits and underscores, such as wall_loops") }
+    match value {
+        .Bool(_) | .Int(_) => .None
+        .Float(number) if number.is_finite() => .None
+        .Str(said) if one_line(said) => .None
+        _ => .Some("has no usable value for '$key'. A value is a number, true, false, or text in one line")
+    }
+}
+
+/// A setting as the slicer's own files write it.
+pub fn slicer_text(value: json.Json) -> str {
+    match value {
+        .Bool(on) => if on { "1" } else { "0" }
+        .Str(said) => said.clone()
+        other => if other.num() is .Some(number) { pyfmt.general_digits(number, 12) } else { "" }
+    }
 }
 
 /// All facts: those of the first table that states them, and null for the others.
@@ -78,7 +110,13 @@ priv fn stated(config: str) -> Result<Option<json.Json>, str> needs { std.sys.Fs
             let found = facts(one, "production.parts.$id")?
             let (its, usual) = (found.at("process").str() ?? "", common.at("process").str() ?? "")
             let another = !its.is_empty() && !usual.is_empty() && its != usual
-            parts.set(id, if another { filled([found]) } else { filled([found, common.clone()]) })
+            let all = if another { filled([found.clone()]) } else { filled([found.clone(), common.clone()]) }
+            if !another && found.at("slicer").is_obj() && common.at("slicer").is_obj() {
+                let settings = common.at("slicer").to_owned()
+                settings.update(found.at("slicer").to_owned())
+                all.set("slicer", settings)
+            }
+            parts.set(id, all)
         }
     }
     .Ok(.Some(json.obj([("every_part", filled([common])), ("parts", parts)])))
@@ -129,4 +167,112 @@ priv fn shown(parts: [json.Json], same: json.Json, key: str) -> str {
         .Null => if (seq.all(parts, { p => p.at(key).is_null() })) { "not stated" } else { "differs by part" }
         found => limits_text(found)
     }
+}
+
+/// The header of the table with the slicer settings of one part, or of every part.
+priv fn slicer_path(part: Option<str>) -> Vec<str> { if part is .Some(id) { ["production", "parts", id.clone(), "slicer"] } else { ["production", "slicer"] } }
+
+priv fn bare(key: str) -> bool { !key.is_empty() && !text.any_char(key, { c => !(text.is_ascii_alnum(c) || c == '_' || c == '-') }) }
+
+/// What the file says at a path, or null.
+priv fn stated_at(data: json.Json, path: [str]) -> json.Json {
+    let found = data.clone()
+    for key in path { found = found.at(key).to_owned() }
+    found
+}
+
+priv fn with_stated(data: json.Json, path: [str], move value: json.Json) -> json.Json {
+    let rest = seq.after_n(path, 1)
+    let out = if data.is_obj() { data.clone() } else { json.obj([]) }
+    out.set(path[0], if rest.is_empty() { value } else { with_stated(data.at(path[0]), rest, value) })
+    out
+}
+
+/// Only the settings that the file states for this part itself, or for every part.
+pub fn own_slicer(project_root: str, part: Option<str>) -> Result<json.Json, str> needs { std.sys.Fs } {
+    let config = paths.join(project_root, "agentcad.toml")
+    if !files.exists(config) { return .Ok(json.obj([])) }
+    let found = stated_at(project.toml.parse(project.read_text(config)?)?, slicer_path(part))
+    .Ok(if found.is_obj() { found } else { json.obj([]) })
+}
+
+priv fn setting_lines(settings: json.Json) -> Vec<str> { ["$key = ${value.dumps()}" for (key, value) in settings.entries()] }
+
+/// The start of the comment of a line, or its length. `pair` is what the line states.
+priv fn comment_start(line: str, pair: json.Json) -> u64 {
+    let at: u64 = 0
+    while text.find(line[at..], "#") is .Some(next) {
+        at += next
+        if project.toml.parse(line[..at]) is .Ok(found) && json.same(found, pair) { return at }
+        at += 1
+    }
+    line.len()
+}
+
+/// The text of agentcad.toml with other slicer settings for one part, or for every part. Null takes a setting away.
+/// All other lines and the comments stay as they are.
+pub fn with_slicer(source: str, part: Option<str>, changes: json.Json) -> Result<str, str> {
+    let path = slicer_path(part)
+    let before = project.toml.parse(source)?
+    let wanted = stated_at(before, path)
+    if !wanted.is_null() && !wanted.is_obj() { return .Err("slicer is not a table") }
+    if wanted.is_null() { wanted = json.obj([]) }
+    for (key, value) in changes.entries() { if value.is_null() { let _ = wanted.remove(key) } else { wanted.set(key, value.clone()) } }
+    let header = "[${text.join([if bare(key) { key.clone() } else { json.Json.Str(key.clone()).dumps() } for key in path], ".")}]"
+    let empty = with_stated(.Null, path, json.obj([]))
+    let lines = std.text.split(source, "\n")
+    let start = seq.position(lines, { line => text.trim_start_matches(line, " ").starts_with("[") && (if project.toml.parse(line) is .Ok(found) { json.same(found, empty) } else { false }) })
+    let out: Vec<str> = []
+    let left = json.obj([(key.clone(), value.clone()) for (key, value) in changes.entries() if !value.is_null()])
+    if start is .Some(first) {
+        let end = first + 1
+        while end < lines.len() && !pyfmt.strip(lines[end]).starts_with("[") { end += 1 }
+        // New lines go after the last setting, before the empty lines and the comments above the next table.
+        let last = first
+        for i in first + 1..end { if (if project.toml.parse(lines[i]) is .Ok(found) { found.truthy() } else { false }) { last = i } }
+        for i in 0..lines.len() {
+            let line = lines[i].clone()
+            if i > first && i < end {
+                let pair = (project.toml.parse(line)).ok() ?? .Null
+                let changed = seq.find(changes.entries(), { one => pair.has(one.0) }).cloned()
+                if changed is .Some((key, value)) {
+                    if !value.is_null() {
+                        let comment = text.trim_end_matches(line, "\r")[comment_start(line, pair)..].clone()
+                        out.push("$key = ${value.dumps()}${if comment.is_empty() { "" } else { "  $comment" }}")
+                        let _ = left.remove(key)
+                    }
+                    if i == last { out.append_move(setting_lines(left)) }
+                    continue
+                }
+            }
+            out.push(line)
+            if i == last { out.append_move(setting_lines(left)) }
+        }
+    } else {
+        if left.entries().is_empty() { return .Ok(text.copy(source)) }
+        let kept = text.trim_end_matches(source, "\n")
+        if !kept.is_empty() { seq.append(mut out, [kept.to_owned(), ""]) }
+        out.push(header.clone())
+        out.append_move(setting_lines(left))
+        out.push("")
+    }
+    let result = text.join(out, "\n")
+    // A table in another form, such as `slicer = { ... }` in one line, can't be changed line by line.
+    let good = if project.toml.parse(result) is .Ok(after) { json.same(after, with_stated(before, path, wanted)) } else { false }
+    if !good { return .Err("agentcad can change slicer settings only if they are in a table $header with one setting in each line. Change the file by hand") }
+    .Ok(result)
+}
+
+/// Writes other slicer settings to agentcad.toml. The error is a whole sentence.
+pub fn change_slicer(project_root: str, parts: [str], changes: json.Json) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let config = paths.resolve(paths.join(project_root, "agentcad.toml"))
+    let source = if files.exists(config) { project.read_text(config)? } else { "" }
+    let tables: Vec<Option<str>> = if parts.is_empty() { [.None] } else { [.Some(id.clone()) for id in parts] }
+    for part in tables {
+        match with_slicer(source, part, changes) {
+            .Ok(changed) => { source = changed }
+            .Err(why) => return .Err("Cannot change $config: $why.")
+        }
+    }
+    (try paths.write_atomic(config, text.bytes(source))).map_err { move e => "Cannot write $config: ${files.reason(e)}." }
 }

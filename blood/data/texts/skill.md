@@ -576,6 +576,7 @@ sharing choice after restarting.
 | `agentcad render STEP --view SPEC [--section AXIS[=MM]]` | Render orientation, underside (`bottom,lower_iso`), and B-rep cutaway evidence |
 | `agentcad drawing [SOURCE] [--part ID]` | Dimensions of each part as numbers (JSON) and as an A4 drawing (PNG, SVG, 1:1 PDF), with material and fits |
 | `agentcad drawing [SOURCE] --exploded` | One picture of all parts, pulled apart and numbered, with a parts list. Not to scale |
+| `agentcad slicer [SOURCE] [--part ID] [--set KEY=VALUE]` | 3MF for a 3D printer's slicer with recommended settings for each part, also STL, STEP and OBJ |
 | `agentcad parts list REF` | List captured parts and stable part identities |
 | `agentcad parts show REF ID` | Isolate one versioned part |
 

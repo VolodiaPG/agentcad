@@ -30,13 +30,13 @@
   #canvas.pan-mode:active { cursor: grabbing; }
 
   /* Buttons inside panels */
-  :where(#part-controls, #spec-panel, #comments-panel, .tool-panel, #drawing-dialog, #agent-handoff-banner) :is(button, select, .links a) {
+  :where(#part-controls, #spec-panel, #comments-panel, .tool-panel, #drawing-dialog, #slicer-dialog, #agent-handoff-banner) :is(button, select, .links a) {
     min-height: 30px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px;
     background: #fff; color: inherit; font-size: 12px; white-space: nowrap; cursor: pointer;
   }
-  :where(#part-controls, #spec-panel, #comments-panel, .tool-panel, #drawing-dialog, #agent-handoff-banner) :is(button, .links a):hover { background: var(--hover); }
-  :is(#comments-panel button.primary, #drawing-dialog .links a.primary) { background: var(--accent) !important; border-color: var(--accent) !important; color: #fff !important; }
-  :is(#comments-panel button.primary, #drawing-dialog .links a.primary):hover { background: #155c93 !important; }
+  :where(#part-controls, #spec-panel, #comments-panel, .tool-panel, #drawing-dialog, #slicer-dialog, #agent-handoff-banner) :is(button, .links a):hover { background: var(--hover); }
+  :is(#comments-panel button.primary, #slicer-dialog button.primary, #drawing-dialog .links a.primary) { background: var(--accent) !important; border-color: var(--accent) !important; color: #fff !important; }
+  :is(#comments-panel button.primary, #slicer-dialog button.primary, #drawing-dialog .links a.primary):hover { background: #155c93 !important; }
 
   /* Views */
   #viewer-topbar {
@@ -347,6 +347,40 @@
   #drawing-sheet img { display: block; width: 100%; min-width: 860px; }
   #drawing-dialog.busy #drawing-sheet { opacity: .35; }
 
+  #slicer-dialog {
+    width: min(560px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px); padding: 0;
+    border: 0; border-radius: 10px; color: var(--ink); box-shadow: 0 12px 40px rgba(0,0,0,.28);
+  }
+  #slicer-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto auto; }
+  #slicer-dialog::backdrop { background: rgba(23,43,61,.45); }
+  #slicer-dialog .head { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  #slicer-dialog h2 { margin: 0 auto 0 0; font-size: 14px; font-weight: 600; }
+  #slicer-dialog .body { overflow: auto; padding: 12px 14px; }
+  #slicer-dialog fieldset { margin: 0 0 16px; padding: 0; border: 0; min-width: 0; }
+  #slicer-dialog legend { padding: 0 0 6px; font-size: 12px; font-weight: 600; }
+  #slicer-parts-field legend { display: flex; align-items: center; justify-content: space-between; width: 100%; }
+  #slicer-parts { max-height: 30vh; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+  #slicer-parts label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1px 10px; align-items: center; padding: 7px 10px; cursor: pointer; }
+  #slicer-parts label + label { border-top: 1px solid var(--line); }
+  #slicer-parts input { margin: 0; }
+  #slicer-parts small { grid-column: 2; }
+  #slicer-dialog small { color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+  #slicer-scope { width: 100%; margin-bottom: 8px; }
+  #slicer-settings .row, #slicer-add { display: grid; grid-template-columns: minmax(0, 1fr) 150px 76px; gap: 8px; align-items: center; padding: 3px 0; }
+  #slicer-settings .row > span { overflow-wrap: anywhere; }
+  #slicer-settings .row.inherited { color: var(--muted); }
+  #slicer-dialog input:not([type=checkbox]) {
+    width: 100%; min-height: 30px; box-sizing: border-box; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: inherit; font: inherit; font-size: 12px;
+  }
+  #slicer-add { margin: 5px 0 8px; }
+  #slicer-status { margin: 0; padding: 9px 14px; background: #f6f8fa; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  #slicer-status:empty { display: none; }
+  #slicer-status.error { background: var(--fail-soft); color: var(--fail); }
+  #slicer-dialog .foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; border-top: 1px solid var(--line); }
+  #slicer-dialog .foot .files { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
+  #slicer-dialog [hidden] { display: none !important; }
+  #slicer-dialog button:disabled { opacity: .45; cursor: not-allowed; }
+
   /* The other tools and views of a phone. Wider windows show them all in the bars. */
   #more-btn { display: none !important; }
   #more-menu {
@@ -415,7 +449,7 @@
       gap: 0; padding: 3px 4px 11px;
     }
     #viewer-tools button { flex: 1 1 0; min-width: 0; height: 45px; padding: 0; font-size: 11px; }
-    #viewer-tools :is(#pan-btn, #pause-btn, #export-gif-btn) { display: none; }
+    #viewer-tools :is(#pan-btn, #pause-btn, #slicer-btn, #export-gif-btn) { display: none; }
     #more-btn { display: flex !important; }
 
     #part-controls, #overlay-controls, #spec-panel, #comments-panel, .tool-panel {
@@ -431,7 +465,7 @@
     body:has(#explode-controls.open) #section-controls,
     body.spec-open #part-controls, #part-controls.readonly { display: none !important; }
     /* Fingers need larger targets than a mouse. */
-    :where(#part-controls, #spec-panel, #comments-panel, .tool-panel, #drawing-dialog, #comment-placement-hud) :is(button, select, .links a) { min-height: 36px; }
+    :where(#part-controls, #spec-panel, #comments-panel, .tool-panel, #drawing-dialog, #slicer-dialog, #comment-placement-hud) :is(button, select, .links a) { min-height: 36px; }
 
     #part-controls { max-height: 45vh; }
     #part-controls .head { padding: 6px 10px 6px 14px; }
@@ -479,6 +513,11 @@
     #drawing-dialog .links { order: 3; gap: 6px; }
     #drawing-dialog .links a { line-height: 34px; }
 
+    #slicer-dialog { width: 100vw; height: 100dvh; max-height: none; border-radius: 0; }
+    /* A 16px field stops iOS from zooming the page when it gets the focus. */
+    #slicer-dialog :is(input:not([type=checkbox]), select) { min-height: 36px; font-size: 16px; }
+    #slicer-settings .row, #slicer-add { grid-template-columns: minmax(0, 1fr) 110px 76px; }
+
     #agent-view, #parts-view { padding: 12px; }
     :is(#agent-view, #parts-view) .panel { padding: 14px; }
   }
@@ -494,6 +533,7 @@
   <symbol id="icon-explode" viewBox="0 0 24 24"><path d="M12 2.5l6 3-6 3-6-3zM6 12l6 3 6-3M6 18l6 3 6-3"/><path d="M12 8.5V15M12 17v4" stroke-dasharray="1.5 2"/></symbol>
   <symbol id="icon-rotate" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9L20 8.5"/><path d="M20 3.5v5h-5"/></symbol>
   <symbol id="icon-drawing" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M8.5 13h7M8.5 11v4M15.5 11v4"/></symbol>
+  <symbol id="icon-print" viewBox="0 0 24 24"><path d="M4 20h16M4 20V4h16v16M4 8h16"/><path d="M10 8v3l2 2 2-2V8M8.5 20v-3.5h7V20"/></symbol>
   <symbol id="icon-gif" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5v5l4.5-2.5z"/></symbol>
   <symbol id="icon-comment" viewBox="0 0 24 24"><path d="M4 5h16v11H11l-4 4v-4H4z"/></symbol>
   <symbol id="icon-show" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
@@ -647,6 +687,7 @@
   <button id="section-btn" aria-pressed="false" aria-expanded="false" aria-controls="section-controls" title="Cut the model open along X, Y or Z"><svg class="icon" aria-hidden="true"><use href="#icon-section"/></svg>Section</button>
   <button id="explode-btn" aria-pressed="false" aria-expanded="false" aria-controls="explode-controls" title="Pull the parts apart to see each of them" hidden><svg class="icon" aria-hidden="true"><use href="#icon-explode"/></svg>Explode</button>
   <button id="drawing-btn" aria-haspopup="dialog" title="Make a technical drawing of a part, with a PDF that prints in true size" hidden><svg class="icon" aria-hidden="true"><use href="#icon-drawing"/></svg>Drawing</button>
+  <button id="slicer-btn" aria-haspopup="dialog" title="Open the parts in a slicer with their recommended settings, or save them as files" hidden><svg class="icon" aria-hidden="true"><use href="#icon-print"/></svg>Print</button>
   <button id="export-gif-btn" aria-label="Export GIF" title="Save this view as an animated GIF"><svg class="icon" aria-hidden="true"><use href="#icon-gif"/></svg>GIF</button>
   <button id="comment-toggle-btn" aria-expanded="false" aria-controls="comments-panel" title="Open comments, then choose + New comment (or press C)"><svg class="icon" aria-hidden="true"><use href="#icon-comment"/></svg><span id="comment-count"></span>Comments</button>
   <button id="more-btn" aria-haspopup="dialog" title="Other tools and views"><svg class="icon" aria-hidden="true"><use href="#icon-more"/></svg>More</button>
@@ -669,6 +710,35 @@
   </div>
   <p id="drawing-status" role="status"></p>
   <div id="drawing-sheet"><img id="drawing-image" alt="" hidden></div>
+</dialog>
+<dialog id="slicer-dialog" aria-labelledby="slicer-heading">
+  <div class="head"><h2 id="slicer-heading">Print or export</h2><button id="close-slicer-btn" type="button">Close</button></div>
+  <div class="body">
+    <fieldset id="slicer-parts-field"><legend>Parts <button id="slicer-all" type="button">Choose none</button></legend><div id="slicer-parts"></div></fieldset>
+    <fieldset>
+      <legend>Slicer settings</legend>
+      <select id="slicer-scope" aria-label="Parts that the settings are for"></select>
+      <div id="slicer-settings"></div>
+      <form id="slicer-add">
+        <input id="slicer-key" list="slicer-keys" placeholder="Add a setting" aria-label="Name of a new setting" autocomplete="off" autocapitalize="none" spellcheck="false">
+        <input id="slicer-value" list="slicer-new-values" placeholder="Value" aria-label="Value of the new setting" autocomplete="off" autocapitalize="none" spellcheck="false">
+        <button type="submit">Add</button>
+      </form>
+      <datalist id="slicer-keys"></datalist><datalist id="slicer-new-values"></datalist>
+      <small>The names are those of PancakeSlicer and OrcaSlicer. The settings are in agentcad.toml, where your agent reads and recommends them too.</small>
+    </fieldset>
+  </div>
+  <p id="slicer-status" role="status"></p>
+  <div class="foot">
+    <select id="slicer-app" aria-label="Slicer"></select>
+    <button id="slicer-open" class="primary" type="button">Open</button>
+    <span class="files"><small>Save as</small>
+      <button type="button" data-format="3mf" title="All chosen parts on one plate, with the settings">3MF</button>
+      <button type="button" data-format="stl" title="The shapes alone, where the model has them">STL</button>
+      <button type="button" data-format="step" title="The exact shapes, for another CAD program">STEP</button>
+      <button type="button" data-format="obj" title="The shapes alone, where the model has them">OBJ</button>
+    </span>
+  </div>
 </dialog>
 <div id="viewer-banners">
   <div id="agent-handoff-banner" role="status" aria-live="polite">
@@ -1181,6 +1251,7 @@ setupModeButtons();
 const MORE_ITEMS = [
   ['Tools', [
     ['pan-btn', 'pan', 'Pan', 'Drag with one finger to move the model instead of turning it'],
+    ['slicer-btn', 'print', 'Print or export', 'Open the parts in a slicer, or save them as files'],
     ['pause-btn', 'rotate', 'Rotate', 'Turn the model slowly'],
     ['export-gif-btn', 'gif', 'Save GIF', 'Save this view as an animated picture'],
   ]],
@@ -1881,6 +1952,7 @@ function reviewBusy() {
 // What the person is in the middle of. The page keeps this build until then.
 function openWork() {
   if (reviewBusy()) return 'Finish or save your comment';
+  if (document.getElementById('slicer-dialog').open) return 'Close the print window';
   return document.getElementById('drawing-dialog').open ? 'Close the drawing' : '';
 }
 
@@ -2005,14 +2077,15 @@ async function makeDrawing(role) {
   dialog.classList.remove('busy');
 }
 
+// The model that the person looks at, or the other one if that is no version of the project.
+function shownVersionRole() {
+  const role = ['parts', 'agent-view'].includes(currentMode) ? PARTS_MODEL : currentModelRole();
+  return [role, role === 'a' ? 'b' : 'a'].find(drawingVersion);
+}
+
 function setupDrawings() {
   const button = document.getElementById('drawing-btn');
   const dialog = document.getElementById('drawing-dialog');
-  // The model that the person looks at, or the other one if that is no version of the project.
-  const shown = () => {
-    const role = ['parts', 'agent-view'].includes(currentMode) ? PARTS_MODEL : currentModelRole();
-    return [role, role === 'a' ? 'b' : 'a'].find(drawingVersion);
-  };
   button.hidden = !['a', 'b'].some(drawingVersion);
   for (const [id, row] of drawingVersion(PARTS_MODEL) ? partRows : []) {
     const draw = document.createElement('button');
@@ -2023,9 +2096,248 @@ function setupDrawings() {
     draw.addEventListener('click', () => openDrawing(PARTS_MODEL, id));
     row.querySelector('.row-actions').appendChild(draw);
   }
-  button.addEventListener('click', () => openDrawing(shown(), explodeIsActive() ? EXPLODED : [...partState.isolated][0] || partState.selected));
+  button.addEventListener('click', () => openDrawing(shownVersionRole(), explodeIsActive() ? EXPLODED : [...partState.isolated][0] || partState.selected));
   document.getElementById('close-drawing-btn').addEventListener('click', () => dialog.close());
   dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  // The keys of the viewer don't work behind the dialog.
+  window.addEventListener('keydown', event => { if (dialog.open) event.stopImmediatePropagation(); }, true);
+}
+
+// ---- Files for a slicer -------------------------------------------------
+// `agentcad slicer` does the work. The settings are in agentcad.toml, so the
+// person and the agent change the same ones.
+const SLICER_KEYS = {
+  layer_height: ['Layer height, mm'],
+  wall_loops: ['Number of walls'],
+  top_shell_layers: ['Solid layers on top'],
+  bottom_shell_layers: ['Solid layers at the bottom'],
+  sparse_infill_density: ['Infill', ['10%', '15%', '20%', '40%', '100%']],
+  sparse_infill_pattern: ['Infill pattern', ['grid', 'gyroid', 'cubic', 'honeycomb', 'rectilinear']],
+  enable_support: ['Support', ['true', 'false']],
+  support_type: ['Support type', ['normal(auto)', 'tree(auto)']],
+  support_threshold_angle: ['Support below this angle, degrees'],
+  brim_type: ['Brim', ['auto_brim', 'outer_only', 'no_brim']],
+  brim_width: ['Brim width, mm'],
+  seam_position: ['Seam', ['nearest', 'aligned', 'back', 'random']],
+  ironing_type: ['Ironing', ['no ironing', 'top', 'topmost', 'solid']],
+};
+const SLICER_CHOICE = 'agentcad:slicer';
+// The settings of every part in the list of parts. No part can have this id.
+const EVERY_PART = ':every';
+let slicerState = null;
+// Requests run one after the other, so a file never lacks a setting that was typed just before.
+let slicerQueue = Promise.resolve();
+
+function slicerRequest(role, body) {
+  const next = slicerQueue.then(() => reviewFetch('', {
+    method: 'POST', body: JSON.stringify({ version: drawingVersion(role), ...body }),
+  }, `/projects/${reviewToken}/slicer`));
+  slicerQueue = next.catch(() => {});
+  return next;
+}
+
+function slicerSay(text, failed = false) {
+  const status = document.getElementById('slicer-status');
+  status.classList.toggle('error', failed);
+  status.textContent = text;
+}
+
+function chosenSlicerParts() {
+  return [...document.querySelectorAll('#slicer-parts input')].filter(box => box.checked).map(box => box.value);
+}
+
+function syncSlicerButtons() {
+  const all = document.getElementById('slicer-all');
+  all.textContent = chosenSlicerParts().length ? 'Choose none' : 'Choose all';
+  const ready = Boolean(slicerState?.data) && !slicerState.working && (!slicerState.data.parts.length || chosenSlicerParts().length > 0);
+  for (const button of document.querySelectorAll('#slicer-dialog .foot button')) button.disabled = !ready;
+}
+
+function fillOptions(list, values) {
+  list.replaceChildren(...values.map(([value, label]) => new Option(label || value, value)));
+}
+
+function renderSlicerSettings() {
+  const scope = document.getElementById('slicer-scope').value;
+  const part = slicerState.data.parts.find(p => p.part_id === scope);
+  const own = part ? part.own : slicerState.data.every_part;
+  const all = part ? part.slicer : own;
+  const box = document.getElementById('slicer-settings');
+  box.replaceChildren();
+  for (const [key, value] of Object.entries(all)) {
+    const inherited = !(key in own);
+    const row = document.createElement('div');
+    row.className = inherited ? 'row inherited' : 'row';
+    const name = document.createElement('span');
+    name.textContent = SLICER_KEYS[key]?.[0] || key;
+    name.title = key;
+    const input = document.createElement('input');
+    input.value = String(value);
+    input.spellcheck = false;
+    input.setAttribute('autocapitalize', 'none');
+    input.setAttribute('aria-label', SLICER_KEYS[key]?.[0] || key);
+    input.addEventListener('change', () => {
+      const wanted = input.value.trim();
+      if (wanted && wanted !== String(value)) changeSlicer({ [key]: wanted }); else input.value = String(value);
+    });
+    row.append(name, input);
+    if (inherited) {
+      const note = document.createElement('small');
+      note.textContent = 'every part';
+      row.appendChild(note);
+    } else {
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = 'Remove';
+      nameButton(remove, `Remove ${SLICER_KEYS[key]?.[0] || key}`);
+      remove.addEventListener('click', () => changeSlicer({ [key]: null }));
+      row.appendChild(remove);
+    }
+    box.appendChild(row);
+  }
+  if (!Object.keys(all).length) {
+    const note = document.createElement('small');
+    note.textContent = 'None yet. The slicer uses its own.';
+    box.appendChild(note);
+  }
+  fillOptions(document.getElementById('slicer-keys'), Object.entries(SLICER_KEYS).filter(([key]) => !(key in own)).map(([key, [label]]) => [key, label]));
+}
+
+async function changeSlicer(settings) {
+  const state = slicerState;
+  const scope = document.getElementById('slicer-scope').value;
+  try {
+    await slicerRequest(state.role, { parts: scope === EVERY_PART ? null : [scope], settings });
+    const data = await slicerRequest(state.role, {});
+    if (state !== slicerState) return true;
+    state.data = data;
+    slicerSay('Saved in agentcad.toml.');
+    renderSlicerSettings();
+    return true;
+  } catch (error) {
+    if (state === slicerState) {
+      slicerSay(error.message, true);
+      renderSlicerSettings();
+    }
+    return false;
+  }
+}
+
+async function makeSlicerFile(format, app) {
+  const state = slicerState;
+  const chosen = chosenSlicerParts();
+  const parts = chosen.length === state.data.parts.length ? null : chosen;
+  state.working = true;
+  syncSlicerButtons();
+  slicerSay(app ? `Opening ${app.name}…` : `Making the ${format.toUpperCase()} file…`);
+  try {
+    const made = await slicerRequest(state.role, { parts, format, open: app?.id ?? null });
+    if (!app) {
+      const link = document.createElement('a');
+      link.href = made.links[format];
+      link.download = `v${made.version}-${made.links[format].split('/').pop()}`;
+      link.click();
+    }
+    if (state === slicerState) {
+      const done = app
+        ? `${made.opened_with} opens the 3MF. If it asks, import the settings of the file too. Choose the printer and the filament there.`
+        : `Saved ${format.toUpperCase()}.`;
+      slicerSay([done, ...made.warnings].join(' '));
+    }
+  } catch (error) {
+    if (state === slicerState) slicerSay(error.message, true);
+  }
+  state.working = false;
+  if (state === slicerState) syncSlicerButtons();
+}
+
+async function openSlicerDialog(role) {
+  const state = slicerState = { role, data: null, working: false };
+  const partsBox = document.getElementById('slicer-parts');
+  const scope = document.getElementById('slicer-scope');
+  const apps = document.getElementById('slicer-app');
+  const open = document.getElementById('slicer-open');
+  document.getElementById('slicer-heading').textContent = `Print or export · v${drawingVersion(role)}`;
+  document.getElementById('slicer-add').reset();
+  for (const element of [partsBox, document.getElementById('slicer-settings'), scope, apps]) element.replaceChildren();
+  open.hidden = apps.hidden = true;
+  slicerSay('Reading the settings…');
+  syncSlicerButtons();
+  document.getElementById('slicer-dialog').showModal();
+  try {
+    state.data = await slicerRequest(role, {});
+  } catch (error) {
+    if (state === slicerState) slicerSay(error.message, true);
+    return;
+  }
+  if (state !== slicerState) return;
+  const { parts, slicers } = state.data;
+  // Parts that the person isolated are the ones they mean.
+  const isolated = role === PARTS_MODEL ? parts.filter(p => partState.isolated.has(p.part_id)) : [];
+  for (const part of parts) {
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = part.part_id;
+    box.checked = !isolated.length || isolated.includes(part);
+    box.addEventListener('change', syncSlicerButtons);
+    const name = document.createElement('span');
+    name.textContent = part.name;
+    label.append(box, name);
+    const facts = [part.material, part.process, part.notes].filter(Boolean).join(' · ');
+    if (facts) {
+      const note = document.createElement('small');
+      note.textContent = facts;
+      label.appendChild(note);
+    }
+    partsBox.appendChild(label);
+  }
+  document.getElementById('slicer-parts-field').hidden = !parts.length;
+  document.getElementById('slicer-all').hidden = parts.length < 2;
+  fillOptions(scope, [[EVERY_PART, 'For every part'], ...parts.map(p => [p.part_id, `Only for ${p.name}`])]);
+  if (isolated.length === 1) scope.value = isolated[0].part_id;
+  fillOptions(apps, slicers.map(app => [app.id, app.name]));
+  let last = null;
+  try { last = localStorage.getItem(SLICER_CHOICE); } catch (_) { /* The browser keeps nothing for this page. */ }
+  if (slicers.some(app => app.id === last)) apps.value = last;
+  apps.hidden = slicers.length < 2;
+  open.hidden = !slicers.length;
+  open.textContent = slicers.length === 1 ? `Open in ${slicers[0].name}` : 'Open in slicer';
+  slicerSay(slicers.length ? '' : 'agentcad found no slicer on this computer. Save the 3MF and open it in yours: for example, drop it on the page of PancakeSlicer.');
+  renderSlicerSettings();
+  syncSlicerButtons();
+}
+
+function setupSlicer() {
+  const button = document.getElementById('slicer-btn');
+  const dialog = document.getElementById('slicer-dialog');
+  const key = document.getElementById('slicer-key');
+  const value = document.getElementById('slicer-value');
+  const apps = document.getElementById('slicer-app');
+  button.hidden = !['a', 'b'].some(drawingVersion);
+  button.addEventListener('click', () => openSlicerDialog(shownVersionRole()));
+  document.getElementById('close-slicer-btn').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('close', () => { slicerState = null; });
+  document.getElementById('slicer-all').addEventListener('click', () => {
+    const wanted = !chosenSlicerParts().length;
+    for (const box of document.querySelectorAll('#slicer-parts input')) box.checked = wanted;
+    syncSlicerButtons();
+  });
+  document.getElementById('slicer-scope').addEventListener('change', renderSlicerSettings);
+  key.addEventListener('input', () => fillOptions(document.getElementById('slicer-new-values'), (SLICER_KEYS[key.value.trim()]?.[1] || []).map(one => [one])));
+  document.getElementById('slicer-add').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!slicerState?.data) return;
+    if (!key.value.trim() || !value.value.trim()) { slicerSay('A setting needs a name and a value.', true); return; }
+    if (await changeSlicer({ [key.value.trim()]: value.value.trim() })) { key.value = value.value = ''; key.focus(); }
+  });
+  for (const save of dialog.querySelectorAll('[data-format]')) save.addEventListener('click', () => makeSlicerFile(save.dataset.format, null));
+  document.getElementById('slicer-open').addEventListener('click', () => {
+    const app = slicerState.data.slicers.find(one => one.id === apps.value);
+    try { localStorage.setItem(SLICER_CHOICE, app.id); } catch (_) { /* The next time starts with the first slicer. */ }
+    makeSlicerFile('3mf', app);
+  });
   // The keys of the viewer don't work behind the dialog.
   window.addEventListener('keydown', event => { if (dialog.open) event.stopImmediatePropagation(); }, true);
 }
@@ -5584,6 +5896,7 @@ animate();
 // Start in the default mode
 setMode(DEFAULT_MODE);
 setupReviewComments();
+setupSlicer();
 setupDrawings();
 </script>
 </body>

@@ -1,0 +1,130 @@
+// The model that `drawing` and `slicer` work on: a version or a STEP file, and the shapes of its parts.
+namespace cmd_drawing.source
+
+pub const UNNAMED: str = "The STEP file has no saved part names, so the parts are its solids: solid_1, solid_2 and so on."
+
+/// The model, where it comes from and where its drawings go.
+pub struct Source {
+    step: str,
+    folder: str,
+    /// Goes before the file names if the folder isn't one version's own.
+    prefix: str,
+    /// What the whole model is called, and how a person names where a part comes from.
+    title: str,
+    shown: str,
+    /// `version`, `label` and `path` of a version, else empty.
+    version: json.Json,
+    /// The parts that the version's metadata has.
+    parts: Vec<json.Json>,
+}
+
+/// Something to draw.
+pub struct Part {
+    id: str,
+    name: str,
+    shape: i64,
+}
+
+pub fn stopped(mut ctx: project.Ctx, command: str, move message: str, move extra: Vec<(str, json.Json)> = []) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    let payload = json.obj([("command", .Str(text.copy(command))), ("status", .Str("error")), ("message", .Str(message))])
+    payload.update(json.obj(extra))
+    ctx.fail_(payload)
+}
+
+/// A version's own STEP file and parts.
+priv fn from_version(mut ctx: project.Ctx, command: str, folder_name: str, project_name: str, entry: json.Json) -> Source needs { std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let meta = cmd_parts.load_meta(mut ctx, entry)?
+    let folder = ctx.layout.version_dir(entry) catch { e => fail project.Stop.from_fault(e) }
+    let label = versioning.py_str(entry.at("label"))
+    let number = versioning.py_str(entry.at("version"))
+    let recorded = (if meta.get("outputs") is .Some(outputs) { outputs.str_at("step").cloned() } else { Option<str>.None }) ?? ""
+    let step = if recorded.is_empty() { "" } else { ctx.layout.artifact_path(recorded) catch { e => fail project.Stop.from_fault(e) } }
+    if !paths.is_relative_to(step, folder) || !files.is_file(step) {
+        fail stopped(mut ctx, command, "Version v$number ($label) has no STEP file.", [("next_actions", json.arr(["agentcad context"]))])
+    }
+    Source {
+        step,
+        folder: paths.join(folder, folder_name),
+        prefix: "",
+        title: text.copy(project_name),
+        shown: "$project_name, v$number $label",
+        version: json.obj([("version", entry.at("version").to_owned()), ("label", entry.at("label").to_owned()), ("path", entry.at("path").to_owned())]),
+        parts: cmd_parts.parts_from_meta(meta),
+    }
+}
+
+/// The version that holds a STEP file, if this is the version's own output.
+priv fn holder(ctx: project.Ctx, manifest: json.Json, step: str) -> Option<json.Json> needs { std.sys.Fs } {
+    let wanted = paths.resolve(step)
+    for entry in manifest.at("versions").items() {
+        let .Ok(folder) = (try ctx.layout.version_dir(entry)) else { continue }
+        if paths.resolve(paths.join(folder, "output.step")) == wanted && files.is_file(paths.join(folder, "meta.json")) { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn is_step(path: str) -> bool { text.among(geom_step.suffix(path).lower(), [".step", ".stp"]) }
+
+/// The model that `wanted` names. `command` asks for it, and its files go to the folder `folder_name` beside the model.
+pub fn find(mut ctx: project.Ctx, command: str, folder_name: str, wanted: str) -> Source needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { project.Stop } {
+    let manifest = (try ctx.layout.read_manifest(false)).ok() ?? .Null
+    let named = manifest.str_at("name") ?? ""
+    if cmd_parts.resolve_version(manifest, wanted) is .Some(entry) { return from_version(mut ctx, command, folder_name, named, entry)? }
+    if files.is_file(wanted) {
+        if !is_step(wanted) { fail stopped(mut ctx, command, "'$wanted' is not a STEP file. Its name must end in .step or .stp.") }
+        if holder(ctx, manifest, wanted) is .Some(entry) { return from_version(mut ctx, command, folder_name, named, entry)? }
+        let step = geom_step.posix(wanted)
+        let parent = viewer.render.derived_dir(ctx.layout, command, [step.clone()]) catch { e => fail project.Stop.from_fault(e) }
+        let file = geom_step.name(step)
+        let stem = file[..file.len() - geom_step.suffix(step).len()].clone()
+        return Source { step, folder: paths.join(parent, folder_name), prefix: "${stem}_", title: stem, shown: file.clone(), version: .Obj([]), parts: [] }
+    }
+    let made: Vec<json.Json> = [entry.clone() for entry in manifest.at("versions").items() if text.is(entry.str_at("status"), "success")]
+    let (known, numbers): (Vec<json.Json>, Vec<json.Json>) = ([entry.at("label").to_owned() for entry in made], [entry.at("version").to_owned() for entry in made])
+    if text.among(wanted, ["current", "latest"]) {
+        fail stopped(mut ctx, command, "This project has no successful version.", [("next_actions", json.arr(["agentcad run SCRIPT --label LABEL", "agentcad $command FILE.step"]))])
+    }
+    // A name with a folder or an ending was meant as a file.
+    let message = if wanted.contains("/") || is_step(wanted) { "There is no file '$wanted'." } else { "'$wanted' is neither a version nor a STEP file." }
+    fail stopped(
+        mut ctx,
+        command,
+        message,
+        [("available_versions", .Arr(numbers)), ("available_labels", .Arr(known)), ("next_actions", json.arr(["agentcad $command current", "agentcad $command --help"]))],
+    )
+}
+
+/// The parts of a model that has none saved: its solids.
+priv fn solids(shape: i64, name: str) -> Result<Vec<Part>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let count = render.ask("geom_solid_count", [("shape", .Int(shape))])?.int_at("solids") ?? 0
+    if count < 2 { return .Ok([whole(shape, name)]) }
+    let out: Vec<Part> = []
+    for i in 1..count + 1 {
+        let solid = render.handle(render.ask("insp_member", [("shape", .Int(shape)), ("kind", .Str("solid")), ("index", .Int(i))])?, "shape")?
+        out.push(Part { id: "solid_$i", name: "Solid $i", shape: solid })
+    }
+    .Ok(out)
+}
+
+pub fn whole(shape: i64, name: str) -> Part { Part { id: "whole", name: text.copy(name), shape } }
+
+pub fn not_found(ids: [str]) -> str { "The STEP file has no shape where the version's saved data has ${text.join(["'$id'" for id in ids], ", ")}." }
+
+/// Every part of the model that the file has, and the ids of its saved parts that the file doesn't have.
+pub fn parts_of(source: Source, shape: i64) -> Result<(Vec<Part>, Vec<str>), str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if source.parts.is_empty() { return .Ok((solids(shape, source.title)?, [])) }
+    let shapes: Vec<Option<i64>> = if source.parts.len() == 1 { [.Some(shape)] } else { render.parts.shapes_of(shape, .Arr(source.parts.clone()))? }
+    let out: Vec<Part> = []
+    let lost: Vec<str> = []
+    for i in 0..shapes.len() {
+        let id = versioning.py_str(source.parts[i].at("id"))
+        match shapes[i] {
+            .Some(one) => out.push(Part { name: (source.parts[i].str_at("name") ?? id).to_owned(), id, shape: one })
+            .None => lost.push(id)
+        }
+    }
+    .Ok((out, lost))
+}
+
+/// A path as the answer shows it: from the current folder if the file is below it.
+pub fn shown(path: str) -> str needs { std.sys.Fs } { paths.relative_to(paths.absolute(path), paths.cwd()) ?? text.copy(path) }

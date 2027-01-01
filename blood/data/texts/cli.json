@@ -3,7 +3,7 @@
  "usage": "Usage: agentcad [OPTIONS] COMMAND [ARGS]...",
  "hidden": false,
  "params": [],
- "help": "Usage: agentcad [OPTIONS] COMMAND [ARGS]...\n\n  agentcad \u2014 CLI CAD tool for AI agents. Command results are JSON.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  account       Create or connect an account through your browser; local...\n  changes       WIP: inspect or recover saved attempts; requires...\n  check-spec    Check a STEP/BREP file against a JSON feature spec.\n  cloud         Use hosted CAD projects with a connected CLI or an API key.\n  context       Show the current project context.\n  diff          Compare two versions or CAD files.\n  docs          Show agentcad documentation.\n  drawing       Draw each part on A4 paper: front, top and left view with...\n  export        Export a STEP file to mesh formats (STL, GLB, OBJ).\n  feedback      Record friction, workarounds, or positive observations...\n  import        Import a CAD file as a versioned baseline.\n  init          Initialize a new agentcad project.\n  inspect       Inspect any file.\n  instructions  Manage project instruction snippets for future agents.\n  measure       Measure dimensions and feature sizes in a STEP/BREP file.\n  parts         List and inspect parts captured for version snapshots.\n  promote       WIP: accept a retained REVISION; requires...\n  recover       Validate and register an interrupted VERSION_DIR without...\n  render        Render PNG views of an existing STEP file.\n  review        Read and participate in shared spatial comment threads.\n  run           Execute the project's CAD script and produce a versioned...\n  skill         Manage the agentcad agent skill.\n  subscribe     Sign EMAIL up for agentcad updates (double opt-in).\n  view          Open a GLB, STEP, or retained revision in the canonical...\n  viewer        Open, configure, inspect, or stop the local project viewer.",
+ "help": "Usage: agentcad [OPTIONS] COMMAND [ARGS]...\n\n  agentcad \u2014 CLI CAD tool for AI agents. Command results are JSON.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  account       Create or connect an account through your browser; local...\n  changes       WIP: inspect or recover saved attempts; requires...\n  check-spec    Check a STEP/BREP file against a JSON feature spec.\n  cloud         Use hosted CAD projects with a connected CLI or an API key.\n  context       Show the current project context.\n  diff          Compare two versions or CAD files.\n  docs          Show agentcad documentation.\n  drawing       Draw each part on A4 paper: front, top and left view with...\n  export        Export a STEP file to mesh formats (STL, GLB, OBJ).\n  feedback      Record friction, workarounds, or positive observations...\n  import        Import a CAD file as a versioned baseline.\n  init          Initialize a new agentcad project.\n  inspect       Inspect any file.\n  instructions  Manage project instruction snippets for future agents.\n  measure       Measure dimensions and feature sizes in a STEP/BREP file.\n  parts         List and inspect parts captured for version snapshots.\n  promote       WIP: accept a retained REVISION; requires...\n  recover       Validate and register an interrupted VERSION_DIR without...\n  render        Render PNG views of an existing STEP file.\n  review        Read and participate in shared spatial comment threads.\n  run           Execute the project's CAD script and produce a versioned...\n  skill         Manage the agentcad agent skill.\n  slicer        Make the files that a 3D printer's slicer needs, with...\n  subscribe     Sign EMAIL up for agentcad updates (double opt-in).\n  view          Open a GLB, STEP, or retained revision in the canonical...\n  viewer        Open, configure, inspect, or stop the local project viewer.",
  "callback": true,
  "invoke_without_command": false,
  "commands": [
@@ -2550,6 +2550,156 @@
     }
    ],
    "help": "Usage: agentcad drawing [OPTIONS] [SOURCE]\n\n  Draw each part on A4 paper: front, top and left view with dimensions.\n\n  SOURCE is a version (current, latest, 3, v3, a label, or a version\n  directory) or a STEP file. It is the current version if you omit it.\n\n  Each part gets a PDF for a printer, an SVG, a PNG and a JSON file with the\n  data in the drawings/ folder of the version. The views in the PDF are in\n  true size (1:1). Print it at 100 %, without \"fit to page\". If a part is\n  larger than the paper, the first page shows all views at a smaller scale,\n  and the next pages show each view in true size, on several sheets that you\n  put together.\n\n  --exploded makes one page instead: a picture of all parts, pulled apart and\n  numbered, with a list of the parts. It is not to scale.\n\n  The answer also has the dimensions as numbers in the coordinates of the\n  model: size, flat faces, holes with their centers and depths, round bodies,\n  rounded edges, and which bodies sit in the holes of other parts. It has the\n  material, the process and the tolerances that agentcad.toml states. See\n  `agentcad docs drawing` and `agentcad docs production`.\n\nOptions:\n  --part ID         Draw only this part. Repeat for more parts. `agentcad\n                    parts list REF` shows the ids.\n  --whole           Draw the whole model as one part.\n  --exploded        Draw all parts in one picture, pulled apart and numbered.\n                    It is not to scale.\n  --along [x|y|z]   Axis along which --exploded pulls the parts apart. Without\n                    it, the command chooses one.\n  --build-dir PATH  Artifact/history root. Relative to the project root;\n                    overrides agentcad.toml build_dir, then defaults to the\n                    project root. See docs artifacts.\n  --help            Show this message and exit.",
+   "callback": true
+  },
+  {
+   "name": "slicer",
+   "usage": "Usage: agentcad slicer [OPTIONS] [SOURCE]",
+   "hidden": false,
+   "params": [
+    {
+     "name": "source",
+     "option": false,
+     "type": "text",
+     "required": false,
+     "nargs": 1,
+     "multiple": false,
+     "default": "current"
+    },
+    {
+     "name": "part_ids",
+     "option": true,
+     "type": "text",
+     "required": false,
+     "nargs": 1,
+     "multiple": true,
+     "default": null,
+     "opts": [
+      "--part"
+     ],
+     "off": [],
+     "flag": false,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null,
+     "metavar": "ID"
+    },
+    {
+     "name": "formats",
+     "option": true,
+     "type": "text",
+     "required": false,
+     "nargs": 1,
+     "multiple": false,
+     "default": "3mf",
+     "opts": [
+      "--format"
+     ],
+     "off": [],
+     "flag": false,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null,
+     "metavar": "LIST"
+    },
+    {
+     "name": "open_with",
+     "option": true,
+     "type": "choice",
+     "required": false,
+     "nargs": 1,
+     "multiple": false,
+     "default": null,
+     "opts": [
+      "--open"
+     ],
+     "off": [],
+     "flag": false,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null,
+     "choices": [
+      "auto",
+      "pancakeslicer",
+      "orcaslicer",
+      "bambustudio",
+      "prusaslicer",
+      "cura"
+     ]
+    },
+    {
+     "name": "settings",
+     "option": true,
+     "type": "text",
+     "required": false,
+     "nargs": 1,
+     "multiple": true,
+     "default": null,
+     "opts": [
+      "--set"
+     ],
+     "off": [],
+     "flag": false,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null,
+     "metavar": "KEY=VALUE"
+    },
+    {
+     "name": "unset",
+     "option": true,
+     "type": "text",
+     "required": false,
+     "nargs": 1,
+     "multiple": true,
+     "default": null,
+     "opts": [
+      "--unset"
+     ],
+     "off": [],
+     "flag": false,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null,
+     "metavar": "KEY"
+    },
+    {
+     "name": "settings_only",
+     "option": true,
+     "type": "bool",
+     "required": false,
+     "nargs": 1,
+     "multiple": false,
+     "default": false,
+     "opts": [
+      "--settings-only"
+     ],
+     "off": [],
+     "flag": true,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null
+    },
+    {
+     "name": "build_dir",
+     "option": true,
+     "type": "text",
+     "required": false,
+     "nargs": 1,
+     "multiple": false,
+     "default": null,
+     "opts": [
+      "--build-dir"
+     ],
+     "off": [],
+     "flag": false,
+     "hidden": false,
+     "eager": false,
+     "flag_value": null,
+     "metavar": "PATH"
+    }
+   ],
+   "help": "Usage: agentcad slicer [OPTIONS] [SOURCE]\n\n  Make the files that a 3D printer's slicer needs, with settings for each\n  part.\n\n  SOURCE is a version (current, latest, 3, v3, a label, or a version\n  directory) or a STEP file. It is the current version if you omit it.\n\n  The files go to the print/ folder of the version. A 3MF has one object for\n  each part. The parts lie next to each other on the plate, turned as the\n  model has them. Each object has the slicer settings that agentcad.toml\n  states for it. STL, STEP and OBJ have the shapes only, where the model has\n  them.\n\n  This command does not slice and does not print. See `agentcad docs slicer`.\n\nOptions:\n  --part ID                       Use only this part. Repeat for more parts.\n                                  `agentcad parts list REF` shows the ids.\n  --format LIST                   Files to write, with commas between them:\n                                  3mf, stl, step, obj. Only a 3MF has the\n                                  settings.  [default: 3mf]\n  --open [auto|pancakeslicer|orcaslicer|bambustudio|prusaslicer|cura]\n                                  Open the file in this slicer on this\n                                  computer. auto takes the first installed one\n                                  of this list.\n  --set KEY=VALUE                 Write a setting for the slicer to\n                                  agentcad.toml: for the parts of --part, or\n                                  for every part. Repeat for more settings.\n  --unset KEY                     Take a setting away again from the same\n                                  place.\n  --settings-only                 Show or change the settings without making a\n                                  file.\n  --build-dir PATH                Artifact/history root. Relative to the\n                                  project root; overrides agentcad.toml\n                                  build_dir, then defaults to the project\n                                  root. See docs artifacts.\n  --help                          Show this message and exit.",
    "callback": true
   },
   {
