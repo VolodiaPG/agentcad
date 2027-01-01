@@ -15,11 +15,14 @@
 //     [production.parts.hub.slicer]   # these settings differ, and the part takes the others from above
 //     wall_loops = 5
 //
+//     [production.parts.left_hub]     # a part that an assembly shows in place, but that is printed in another form
+//     print_version = "hub"           # the version with that form, by its label
+//
 // Tolerances, settings and notes belong to a process. So a part that states another process takes nothing from the table of
 // every part: a turned shaft doesn't have the holes of a 3D printer.
 namespace project.production
 
-priv const FACTS: [str; 7] = ["material", "process", "tolerance_mm", "hole_tolerance_mm", "process_settings", "slicer", "notes"]
+priv const FACTS: [str; 8] = ["material", "process", "tolerance_mm", "hole_tolerance_mm", "process_settings", "slicer", "notes", "print_version"]
 
 /// A difference in mm, or its limits.
 priv fn limits(value: json.Json) -> Option<json.Json> {
@@ -39,6 +42,7 @@ priv fn facts(table: json.Json, name: str) -> Result<json.Json, str> {
     for (key, value) in table.entries() {
         if key == "parts" && name == "production" { continue }
         if !seq.any(FACTS, { f => f == key }) { return .Err("[$name] has the unknown key '$key'. The keys are ${text.join(FACTS, ", ")}") }
+        if key == "print_version" && name == "production" { return .Err("print_version belongs to one part, such as [production.parts.hub], and not to [production]") }
         if key.ends_with("_mm") {
             let .Some(found) = limits(value) else {
                 return .Err("$key in [$name] must be a positive number, or a list with the lowest and the highest difference, such as [-0.2, 0]")
@@ -124,6 +128,12 @@ priv fn stated(config: str) -> Result<Option<json.Json>, str> needs { std.sys.Fs
 
 /// The facts of one part.
 pub fn of_part(all: json.Json, id: str) -> json.Json { (all.at("parts").get(id) ?? all.at("every_part")).to_owned() }
+
+/// Whether the facts of a part say that somebody buys it, so nobody prints it: its process has the word "bought" or "purchased".
+pub fn is_bought(facts: json.Json) -> bool {
+    let process = (facts.at("process").str() ?? "").lower()
+    process.contains("bought") || process.contains("purchased")
+}
 
 /// The facts that these parts have in common. One that differs is null.
 pub fn shared(parts: [json.Json]) -> json.Json {

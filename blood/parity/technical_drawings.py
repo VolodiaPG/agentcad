@@ -225,7 +225,7 @@ def measured(project, agentcad, drawn):
 def production(project, agentcad, drawn):
     """What agentcad.toml says about making the parts, and how the parts fit."""
     config = project / "agentcad.toml"
-    none = {"material": None, "process": None, "tolerance_mm": None, "hole_tolerance_mm": None, "process_settings": None, "slicer": None, "notes": None}
+    none = {"material": None, "process": None, "tolerance_mm": None, "hole_tolerance_mm": None, "process_settings": None, "slicer": None, "notes": None, "print_version": None}
     check("nothing stated", (drawn("--part", "pin")["drawings"][0]["production"], agentcad("context")[1]["production"]), (None, None))
     # The sleeve of 20 mm is in a hole of 20 mm.
     rows = [drawn("sleeve.step", "--part", part)["drawings"][0]["fits"] for part in ("solid_1", "solid_2")]

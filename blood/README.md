@@ -133,7 +133,7 @@ The views follow ISO 128 in first-angle projection. Only faces and holes along t
 In the live viewer, click `Print` below the model. The window lets you choose parts, change their slicer settings, and open them in a slicer on your computer. It can also save them as 3MF, STL, STEP or OBJ. The command does the same:
 
 ```sh
-agentcad slicer                                      # every part of the current version, as a 3MF
+agentcad slicer                                      # every part of the current version that is not bought, as a 3MF
 agentcad slicer v3 --part hub --open pancakeslicer   # one part, opened in PancakeSlicer
 agentcad slicer --part hub --set wall_loops=5        # write a setting for it to agentcad.toml
 ```
@@ -148,6 +148,24 @@ sparse_infill_density = "20%"
 [production.parts.hub.slicer]    # what is different for the part `hub`
 wall_loops = 5                   # the screws pull on it
 ```
+
+Nobody prints a bought part, such as a motor. State that in its table, and it stays out of the files:
+
+```toml
+[production.parts.motor]
+process = "bought part"          # the word "bought" or "purchased" counts
+```
+
+The window lists such parts under `Bought parts`, folded and not chosen. You can still choose one there, or name it with `--part`.
+
+A part can need another form for printing than the one that an assembly shows. For example, it lies on its side, or it has braces that you break off. Build that form as a version of its own, and name its label:
+
+```toml
+[production.parts.left_hub]      # the part in the assembly
+print_version = "hub"            # the newest successful version with the label `hub`
+```
+
+`Print` on the assembly then puts the shape of `hub` in the 3MF, with the material and settings of `[production.parts.hub]`. Build `hub` again after you change the model, because agentcad does not compare the two forms. STL, STEP and OBJ keep the shapes of the assembly.
 
 The names are those of PancakeSlicer and OrcaSlicer. The 3MF has one object for each part, with the settings of that part. The parts lie next to each other on the plate, turned as the model has them. PancakeSlicer reads these settings. Other slicers open the shapes, but they can ignore the settings. The printer, the filament and the temperatures are not in the file, so choose them in the slicer. `agentcad docs slicer` has all keys.
 

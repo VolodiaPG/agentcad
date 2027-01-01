@@ -53,6 +53,12 @@ priv fn App.start(app: App, path: str, file: str) -> bool needs { host.C } {
 
 priv fn stopped(mut ctx: project.Ctx, move message: str, move extra: Vec<(str, json.Json)> = []) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } { cmd_drawing.source.stopped(mut ctx, COMMAND, message, extra) }
 
+/// The error for parts whose `print_version` in agentcad.toml is no version that a slicer can have.
+priv fn unprintable(mut ctx: project.Ctx, parts: [(str, json.Json)]) -> project.Stop needs { std.sys.Fs, std.sys.Stdio } {
+    let said = text.join(["'${part.0}' is printed as '${part.1.str_at("source") ?? ""}'" for part in parts], ", ")
+    stopped(mut ctx, "agentcad.toml says that $said, but there is no successful version of that name with a STEP file. Build it, or change print_version.", [("next_actions", json.arr(["agentcad context", "agentcad docs slicer"]))])
+}
+
 /// A value of `--set` as agentcad.toml has it.
 priv fn value_of(said: str) -> json.Json {
     if said == "true" || said == "false" { return .Bool(said == "true") }
@@ -97,6 +103,33 @@ priv fn placed(boxes: [[[f64; 2]; 3]]) -> Vec<json.Json> {
     out
 }
 
+/// The version in which a part of `source` is printed, if agentcad.toml names another one: `{source, version, label, path,
+/// part_id}`, where `part_id` is the part whose table has the facts and settings. Without a usable version, it has only
+/// `source`, which is what agentcad.toml says. Null if the part is printed as it is.
+priv fn print_version(ctx: project.Ctx, source: cmd_drawing.source.Source, production: Option<json.Json>, id: str) -> json.Json needs { std.sys.Fs } {
+    let .Some(all) = production else { return .Null }
+    let facts = project.production.of_part(all, id)
+    let .Some(named) = facts.str_at("print_version") else { return .Null }
+    // The print version itself can have a part with the same id.
+    if project.production.is_bought(facts) || text.is(source.version.str_at("label"), named) { return .Null }
+    let missing = json.obj([("source", .Str(named.to_owned()))])
+    let manifest = (try ctx.layout.read_manifest(false)).ok() ?? .Null
+    // People build a part again with the same label, so the newest one counts.
+    let same: Vec<json.Json> = [entry.clone() for entry in manifest.at("versions").items() if text.is(entry.str_at("label"), named) && text.is(entry.str_at("status"), "success")]
+    let .Some(entry) = (if same.is_empty() { cmd_parts.resolve_version(manifest, named) } else { Option<json.Json>.Some(same[same.len() - 1].clone()) }) else { return missing }
+    if json.same(entry.at("version"), source.version.at("version")) { return .Null }
+    let .Ok(folder) = (try ctx.layout.version_dir(entry)) else { return missing }
+    if !text.is(entry.str_at("status"), "success") || !files.is_file(paths.join(folder, "output.step")) { return missing }
+    let .Ok(meta) = (try versioning.read_json(paths.join(folder, "meta.json"))) else { return missing }
+    let ids: Vec<str> = [versioning.py_str(part.at("id")) for part in cmd_parts.parts_from_meta(meta)]
+    if ids.is_empty() { return missing }
+    let first = seq.find(ids, { one => all.at("parts").has(one) }).cloned() ?? ids[0].clone()
+    json.obj([("source", .Str(named.to_owned())), ("version", entry.at("version").to_owned()), ("label", entry.at("label").to_owned()), ("path", entry.at("path").to_owned()), ("part_id", .Str(first))])
+}
+
+/// The part whose table in agentcad.toml has the facts and settings for printing this one.
+priv fn table_of(id: str, print: json.Json) -> str { (print.str_at("part_id") ?? id).to_owned() }
+
 /// Writes one file with these parts. The answer is the ids of parts whose mesh has gaps, which only the 3MF tells.
 priv fn write(format: str, file: str, title: str, shape: i64, parts: [cmd_drawing.source.Part], settings: [json.Json]) -> Result<Vec<str>, str> needs { host.C, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if format != "3mf" {
@@ -122,10 +155,17 @@ priv fn write(format: str, file: str, title: str, shape: i64, parts: [cmd_drawin
     .Ok([parts[i].id.clone() for i in 0..parts.len() if !(seq.get(closed, i) is .Some(.Bool(true)))])
 }
 
+/// Whether agentcad.toml says that somebody buys this part.
+priv fn bought(id: str, production: Option<json.Json>) -> bool {
+    if production is .Some(all) { project.production.is_bought(project.production.of_part(all, id)) } else { false }
+}
+
 /// One part of the answer: what is known about printing it. `slicer` has every setting that applies, and `own` those
 /// that agentcad.toml states for this part itself.
-priv fn about(id: str, name: str, production: Option<json.Json>, move own: json.Json) -> json.Json {
-    let facts = if production is .Some(all) { project.production.of_part(all, id) } else { json.Json.Null }
+priv fn about(root: str, id: str, name: str, production: Option<json.Json>, print: json.Json) -> json.Json needs { std.sys.Fs } {
+    let table = table_of(id, print)
+    let own = if production.is_some() { project.production.own_slicer(root, .Some(table.clone())).ok() ?? json.obj([]) } else { json.obj([]) }
+    let facts = if production is .Some(all) { project.production.of_part(all, table) } else { json.Json.Null }
     let slicer = facts.at("slicer")
     json.obj([
         ("part_id", .Str(text.copy(id))),
@@ -133,6 +173,8 @@ priv fn about(id: str, name: str, production: Option<json.Json>, move own: json.
         ("material", facts.at("material").to_owned()),
         ("process", facts.at("process").to_owned()),
         ("notes", facts.at("notes").to_owned()),
+        ("bought", .Bool(bought(id, production))),
+        ("print_version", print.clone()),
         ("slicer", if slicer.is_obj() { slicer.to_owned() } else { json.obj([]) }),
         ("own", own),
     ])
@@ -173,7 +215,15 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     }
     let root = ctx.layout.project_root.clone()
     if !changes.entries().is_empty() {
-        if project.production.change_slicer(root, wanted, changes) is .Err(why) { fail stopped(mut ctx, why, [("next_actions", json.arr(["agentcad docs production"]))]) }
+        let before = match project.production.read(root) { .Ok(found) => found, .Err(why) => fail stopped(mut ctx, why, [("next_actions", json.arr(["agentcad docs production"]))]) }
+        let tables: Vec<str> = []
+        for id in wanted {
+            let print = print_version(ctx, source, before, id)
+            if !print.is_null() && !print.has("version") { fail unprintable(mut ctx, [(id.clone(), print)]) }
+            let table = table_of(id, print)
+            if !seq.contains(tables, table) { tables.push(table) }
+        }
+        if project.production.change_slicer(root, tables, changes) is .Err(why) { fail stopped(mut ctx, why, [("next_actions", json.arr(["agentcad docs production"]))]) }
     }
     let nothing = json.obj([])
     let production: Option<json.Json> = .None
@@ -194,7 +244,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
         let rows: Vec<json.Json> = []
         for part in source.parts {
             let id = versioning.py_str(part.at("id"))
-            if wanted.is_empty() || seq.contains(wanted, id) { rows.push(about(id, part.str_at("name") ?? id, production, project.production.own_slicer(root, .Some(id.clone())).ok() ?? nothing.clone())) }
+            if wanted.is_empty() || seq.contains(wanted, id) { rows.push(about(root, id, part.str_at("name") ?? id, production, print_version(ctx, source, production, id))) }
         }
         out.update(json.obj([("parts", .Arr(rows)), ("slicers", .Arr(slicers)), ("warnings", .Arr([]))]))
         ctx.emit(out)
@@ -207,25 +257,56 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     }
     let (found, lost) = match cmd_drawing.source.parts_of(source, shape) { .Ok(both) => both, .Err(why) => fail stopped(mut ctx, why) }
     let ids: Vec<str> = [part.id.clone() for part in found]
-    let missing: Vec<str> = [id.clone() for id in if wanted.is_empty() { lost } else { wanted } if !seq.contains(ids, id)]
+    let missing: Vec<str> = [id.clone() for id in if wanted.is_empty() { [id.clone() for id in lost if !bought(id, production)] } else { wanted } if !seq.contains(ids, id)]
     // A file that lacks a part without a word would be printed like that.
     if !missing.is_empty() {
         if of_version { fail stopped(mut ctx, cmd_drawing.source.not_found(missing), [("available_ids", json.arr(ids))]) }
         fail stopped(mut ctx, "No part has the id ${text.join(["'$id'" for id in missing], ", ")}.", [("available_ids", json.arr(ids))])
     }
-    let all = wanted.is_empty() || seq.all(ids, { id => seq.contains(wanted, id) })
-    let parts: Vec<cmd_drawing.source.Part> = [part for part in move found if all || seq.contains(wanted, part.id)]
+    // Nobody prints a bought part, so it gets into a file only if somebody names it.
+    let printed: Vec<str> = [id.clone() for id in ids if !bought(id, production)]
+    if wanted.is_empty() && printed.is_empty() && !ids.is_empty() {
+        fail stopped(mut ctx, "agentcad.toml says that every part is bought, so there is nothing to print. Name the parts that you want with --part.", [("available_ids", json.arr(ids))])
+    }
+    let chosen_ids: Vec<str> = if wanted.is_empty() { printed.clone() } else { [id.clone() for id in ids if seq.contains(wanted, id)] }
+    let left_out: Vec<str> = if wanted.is_empty() { [id.clone() for id in saved if bought(id, production)] } else { [] }
+    let usual = chosen_ids == printed
+    let all = chosen_ids.len() == ids.len()
+    let parts: Vec<cmd_drawing.source.Part> = [part for part in move found if seq.contains(chosen_ids, part.id)]
     let rows: Vec<json.Json> = []
     for part in parts {
-        let own = if of_version { project.production.own_slicer(root, .Some(part.id.clone())).ok() ?? nothing.clone() } else { nothing.clone() }
-        rows.push(about(part.id, part.name, production, own))
+        rows.push(about(root, part.id, part.name, production, print_version(ctx, source, production, part.id)))
+    }
+    // Only a 3MF lays the parts on the plate, so only there a part can have the shape of another version.
+    let linked: Vec<str> = [parts[i].id.clone() for i in 0..parts.len() if !rows[i].at("print_version").is_null()]
+    let plated: Vec<cmd_drawing.source.Part> = parts.clone()
+    if text.among("3mf", formats) && !linked.is_empty() {
+        let unmade: Vec<(str, json.Json)> = [(parts[i].id.clone(), rows[i].at("print_version").to_owned()) for i in 0..parts.len() if !rows[i].at("print_version").is_null() && !rows[i].at("print_version").has("version")]
+        if !unmade.is_empty() { fail unprintable(mut ctx, unmade) }
+        // Two parts can have the same print version, so each file is read once.
+        let loaded: Vec<(str, i64)> = []
+        for i in 0..parts.len() {
+            let print = rows[i].at("print_version")
+            if print.is_null() { continue }
+            let folder = ctx.layout.version_dir(print) catch { e => fail project.Stop.from_fault(e) }
+            let step = paths.join(folder, "output.step")
+            let known = seq.find(loaded, { one => one.0 == step }).map({ move one => one.1 })
+            if known.is_none() {
+                match render.load_cad_shape(step) {
+                    .Ok(found) => { known = .Some(found) }
+                    .Err(why) => fail stopped(mut ctx, why)
+                }
+                loaded.push((step, known ?? 0))
+            }
+            plated[i].shape = known ?? 0
+        }
     }
     // The other formats hold the parts where the model has them.
     let chosen = if all { shape } else {
         match render.ask("geom_gather", [("shapes", json.arr([part.shape for part in parts]))]) { .Ok(made) => made.int_at("shape") ?? shape, .Err(why) => fail stopped(mut ctx, why) }
     }
     if (try std.sys.Fs.make_dir_all(source.folder)) is .Err(e) { fail stopped(mut ctx, "cannot make ${source.folder}: ${files.reason(e)}") }
-    let named = if all && parts.len() > 1 { "model" } else { cmd_viewer.parts_view.slug([part.id.clone() for part in parts]) }
+    let named = if usual && parts.len() > 1 { "model" } else { cmd_viewer.parts_view.slug([part.id.clone() for part in parts]) }
     let base = paths.join(source.folder, "${source.prefix}$named")
     let outputs = json.obj([])
     let warnings: Vec<str> = []
@@ -234,7 +315,7 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
     let opened = ""
     for format in formats {
         let file = "$base.$format"
-        match write(format, file, source.shown, chosen, parts, settings) {
+        match write(format, file, source.shown, chosen, plated, settings) {
             .Ok(open) => if !open.is_empty() { warnings.push("The surface of ${text.join(["'$id'" for id in open], ", ")} has gaps or parts of it overlap, so a slicer can fill it wrongly. Look at the layers before you print it.") }
             .Err(why) => fail stopped(mut ctx, "Could not write ${format.upper()}: $why", [("outputs", outputs)])
         }
@@ -242,7 +323,9 @@ pub fn run(mut ctx: project.Ctx, args: cmdline.Args) needs { host.C, std.sys.Clo
         if opened.is_empty() || format == "3mf" { opened = file }
     }
     if !text.among("3mf", formats) && seq.any(settings, { one => one.truthy() }) { warnings.push("Only a 3MF file has the slicer settings. ${text.join([format.upper() for format in formats], " and ")} has the shape alone.") }
-    out.update(json.obj([("parts", .Arr(rows)), ("outputs", outputs), ("slicers", .Arr(slicers))]))
+    let displayed: Vec<str> = [format.upper() for format in formats if format != "3mf"]
+    if !displayed.is_empty() && !linked.is_empty() { warnings.push("${text.join(displayed, " and ")} has ${text.join(["'$id'" for id in linked], ", ")} as this version shows it. Only a 3MF file has the print versions that agentcad.toml names.") }
+    out.update(json.obj([("parts", .Arr(rows)), ("left_out", json.arr(left_out)), ("outputs", outputs), ("slicers", .Arr(slicers))]))
     if slicer is .Some((app, path)) {
         if !app.start(path, paths.absolute(opened)) { fail stopped(mut ctx, "Could not start ${app.name}. Open the file yourself.", [("outputs", out.at("outputs").to_owned())]) }
         out.set("opened_with", .Str(app.name.clone()))

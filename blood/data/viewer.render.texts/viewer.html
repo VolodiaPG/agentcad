@@ -363,6 +363,8 @@
   #slicer-parts label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1px 10px; align-items: center; padding: 7px 10px; cursor: pointer; }
   #slicer-parts label + label { border-top: 1px solid var(--line); }
   #slicer-parts input { margin: 0; }
+  #slicer-parts summary { padding: 7px 10px; color: var(--muted); cursor: pointer; }
+  #slicer-parts label + details, #slicer-parts details label { border-top: 1px solid var(--line); }
   #slicer-parts small { grid-column: 2; }
   #slicer-dialog small { color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
   #slicer-scope { width: 100%; margin-bottom: 8px; }
@@ -733,7 +735,7 @@
     <select id="slicer-app" aria-label="Slicer"></select>
     <button id="slicer-open" class="primary" type="button">Open</button>
     <span class="files"><small>Save as</small>
-      <button type="button" data-format="3mf" title="All chosen parts on one plate, with the settings">3MF</button>
+      <button type="button" data-format="3mf" title="All chosen parts on one plate, in the form that is printed, with the settings">3MF</button>
       <button type="button" data-format="stl" title="The shapes alone, where the model has them">STL</button>
       <button type="button" data-format="step" title="The exact shapes, for another CAD program">STEP</button>
       <button type="button" data-format="obj" title="The shapes alone, where the model has them">OBJ</button>
@@ -2226,7 +2228,7 @@ async function changeSlicer(settings) {
 async function makeSlicerFile(format, app) {
   const state = slicerState;
   const chosen = chosenSlicerParts();
-  const parts = chosen.length === state.data.parts.length ? null : chosen;
+  const parts = chosen.length ? chosen : null;
   state.working = true;
   syncSlicerButtons();
   slicerSay(app ? `Opening ${app.name}…` : `Making the ${format.toUpperCase()} file…`);
@@ -2274,28 +2276,43 @@ async function openSlicerDialog(role) {
   const { parts, slicers } = state.data;
   // Parts that the person isolated are the ones they mean.
   const isolated = role === PARTS_MODEL ? parts.filter(p => partState.isolated.has(p.part_id)) : [];
+  // Nobody prints a bought part, so those are folded away and not chosen, unless the person isolated only such parts.
+  const printed = parts.filter(p => !p.bought);
+  const usual = [isolated.filter(p => !p.bought), isolated, printed].find(some => some.length) || [];
+  const bought = document.createElement('details');
+  bought.open = !printed.length || usual.some(p => p.bought);
+  const summary = document.createElement('summary');
+  summary.textContent = `Bought parts (${parts.length - printed.length})`;
+  bought.appendChild(summary);
   for (const part of parts) {
     const label = document.createElement('label');
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.value = part.part_id;
-    box.checked = !isolated.length || isolated.includes(part);
+    box.checked = usual.includes(part);
     box.addEventListener('change', syncSlicerButtons);
     const name = document.createElement('span');
     name.textContent = part.name;
     label.append(box, name);
-    const facts = [part.material, part.process, part.notes].filter(Boolean).join(' · ');
+    const print = part.print_version;
+    const form = print && (print.version ? `printed as v${print.version} ${print.label}` : `no version '${print.source}' to print yet`);
+    const facts = [form, part.material, part.process, part.notes].filter(Boolean).join(' · ');
     if (facts) {
       const note = document.createElement('small');
       note.textContent = facts;
       label.appendChild(note);
     }
-    partsBox.appendChild(label);
+    (part.bought ? bought : partsBox).appendChild(label);
   }
+  if (printed.length < parts.length) partsBox.appendChild(bought);
   document.getElementById('slicer-parts-field').hidden = !parts.length;
-  document.getElementById('slicer-all').hidden = parts.length < 2;
-  fillOptions(scope, [[EVERY_PART, 'For every part'], ...parts.map(p => [p.part_id, `Only for ${p.name}`])]);
-  if (isolated.length === 1) scope.value = isolated[0].part_id;
+  document.getElementById('slicer-all').hidden = printed.length < 2;
+  // Parts with the same print version share its settings.
+  const scopes = new Map();
+  const table = p => p.print_version?.part_id ?? p.part_id;
+  for (const p of printed) if (!scopes.has(table(p))) scopes.set(table(p), [p.part_id, `Only for ${p.print_version?.label ?? p.name}`]);
+  fillOptions(scope, [[EVERY_PART, 'For every part'], ...scopes.values()]);
+  if (isolated.length && usual.length === 1 && !usual[0].bought) scope.value = scopes.get(table(usual[0]))[0];
   fillOptions(apps, slicers.map(app => [app.id, app.name]));
   let last = null;
   try { last = localStorage.getItem(SLICER_CHOICE); } catch (_) { /* The browser keeps nothing for this page. */ }
@@ -2321,7 +2338,8 @@ function setupSlicer() {
   dialog.addEventListener('close', () => { slicerState = null; });
   document.getElementById('slicer-all').addEventListener('click', () => {
     const wanted = !chosenSlicerParts().length;
-    for (const box of document.querySelectorAll('#slicer-parts input')) box.checked = wanted;
+    // "Choose all" leaves the bought parts alone.
+    for (const box of document.querySelectorAll('#slicer-parts input')) box.checked = wanted && !box.closest('details');
     syncSlicerButtons();
   });
   document.getElementById('slicer-scope').addEventListener('change', renderSlicerSettings);

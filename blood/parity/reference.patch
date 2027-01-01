@@ -221,7 +221,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "            STEP is always produced by a successful build; use outputs.step\n"
          "            without --export step. Input errors include next_actions.\n"
          "            Normally produces: STEP, GLB, viewer.html, and (from v2) diff PNGs.\n"
-@@ -656,6 +660,232 @@
+@@ -656,6 +660,255 @@
          "  requirement are checked before missing-path recovery, daemon routing,\n"
          "  or CAD/renderer imports. Input errors return next_actions for help.\n"
      ),
@@ -363,6 +363,8 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        "  Each key is optional. A part takes the values of [production] that it doesn't\n"
 +        "  state itself. But if it states another process, it takes none of them, because\n"
 +        "  tolerances, settings and notes belong to a process.\n"
++        "  For a part that nobody makes, such as a motor, state process = \"bought part\".\n"
++        "  Then the files for the slicer leave it out.\n"
 +        "  `agentcad parts list current` shows the ids of the parts.\n"
 +        "    material, process, notes   any text\n"
 +        "    tolerance_mm               for all dimensions: a number for plus or minus,\n"
@@ -372,6 +374,8 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        "                               tolerance_mm applies to them too.\n"
 +        "    process_settings           any keys that the process needs\n"
 +        "    slicer                     settings that go into the file for the slicer\n"
++        "    print_version              the version in which this part is printed. Only\n"
++        "                               for one part. See `agentcad docs slicer`.\n"
 +        "  A tolerance is how far the finished part can differ from the model. If you\n"
 +        "  know what your machine does, state that. A standard such as ISO 2768-m goes in\n"
 +        "  notes. Keep notes short, because the sheet has two lines for them.\n"
@@ -395,12 +399,13 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        "  agentcad slicer [SOURCE] [--part ID]... --set KEY=VALUE --settings-only\n"
 +        "\n"
 +        "  SOURCE is a version or a STEP file (default: current). Without --part, the\n"
-+        "  file has every part.\n"
++        "  file has every part except the bought ones: those whose `process` has the\n"
++        "  word \"bought\" or \"purchased\". left_out names them. --part can add one.\n"
 +        "    --format LIST   3mf (default), stl, step, obj, with commas between them\n"
 +        "    --open APP      open the file on this computer: auto, pancakeslicer,\n"
 +        "                    orcaslicer, bambustudio, prusaslicer or cura. It opens a\n"
 +        "                    window for the person, so use it only if they ask for it.\n"
-+        "  Files, in <version>/print/: model.* for all parts, else the ids of the parts.\n"
++        "  Files, in <version>/print/: model.* without --part, else the ids of the parts.\n"
 +        "  In the 3MF, each part is an object of its own. The parts lie next to each\n"
 +        "  other on the plate, turned as the model has them. STL, STEP and OBJ have the\n"
 +        "  shapes where the model has them, without settings. The command does not slice.\n"
@@ -423,6 +428,22 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        "  --part for every part, with --part for those parts. The person can change the\n"
 +        "  same tables with the Print button of the viewer. Comments stay.\n"
 +        "\n"
++        "  A part of an assembly can need another form for printing: turned to lie on the\n"
++        "  plate, or with a brim or braces of your own. Build that form as a version of\n"
++        "  its own, and name its label in the table of the assembly's part:\n"
++        "\n"
++        "    [production.parts.left_hub]\n"
++        "    print_version = \"hub\"\n"
++        "    [production.parts.right_hub]\n"
++        "    print_version = \"hub\"\n"
++        "\n"
++        "  The 3MF of the assembly then has the shape of the version 'hub' two times. All\n"
++        "  bodies of that version stay together as one object. Its material and settings\n"
++        "  are those of its own part, [production.parts.hub], and --set --part left_hub\n"
++        "  changes them there. Several versions can have the label: the newest successful\n"
++        "  one counts. Build it again after a change of the model, because agentcad does\n"
++        "  not compare the two forms. STL, STEP and OBJ keep the shapes of the assembly.\n"
++        "\n"
 +        "  PancakeSlicer reads the settings from the 3MF, and says which ones it does not\n"
 +        "  know. Another slicer can ignore them. The names are those of OrcaSlicer:\n"
 +        "    layer_height            mm\n"
@@ -441,8 +462,10 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +        "  person chooses them in the slicer. State the filament as `material`.\n"
 +        "\n"
 +        "  Response: every_part has the settings of [production.slicer]. parts[] has for\n"
-+        "  each part: part_id, name, material, process, notes, slicer (all settings that\n"
-+        "  apply to it) and own (those that it states itself). outputs has the files, and\n"
++        "  each part: part_id, name, material, process, notes, bought, slicer (all settings\n"
++        "  that apply to it) and own (those that it states itself).\n"
++        "  print_version is null, or has the version, label and part_id that it is\n"
++        "  printed as. outputs has the files, and\n"
 +        "  slicers the installed slicers.\n"
 +        "\n"
 +        "  For agents: when a printed part is ready, recommend settings for it. Think of\n"
@@ -454,7 +477,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
      "schema": (
          "Response schema:\n"
          "  All commands return JSON with 'command' and 'status' fields.\n"
-@@ -720,8 +950,8 @@
+@@ -720,8 +973,8 @@
          "              command per Python script in the directory.\n"
          "              Missing paths, non-file inputs, and non-Python scripts (such\n"
          "              as .sh) are rejected before daemon routing. CAD file inputs\n"
@@ -465,7 +488,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "              --export accepts mesh formats stl, glb, obj. STEP is always\n"
          "              produced by a successful build: read outputs.step, without\n"
          "              --export step. Invalid formats return a corrected command.\n"
-@@ -869,7 +1099,8 @@
+@@ -869,7 +1122,8 @@
          "             projection_comparison?, comparison_3d?, comparison_phases?,\n"
          "             volume_png?, volume_glb?\n"
          "    parts   version, label, viewer?, viewer_glb?, parts[] / part\n"
@@ -475,7 +498,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "    recover  recovered, version, label, source, path, outputs, metrics,\n"
          "             current_advanced\n"
          "    diff     v1, v2, changes (with 'outputs', 'renders', 'metrics', 'parts'?\n"
-@@ -2127,7 +2358,7 @@
+@@ -2127,7 +2381,7 @@
      "daemon": (
          "Daemon (auto-managed background worker):\n"
          "  The first 'agentcad run' in a venv spawns a background daemon\n"
@@ -484,7 +507,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  route through it without paying that parent-process import cost\n"
          "  again; optional comparison workers still have their own cost.\n"
          "  Each venv gets its own daemon (per-venv socket path). After a pip\n"
-@@ -2288,6 +2519,8 @@
+@@ -2288,6 +2542,8 @@
          "     Keep this acceptance checklist in working notes or requirements.md;\n"
          "     give each item a planned measurement, comparison, or visual review.\n"
          "     Put supported measurable requirements in spec.json before modeling.\n"
@@ -493,7 +516,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "\n"
          "  3. Build — create the simplest geometry that can meet the contract.\n"
          "     For edits, use the smallest bounded operation. Dry-run first, then:\n"
-@@ -2374,13 +2607,13 @@
+@@ -2374,13 +2630,13 @@
          "  Available tools:\n"
          "    feedback  Record local observations; human-controlled sharing and diagnostic previews\n"
          "    import_cad Import local STEP/STP/BREP with a default inspection bundle\n"
@@ -509,7 +532,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "    deliver_image Copy an existing PNG and hash to this chat's workspace; no CAD work\n"
          "    export    Export STEP to mesh formats (stl, glb, obj)\n"
          "    measure   Dimensional report (overall metrics and feature sizes)\n"
-@@ -2400,6 +2633,7 @@
+@@ -2400,6 +2656,7 @@
          "  Local CAD tools accept a 'cwd' parameter pointing to the project directory.\n"
          "  MCP Apps image viewer: supported clients automatically display saved\n"
          "  images from inspect(image=True), image-bearing reports, and render.\n"
@@ -517,7 +540,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "  The viewer supports switching views and fit/actual size. It uses the\n"
          "  same PNG bytes; report image budgets still apply. Use the attached\n"
          "  viewer rather than inventing Markdown image links. Tool-only clients\n"
-@@ -2674,102 +2908,48 @@
+@@ -2674,102 +2931,48 @@
          "  API separately; local staging/promotion parity is not implied.\n"
      ),
      "runtimes": (
@@ -640,7 +663,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
      "editing": (
          "Editing existing CAD files (build123d runtime):\n"
          "\n"
-@@ -3498,6 +3678,7 @@
+@@ -3498,6 +3701,7 @@
          "  Reading parts from existing versions:\n"
          "    agentcad parts list v3\n"
          "    agentcad parts show v3 main_deck\n"
@@ -648,7 +671,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
          "    agentcad parts view v3 --isolate main_deck --ghost-rest --focus main_deck\n"
          "    agentcad parts view v3 --isolate-group frame --ghost-rest --focus-group frame\n"
          "    agentcad parts view v3 --label \"Frame check\" --note \"Inspect the gussets\" \\\n"
-@@ -3632,8 +3813,8 @@
+@@ -3632,8 +3836,8 @@
  # request `agentcad docs SECTION` directly.
  WORKFLOW_SECTION_GROUPS = (
      ("Start here", ("workflow",)),
@@ -659,7 +682,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
      (
          "Build",
          (
-@@ -3698,10 +3879,10 @@
+@@ -3698,10 +3902,10 @@
  @click.option(
      "--runtime",
      default=None,
@@ -837,7 +860,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
  def install(runtime):
 --- a/src/agentcad/commands/slicer.py
 +++ b/src/agentcad/commands/slicer.py
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,41 @@
 +import click
 +
 +from agentcad.project import project_options
@@ -846,7 +869,7 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +@click.command("slicer")
 +@click.argument("source", required=False, default="current")
 +@click.option("--part", "part_ids", multiple=True, metavar="ID",
-+              help="Use only this part. Repeat for more parts. `agentcad parts list REF` shows the ids.")
++              help="Use only this part. Without it, every part that is not bought. Repeat for more parts. `agentcad parts list REF` shows the ids.")
 +@click.option("--format", "formats", default="3mf", show_default=True, metavar="LIST",
 +              help="Files to write, with commas between them: 3mf, stl, step, obj. Only a 3MF has the settings.")
 +@click.option("--open", "open_with", default=None,
@@ -870,6 +893,11 @@ the files in b/src, and write this file again there: diff -ruN a/src/agentcad b/
 +    model has them. Each object has the slicer settings that agentcad.toml
 +    states for it. STL, STEP and OBJ have the shapes only, where the model has
 +    them.
++
++    Parts that agentcad.toml calls bought are left out, unless --part names them.
++
++    If agentcad.toml names a print_version for a part, the 3MF has the shape and
++    the settings of that version.
 +
 +    This command does not slice and does not print. See `agentcad docs slicer`.
 +    """

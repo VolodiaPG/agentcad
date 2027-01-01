@@ -152,6 +152,54 @@ def settings(project, agentcad):
     check("no settings in an STL", "Only a 3MF file has the slicer settings." in agentcad("slicer", "--format", "stl")[1]["warnings"][0])
 
 
+def bought(project, agentcad):
+    config = project / "agentcad.toml"
+    config.write_text('[production]\nprocess = "3D printing"\n[production.parts.pin]\nprocess = "Bought part"\n[production.parts.ring]\nprocess = "purchased"\n')
+    printed = ["plate", "ball", "cone"]
+    status, made = agentcad("slicer", "--format", "3mf,step")
+    check("bought parts are left out", (status, [p["part_id"] for p in made["parts"]], made["left_out"], made["outputs"]["3mf"]), (0, printed, ["pin", "ring"], "v1_first/print/model.3mf"))
+    check("3MF without them", [o[0] for o in read(project / made["outputs"]["3mf"])], ['Plate <1> & "co"', "ball", "cone"])
+    made = agentcad("slicer", *[w for p in printed for w in ("--part", p)])[1]
+    check("the same parts by name, same file", made["outputs"], {"3mf": "v1_first/print/model.3mf"})
+    made = agentcad("slicer", "--part", "pin", "--part", "cone")[1]
+    check("a bought part by name", ([p["part_id"] for p in made["parts"]], made["left_out"]), (["pin", "cone"], []))
+    check("settings tell which", [p["part_id"] for p in agentcad("slicer", "--settings-only")[1]["parts"] if p["bought"]], ["pin", "ring"])
+    config.write_text('[production]\nprocess = "bought"\n')
+    status, made = agentcad("slicer")
+    check("nothing to print", (status, "every part is bought" in made["message"]), (1, True))
+    config.write_text(TOML)
+
+
+def print_versions(project, agentcad):
+    config = project / "agentcad.toml"
+    # The form for printing has a foot of its own, and the same id as a part of the first version.
+    (project / "flat.py").write_text('from build123d import *\nshow_object(Pos(0, 0, 1) * Box(30, 30, 2), id="foot")\nshow_object(Pos(0, 0, 12) * Box(10, 10, 20), id="pin")\n')
+    check("print version", agentcad("run", "flat.py", "--label", "flat", "--no-daemon")[1]["status"], "success")
+    (project / "old.py").write_text('from build123d import *\nshow_object(Box(1, 1, 1), id="pin")\n')
+    agentcad("run", "old.py", "--label", "flat", "--no-daemon")
+    agentcad("run", "flat.py", "--label", "flat", "--no-daemon")
+    config.write_text('[production.slicer]\nwall_loops = 3\n[production.parts.pin]\nmaterial = "PETG"\nprint_version = "flat"\n[production.parts.pin.slicer]\nwall_loops = 6\n'
+                      '[production.parts.cone]\nmaterial = "steel"\nprint_version = "flat"\n')
+    status, made = agentcad("slicer", "v1", "--part", "pin", "--part", "cone", "--part", "plate", "--format", "3mf,stl")
+    check("they are in the answer", [(p["print_version"] or {}).get("version") for p in made["parts"]], [None, 4, 4])
+    objects = read(project / made["outputs"]["3mf"])
+    check("3MF has their shape", [(o[0], round(volume(o[2], o[3])), o[1].get("wall_loops")) for o in objects], [('Plate <1> & "co"', round(volume(*objects[0][2:])), "3"), ("pin", 3800, "6"), ("cone", 3800, "6")])
+    check("bodies stay together", [round(max(p[2] for p in o[2]) - min(p[2] for p in o[2]), 3) for o in objects[1:]], [22, 22])
+    check("material is that of the print version", [p["material"] for p in made["parts"]], [None, "PETG", "PETG"])
+    check("STL keeps the shown shape", "Only a 3MF file has the print versions" in made["warnings"][-1])
+    check("the print version is printed as it is", [p["print_version"] for p in agentcad("slicer", "v2")[1]["parts"]], [None, None])
+    agentcad("slicer", "v1", "--part", "cone", "--set", "wall_loops=7", "--settings-only")
+    check("a setting goes to its table", ("wall_loops = 7" in config.read_text(), "parts.cone.slicer" in config.read_text()), (True, False))
+    config.write_text('[production.parts.pin]\nprint_version = "nope"\n')
+    for words in ([], ["--part", "pin", "--set", "a=1"]):
+        status, made = agentcad("slicer", "v1", *words)
+        check(f"no such version: {' '.join(words)}", (status, "'pin' is printed as 'nope'" in made["message"]), (1, True))
+    check("but it is shown", [p["print_version"] for p in agentcad("slicer", "v1", "--settings-only")[1]["parts"]][1], {"source": "nope"})
+    config.write_text('[production]\nprint_version = "flat"\n')
+    check("not for every part", "belongs to one part" in agentcad("slicer", "v1")[1]["message"])
+    config.write_text(TOML)
+
+
 def viewer(url, project, agentcad):
     token = url.rstrip("/").split("/")[-1]
 
@@ -167,11 +215,11 @@ def viewer(url, project, agentcad):
     status, made = post({"version": 1, "parts": ["pin"], "format": "3mf"})
     status, kind, data = ask(made["links"]["3mf"].split(token + "/")[1])
     check("viewer: file", (status, kind, data == (project / "v1_first/print/pin.3mf").read_bytes()), (200, "model/3mf", True))
-    check("viewer: refused", [post(b)[0] for b in ({}, {"version": 2}, {"version": 1, "parts": []}, {"version": 1, "parts": [3]}, {"version": 1, "parts": ["--whole"]}, {"version": 1, "settings": {"a": 1}},
+    check("viewer: refused", [post(b)[0] for b in ({}, {"version": 99}, {"version": 1, "parts": []}, {"version": 1, "parts": [3]}, {"version": 1, "parts": ["--whole"]}, {"version": 1, "settings": {"a": 1}},
                                                   {"version": 1, "format": "3mf", "open": "/bin/sh"}, [])], [404, 404, 400, 400, 400, 400, 400, 404])
     check("viewer: without permission", post({"version": 1}, "0" * 64)[0], 403)
     (project / "v1_first/print/link.stl").symlink_to(project / "part.py")
-    wanted = {"1/none.stl": 404, "1/../meta.json": 404, "1/..%2Fmeta.json": 404, "1/link.stl": 403, "2/pin.3mf": 404}
+    wanted = {"1/none.stl": 404, "1/../meta.json": 404, "1/..%2Fmeta.json": 404, "1/link.stl": 403, "99/pin.3mf": 404}
     check("viewer: only these files", {path: ask(f"print/{path}")[0] for path in wanted}, wanted)
 
 
@@ -196,6 +244,8 @@ def main():
         try:
             shapes(project, agentcad)
             settings(project, agentcad)
+            bought(project, agentcad)
+            print_versions(project, agentcad)
             viewer(run["project_viewer"]["url"], project, agentcad)
         finally:
             agentcad("viewer", "stop")
